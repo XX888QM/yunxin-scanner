@@ -1,6 +1,6 @@
 //
 //  QuickLookController.swift
-//  Open Scanner
+//  云鑫全能扫描
 //
 //  Created by Slaven Radic on 2024-09-01.
 //
@@ -36,7 +36,7 @@ struct QuickLookView: View {
 			HStack {
 				Image(systemName: "chevron.left")
 					.font(.title2)
-				Text("Back")
+				Text(L10n.t("返回", "Back"))
 			}
 		}
 	}
@@ -85,7 +85,7 @@ struct QuickLookController: UIViewControllerRepresentable {
 				print("Error loading image")
 			}
 			
-			let previewItem = ScanPreview(url: url, title: "Scan")
+			let previewItem = ScanPreview(url: url, title: "扫描件")
 			return previewItem as QLPreviewItem
 		}
 		

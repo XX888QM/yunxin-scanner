@@ -1,6 +1,6 @@
 //
 //  RecognizedItemView.swift
-//  Open Scanner
+//  云鑫全能扫描
 //
 //  Created by Slaven Radic on 2024-09-01.
 //
@@ -30,7 +30,7 @@ struct RecognizedItemView: View {
 			if !item.isBarcode {
 				// Text item, show editor or viewer
 				if editing && showingMenuFor == item {
-					TextField("No text found", text: $transcript, axis: .vertical)
+					TextField("未识别到文字", text: $transcript, axis: .vertical)
 						.lineLimit(100)
 						.focused($focused)
 						.padding(.leading, 12)

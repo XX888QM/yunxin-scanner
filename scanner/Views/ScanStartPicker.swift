@@ -1,6 +1,6 @@
 //
 //  ScanStartPicker.swift
-//  Open Scanner
+//  云鑫全能扫描
 //
 //  Created by Slaven Radic on 2024-09-01.
 //
@@ -8,71 +8,35 @@
 import SwiftUI
 
 struct ScanStartPicker: View {
-	
-	@State private var bottomBarExpanded = false
-	
-	@State private var darkLinearGradient = LinearGradient(
-		colors: [
-			Color(hex: 0x868f96),
-			Color(hex: 0x596164)],
-		startPoint: .bottomLeading,
-		endPoint: .topTrailing)
-	
-	@State private var lightLinearGradient = LinearGradient(
-		colors: [
-			Color(hex: 0xf9eef8),
-			Color(hex: 0xfbfcfb)],
-		startPoint: .bottomLeading,
-		endPoint: .topTrailing)
+	@ObservedObject private var settings = SettingsStore.shared
 	
 	var body: some View {
-		VStack {
-			
-			if bottomBarExpanded {
-				Button { switchView(.Page) } label: {
-					TransparentTaskButton(caption: "Scan", image: "doc.viewfinder", blackForeground: true)
-				}
-				.padding(.vertical)
-				.transition(.scale)
-				.accessibilityLabel("Start a scan")
+		Button { startScan() } label: {
+			HStack(spacing: 10) {
+				Image(systemName: "doc.viewfinder")
+					.font(.system(size: 20, weight: .semibold))
+				Text(L10n.t("扫描", "Scan"))
+					.font(.system(size: 18, weight: .semibold))
 			}
-			
-			Button { switchView(.Page) } label: {
-				ZStack {
-					Image(systemName: "plus.viewfinder")
-						.symbolRenderingMode(.palette)
-						.foregroundStyle(Color.black, Color.yellow)
-						.font(.system(size: 40, weight: .light))
-						.padding(16)
-				}
-			}
-			.accessibilityLabel("Start scanning")
-			
+			.foregroundColor(ScanTheme.onCta)
+			.frame(maxWidth: .infinity)
+			.frame(height: 56)
+			.background(ScanTheme.cta, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+			.shadow(color: ScanTheme.ink.opacity(0.18), radius: 16, x: 0, y: 8)
 		}
-		.background(
-			ZStack {
-				Capsule()
-					.fill(
-						Color.white
-							.shadow(.inner(color: Color.black.opacity(0.1), radius: 10))
-					)
-				Capsule()
-					.stroke(Color.gray, lineWidth: 1)
-			}
-		)
-		.clipShape(Capsule())
+		.accessibilityLabel(L10n.t("开始扫描", "Start Scan"))
 	}
 	
-	func switchView(_ viewState: ViewState) {
+	func startScan() {
 		withAnimation(.easeInOut) {
-			AppState.shared.viewState = viewState
+			AppState.shared.viewState = .Page
 		}
 	}
-	
 }
 
 struct ScanStartPicker_Previews: PreviewProvider {
 	static var previews: some View {
 		ScanStartPicker()
+			.padding()
 	}
 }

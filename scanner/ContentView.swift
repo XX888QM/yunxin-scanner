@@ -1,105 +1,95 @@
 //
 //  ContentView.swift
-//  Open Scanner
-//
-//  Created by Slaven Radic on 2024-09-01.
+//  云鑫全能扫描
 //
 
 import SwiftUI
 import CoreData
+import UIKit
 
 struct ContentView: View {
 	@Environment(\.managedObjectContext) private var viewContext
+	@Environment(\.scenePhase) private var scenePhase
 	@StateObject var loading = AppState.shared
-	
-	@FetchRequest(
-		sortDescriptors: [NSSortDescriptor(keyPath: \Scan.order, ascending: false)],
-		animation: .default)
-	private var scans: FetchedResults<Scan>
-	
-	@State private var backgroundGradient = LinearGradient(
-		colors: [
-			Color(hex: 0xcfd9df),
-			Color(hex: 0xe2ebf0)],
-		startPoint: .topLeading,
-		endPoint: .bottomTrailing)
-	
-	@State private var lightGradient = LinearGradient(
-		colors: [
-			Color(hex: 0xebedee),
-			Color(hex: 0xfdfbfb)],
-		startPoint: .topLeading,
-		endPoint: .bottomTrailing)
-	
-	@State private var darkGradient = LinearGradient(
-		colors: [
-			Color(hex: 0x485563),
-			Color(hex: 0x29323c)],
-		startPoint: .topLeading,
-		endPoint: .bottomTrailing)
-	
-	@State private var transparentGradient =
-	LinearGradient(
-		colors: [
-			Color(hex: 0x9999bb).opacity(0.2),
-			Color(hex: 0x777799).opacity(0.2)],
-		startPoint: .topLeading,
-		endPoint: .bottomTrailing)
+	@ObservedObject private var settings = SettingsStore.shared
+	@ObservedObject private var navigationManager = NavigationManager.shared
 	
 	var body: some View {
-		
 		NavigationView {
-			
 			ZStack(alignment: .center) {
-				
-				switch AppState.shared.viewState {
-				case .Home, .About:
-					if let scan = AppState.shared.openScan {
-						// Open a scan linked from the outside
-						LiveScanSummary(scan: scan)
-					} else {
-						// Open standard Home screen
-						HomeView()
-							.transition(.move(edge: .bottom))
-					}
-				case .Page:
-					PageScan()
-						.transition(.opacity)
-				}
-				
-				if AppState.shared.viewState == .About {
-					Color.black.opacity(0.2)
-						.transition(.opacity)
-						.ignoresSafeArea(.all)
-						.onTapGesture {
-							withAnimation {
-								AppState.shared.viewState = .Home
-							}
+				if settings.faceIDLockApp && !loading.libraryUnlocked {
+					lockedGate
+				} else {
+					switch loading.viewState {
+					case .Home, .About:
+						if let scan = loading.openScan {
+							ScanDetailView(scan: scan)
+						} else {
+							HomeView()
+								.transition(.opacity)
 						}
-					AboutView()
-						.zIndex(1)
-						.transition(.opacity)
+					case .Page:
+						PageScan()
+							.transition(.opacity)
+					}
 				}
-				
 			}
-			
-			.navigationTitle("Scans")
-			.navigationBarTitleDisplayMode(.automatic)
-			.background(DefaultBackgroundGradient,
-						ignoresSafeAreaEdges: [.all]
-			)
+			.navigationTitle(loading.openScan == nil ? L10n.t("扫描件", "Scans") : "")
+			.navigationBarTitleDisplayMode(.inline)
+			.background(ScanTheme.canvas, ignoresSafeAreaEdges: [.all])
+		}
+		.accentColor(ScanTheme.ink)
+		.modifier(ScanErrorAlert())
+		.onChange(of: navigationManager.scanRequestID) { _ in
+			loading.openScan = nil
+			loading.pendingCategory = .office
+			loading.viewState = .Page
+		}
+		.onChange(of: scenePhase) { phase in
+			if phase == .active {
+				promptUnlockIfNeeded()
+			}
 		}
 		.onAppear {
 			ScannerShortcuts.updateAppShortcutParameters()
+			if navigationManager.requestedClassicScan {
+				loading.openScan = nil
+				loading.pendingCategory = .office
+				loading.viewState = .Page
+			}
+			promptUnlockIfNeeded()
 		}
 	}
 	
+	func promptUnlockIfNeeded() {
+		guard settings.faceIDLockApp, !loading.libraryUnlocked else { return }
+		ScanAuth.unlock(reason: L10n.t("解锁云鑫全能扫描", "Unlock Yunxin Scanner")) { ok in
+			guard UIApplication.shared.applicationState == .active else { return }
+			loading.libraryUnlocked = ok
+		}
+	}
 	
-}
-
-
-struct ContentView_Previews: PreviewProvider {
-	static var previews: some View {
-		ContentView().environment(\.managedObjectContext, PersistenceController.preview.container.viewContext)
+	var lockedGate: some View {
+		VStack(spacing: 16) {
+			Image(systemName: "lock.fill")
+				.font(.system(size: 36))
+				.foregroundColor(ScanTheme.gold)
+			Text(L10n.t("资料库已锁定", "Library locked"))
+				.font(.system(size: 22, weight: .semibold, design: .rounded))
+				.foregroundColor(ScanTheme.ink)
+			Button {
+				ScanAuth.unlock(reason: L10n.t("解锁云鑫全能扫描", "Unlock Yunxin Scanner")) { ok in
+					loading.libraryUnlocked = ok
+				}
+			} label: {
+				Text(ScanAuth.unlockButtonTitle)
+					.font(.system(size: 16, weight: .semibold))
+					.foregroundColor(ScanTheme.onCta)
+					.frame(minHeight: 48)
+					.padding(.horizontal, 24)
+					.background(ScanTheme.cta, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+			}
+			.buttonStyle(SettingsPressStyle())
+		}
 	}
 }

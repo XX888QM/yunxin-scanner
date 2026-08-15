@@ -1,6 +1,6 @@
 //
 //  PageScanSummary.swift
-//  Open Scanner
+//  云鑫全能扫描
 //
 //  Created by Slaven Radic on 2024-09-01.
 //
@@ -41,7 +41,7 @@ struct PageScanSummary: View {
 						Button {
 							editMode = editMode == .active ? .inactive : .active
 						} label: {
-							Label("Edit", systemImage: "chevron.up.chevron.down")
+							Label("编辑", systemImage: "chevron.up.chevron.down")
 								.labelStyle(.titleAndIcon)
 								.foregroundColor(Color.primary)
 						}
@@ -53,7 +53,7 @@ struct PageScanSummary: View {
 						)
 						
 						Button { shareSheet() } label: {
-							Label("Share", systemImage: "square.and.arrow.up")
+							Label("分享", systemImage: "square.and.arrow.up")
 								.labelStyle(.titleAndIcon)
 								.foregroundColor(Color.primary)
 						}
@@ -98,7 +98,7 @@ struct PageScanSummary: View {
 		HStack {
 			SmallThumbnail(image: capture.thumbnail)
 			VStack(alignment: .leading, spacing: 8) {
-				Text("Page \(capture.order + 1)")
+				Text("第 \(capture.order + 1) 页")
 					.bold()
 				Text(capture.textPreview)
 					.font(.caption)
@@ -111,7 +111,7 @@ struct PageScanSummary: View {
 	}
 	
 	var scanTitle: some View {
-		TextField("Scan title", text: $titleValue)
+		TextField("扫描标题", text: $titleValue)
 			.onChange(of: titleValue, perform: { changed in
 				scan.title = changed
 			})
@@ -124,7 +124,7 @@ struct PageScanSummary: View {
 	func shareSheet() {
 		if let url = scan.pdfDocumentFile() {
 			let activityVC = UIActivityViewController(activityItems: [url], applicationActivities: nil)
-			UIApplication.shared.windows.first?.rootViewController?.present(activityVC, animated: true, completion: nil)
+			SharePresenter.present(activityVC)
 		}
 	}
 	

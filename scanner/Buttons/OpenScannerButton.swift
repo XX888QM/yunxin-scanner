@@ -1,6 +1,6 @@
 //
 //  OpenScannerButton.swift
-//  Open Scanner
+//  云鑫全能扫描
 //
 //  Created by Slaven Radic on 2024-09-01.
 //
@@ -44,9 +44,7 @@ struct OpenScannerButton: View {
 				
 				if geometry.size.width >= geometry.size.height {
 					Text(caption)
-						.font(.custom(
-							"Futura",
-							fixedSize: geometry.size.height * 0.25))
+						.font(.system(size: geometry.size.height * 0.25, weight: .bold, design: .rounded))
 						.foregroundColor(.primary)
 						.bold()
 					if image != "" {

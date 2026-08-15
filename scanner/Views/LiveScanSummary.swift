@@ -1,6 +1,6 @@
 //
 //  LiveScanSummary.swift
-//  Open Scanner
+//  云鑫全能扫描
 //
 //  Created by Slaven Radic on 2024-09-01.
 //
@@ -27,7 +27,7 @@ struct LiveScanSummary: View {
 	@State private var editing = false
 	
 	// Set last review prompt date default to a year ago, for new installs
-	@AppStorage("lastReviewPrompt") private var lastReviewPrompt: Date = Date().addingTimeInterval(TimeInterval(-365*24*60*60))
+	@AppStorage("lastReviewPrompt") private var lastReviewPromptStamp: Double = Date().addingTimeInterval(-365 * 24 * 60 * 60).timeIntervalSince1970
 	
 	@State var backgroundGradient = LinearGradient(colors: [Color(hex: 0xf2fbff), Color(hex: 0xe2ebf0)], startPoint: .top, endPoint: .bottom)
 	
@@ -58,7 +58,7 @@ struct LiveScanSummary: View {
 				HStack {
 					if AppState.shared.openScan != nil {
 						Button { AppState.shared.openScan = nil } label: {
-							Label("Scans", systemImage: "chevron.left")
+							Label("扫描件", systemImage: "chevron.left")
 								.labelStyle(.titleAndIcon)
 						}
 					}
@@ -81,7 +81,7 @@ struct LiveScanSummary: View {
 							showMap.toggle()
 						}
 					} label: {
-						Label( "Map", systemImage: "location.square")
+						Label( "地图", systemImage: "location.square")
 							.labelStyle(.iconOnly)
 							.foregroundColor(showMap ? Color.white : Color.primary)
 							.background(
@@ -90,14 +90,14 @@ struct LiveScanSummary: View {
 									.padding(-4)
 							)
 					}
-					.accessibilityLabel("Show scan location")
+					.accessibilityLabel("显示扫描地点")
 					
 					Button { showTimeline.toggle() } label: {
-						Label( showTimeline ? "Timeline" : "Images", systemImage: showTimeline ? "square.fill.text.grid.1x2" : "square.text.square")
+						Label( showTimeline ? "时间线" : "图片", systemImage: showTimeline ? "square.fill.text.grid.1x2" : "square.text.square")
 							.labelStyle(.iconOnly)
 							.foregroundColor(Color.primary)
 					}
-					.accessibilityLabel(showTimeline ? "Showing scan timeline" : "Showing scan pages")
+					.accessibilityLabel(showTimeline ? "正在显示扫描时间线" : "正在显示扫描页")
 					
 					Menu {
 						
@@ -109,14 +109,14 @@ struct LiveScanSummary: View {
 						}
 						
 						Button { shareText() } label: {
-							Label("Text", systemImage: "text.alignleft")
+							Label("文本", systemImage: "text.alignleft")
 								.labelStyle(.titleAndIcon)
 								.font(.title3)
 								.foregroundColor(Color.primary)
 						}
 						
 					} label: {
-						Label("Share", systemImage: "square.and.arrow.up")
+						Label("分享", systemImage: "square.and.arrow.up")
 							.labelStyle(.titleAndIcon)
 							.foregroundColor(Color.primary)
 					}
@@ -129,11 +129,9 @@ struct LiveScanSummary: View {
 		.onAppear {
 			titleValue = scan.title ?? ""
 			showTimeline = scan.isLive
-			print(lastReviewPrompt)
-			/// Prompt for review if more than 30 days passed since the last prompt
-			if lastReviewPrompt.addingTimeInterval(TimeInterval(30*24*60*60)) < Date() {
+			if Date(timeIntervalSince1970: lastReviewPromptStamp).addingTimeInterval(30 * 24 * 60 * 60) < Date() {
 				DispatchQueue.main.asyncAfter(deadline: .now() + 9) {
-					lastReviewPrompt = Date()
+					lastReviewPromptStamp = Date().timeIntervalSince1970
 					AppState.shared.requestReview()
 				}
 			}
@@ -182,10 +180,10 @@ struct LiveScanSummary: View {
 				}
 			} label: {
 				if editing {
-					SummaryContextButton(caption: "Done", image: "checkmark.square", roundTop: true, roundBottom: true)
+					SummaryContextButton(caption: "完成", image: "checkmark.square", roundTop: true, roundBottom: true)
 					
 				} else {
-					SummaryContextButton(caption: "Edit", image: "character.cursor.ibeam", roundTop: true, roundBottom: false)
+					SummaryContextButton(caption: "编辑", image: "character.cursor.ibeam", roundTop: true, roundBottom: false)
 					
 				}
 			}
@@ -194,7 +192,7 @@ struct LiveScanSummary: View {
 			.animation(Animation.easeOut(duration: 0.25).delay(0), value: showingMenuFor)
 			
 			Button { shareItem(item: showingMenuFor!) } label: {
-				SummaryContextButton(caption: "Share", image: "square.and.arrow.up")
+				SummaryContextButton(caption: "分享", image: "square.and.arrow.up")
 			}
 			.offset(x: isMenuShown ? 0 : -100)
 			.opacity(isMenuShown && !editing ? 1 : 0)
@@ -204,7 +202,7 @@ struct LiveScanSummary: View {
 				UIPasteboard.general.setValue(showingMenuFor!.transcript!,
 											  forPasteboardType: UTType.plainText.identifier)
 			} label: {
-				SummaryContextButton(caption: "Copy", image: "doc.on.doc")
+				SummaryContextButton(caption: "复制", image: "doc.on.doc")
 			}
 			.offset(x: isMenuShown ? 0 : -100)
 			.opacity(isMenuShown && !editing ? 1 : 0)
@@ -217,7 +215,7 @@ struct LiveScanSummary: View {
 					AppState.shared.speak(text: showingMenuFor!.transcript)
 				}
 			} label: {
-				SummaryContextButton(caption: "Speak", image: "mouth")
+				SummaryContextButton(caption: "朗读", image: "mouth")
 			}
 			.offset(x: isMenuShown ? 0 : -100)
 			.opacity(isMenuShown && !editing ? 1 : 0)
@@ -228,14 +226,14 @@ struct LiveScanSummary: View {
 				showingMenuFor = nil
 				saveContext()
 			} label: {
-				SummaryContextButton(caption: "Delete", image: "trash", destructive: true, roundBottom: true)
+				SummaryContextButton(caption: "删除", image: "trash", destructive: true, roundBottom: true)
 			}
 			.offset(x: isMenuShown ? 0 : -100)
 			.opacity(isMenuShown && !editing ? 1 : 0)
 			.animation(Animation.easeOut(duration: 0.25).delay(0.12), value: showingMenuFor)
 			
 			Button { showingMenuFor = nil } label: {
-				SummaryContextButton(caption: "Dismiss", image: "xmark", roundTop: true, roundBottom: true, gray: true)
+				SummaryContextButton(caption: "关闭", image: "xmark", roundTop: true, roundBottom: true, gray: true)
 			}
 			.offset(x: isMenuShown ? 0 : -100)
 			.opacity(isMenuShown && !editing ? 1 : 0)
@@ -253,7 +251,7 @@ struct LiveScanSummary: View {
 	func shareItem(item: ScanRecognizedItem) {
 		if let url = item.textUrl {
 			let activityVC = UIActivityViewController(activityItems: [url], applicationActivities: nil)
-			UIApplication.shared.windows.first?.rootViewController?.present(activityVC, animated: true, completion: nil)
+			SharePresenter.present(activityVC)
 		}
 	}
 	
@@ -347,7 +345,7 @@ struct LiveScanSummary: View {
 	
 	var scanTitle: some View {
 		HStack {
-			TextField("Scan title", text: $titleValue)
+			TextField("扫描标题", text: $titleValue)
 				.font(.title3)
 				.background(
 					ZStack(alignment: .bottom) {
@@ -364,7 +362,7 @@ struct LiveScanSummary: View {
 					scan.title = titleValue
 					saveContext()
 				} label: {
-					Text("Save")
+					Text("保存")
 						.foregroundColor(Color.white)
 						.background(
 							RoundedRectangle(cornerRadius: 4)
@@ -409,21 +407,21 @@ struct LiveScanSummary: View {
 	func sharePdf() {
 		if let url = scan.pdfDocumentFile() {
 			let activityVC = UIActivityViewController(activityItems: [url], applicationActivities: nil)
-			UIApplication.shared.windows.first?.rootViewController?.present(activityVC, animated: true, completion: nil)
+			SharePresenter.present(activityVC)
 		}
 	}
 	
 	func shareText() {
 		if let url = scan.textDocument {
 			let activityVC = UIActivityViewController(activityItems: [url], applicationActivities: nil)
-			UIApplication.shared.windows.first?.rootViewController?.present(activityVC, animated: true, completion: nil)
+			SharePresenter.present(activityVC)
 		}
 	}
 	
 	func shareMarkdown() {
 		if let url = scan.textDocument {
 			let activityVC = UIActivityViewController(activityItems: [url], applicationActivities: nil)
-			UIApplication.shared.windows.first?.rootViewController?.present(activityVC, animated: true, completion: nil)
+			SharePresenter.present(activityVC)
 		}
 	}
 	

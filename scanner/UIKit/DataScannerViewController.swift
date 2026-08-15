@@ -1,6 +1,6 @@
 //
 //  ScannerViewController.swift
-//  Open Scanner
+//  云鑫全能扫描
 //
 //  Created by Slaven Radic on 2024-09-01.
 //
@@ -38,9 +38,6 @@ struct ScannerViewController: UIViewControllerRepresentable {
 		
 		// Wire up the coordinator
 		viewController.delegate = context.coordinator
-		
-		let aspect = 8.5 / 11
-		let rect = CGRect(origin: CGPoint(x: 0, y: viewSize.height), size: CGSize(width: viewSize.width, height: viewSize.width / aspect))
 		
 		// Inject DataScanner into the coordinator
 		context.coordinator.viewController = viewController

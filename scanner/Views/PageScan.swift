@@ -1,56 +1,38 @@
 //
 //  PageScan.swift
-//  Open Scanner
-//
-//  Created by Slaven Radic on 2024-09-01.
+//  云鑫全能扫描
 //
 
 import SwiftUI
-import Vision
-import VisionKit
 
 struct PageScan: View {
-	@Environment(\.managedObjectContext) private var viewContext
-	
-	@ObservedObject var viewModel = CameraScanViewModel()
-	
-	@State var documentTitle: String = "Document"
-	@State var showScanOnInit = true
-	
-	@State var isEditMode: EditMode = .active
-	
-	@State var scan: Scan?
+	@ObservedObject private var navigationManager = NavigationManager.shared
 	
 	var body: some View {
 		ZStack {
+			ScanTheme.canvas.ignoresSafeArea()
+			VStack(spacing: 16) {
+				Text(L10n.t("正在打开相机…", "Opening the camera…"))
+					.font(.system(size: 16))
+					.foregroundColor(ScanTheme.muted)
+				Button {
+					CameraScanViewModel.shared.cancelPresentation()
+				} label: {
+					Text(L10n.t("返回", "Back"))
+						.font(.system(size: 16, weight: .semibold))
+						.foregroundColor(ScanTheme.ink)
+						.frame(minHeight: 48)
+						.padding(.horizontal, 24)
+						.background(ScanTheme.well, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+				}
+				.buttonStyle(SettingsPressStyle())
+			}
 		}
 		.onAppear {
-			if showScanOnInit {
-				showScanOnInit = false
-				startScan()
-			} else {
-				AppState.shared.viewState = .Home
-			}
-			
+			CameraScanViewModel.shared.present(.create(AppState.shared.pendingCategory))
 		}
-	}
-	
-	func startScan() {
-		UIApplication.shared.windows.filter({$0.isKeyWindow}).first?.rootViewController?.present(
-			viewModel.getDocumentCameraViewController(),
-			animated: true,
-			completion: {
-				print("Scan started.")
-			})
-	}
-	
-	func moveItems(from source: IndexSet, to destination: Int) {
-		viewModel.imageArray.move(fromOffsets: source, toOffset: destination)
-	}
-	
-	private func deleteItems(offsets: IndexSet) {
-		withAnimation {
-			viewModel.imageArray.remove(atOffsets: offsets)
+		.onChange(of: navigationManager.scanRequestID) { _ in
+			CameraScanViewModel.shared.present(.create(AppState.shared.pendingCategory))
 		}
 	}
 }

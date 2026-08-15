@@ -45,7 +45,7 @@ struct ScannerWidgetEntryView: View {
 	}
 	
 	var caption: String {
-		"Classic"
+		"扫描"
 	}
 	
 }

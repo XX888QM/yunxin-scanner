@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <Scheme
-   LastUpgradeVersion = "1400"
+   LastUpgradeVersion = "2660"
    version = "1.3">
    <BuildAction
       parallelizeBuildables = "YES"
@@ -17,7 +17,7 @@
                BlueprintIdentifier = "A30E5C89288A2FF40099985F"
                BuildableName = "scanner.app"
                BlueprintName = "scanner"
-               ReferencedContainer = "container:openscanner.xcodeproj">
+               ReferencedContainer = "container:YunxinScanner.xcodeproj">
             </BuildableReference>
          </BuildActionEntry>
          <BuildActionEntry
@@ -31,7 +31,7 @@
                BlueprintIdentifier = "A30E5C9F288A2FF50099985F"
                BuildableName = "scannerTests.xctest"
                BlueprintName = "scannerTests"
-               ReferencedContainer = "container:openscanner.xcodeproj">
+               ReferencedContainer = "container:YunxinScanner.xcodeproj">
             </BuildableReference>
          </BuildActionEntry>
          <BuildActionEntry
@@ -45,7 +45,7 @@
                BlueprintIdentifier = "A30E5CA9288A2FF50099985F"
                BuildableName = "scannerUITests.xctest"
                BlueprintName = "scannerUITests"
-               ReferencedContainer = "container:openscanner.xcodeproj">
+               ReferencedContainer = "container:YunxinScanner.xcodeproj">
             </BuildableReference>
          </BuildActionEntry>
       </BuildActionEntries>
@@ -75,7 +75,7 @@
             BlueprintIdentifier = "A30E5C89288A2FF40099985F"
             BuildableName = "scanner.app"
             BlueprintName = "scanner"
-            ReferencedContainer = "container:openscanner.xcodeproj">
+            ReferencedContainer = "container:YunxinScanner.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>
       <CommandLineArguments>

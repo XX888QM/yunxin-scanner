@@ -1,6 +1,6 @@
 //
 //  InfoButton.swift
-//  Open Scanner
+//  云鑫全能扫描
 //
 //  Created by Slaven Radic on 2024-09-01.
 //

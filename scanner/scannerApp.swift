@@ -1,6 +1,6 @@
 //
 //  scannerApp.swift
-//  Open Scanner
+//  云鑫全能扫描
 //
 //  Created by Slaven Radic on 2024-09-01.
 //
@@ -24,17 +24,17 @@ struct scannerApp: App {
 				.onContinueUserActivity(CSSearchableItemActionType, perform: handleSpotlight)
 				.onOpenURL { url in
 					if url.absoluteString.contains("scan") {
-						AppState.shared.viewState = .Page
+						AppState.shared.openScan = nil
+						AppState.shared.pendingCategory = .office
+						NavigationManager.shared.openClassic()
 					}
 				}
 		}
 		.onChange(of: scenePhase) { newPhase in
-			if newPhase == .active {
-				// App is active again
-			} else if newPhase == .inactive {
-				saveAppState()
-			} else if newPhase == .background {
-				saveAppState()
+			if newPhase == .background {
+				if SettingsStore.shared.faceIDLockApp {
+					AppState.shared.libraryUnlocked = false
+				}
 			}
 		}
 	}

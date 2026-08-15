@@ -1,6 +1,6 @@
 //
 //  DataExtensions.swift
-//  Open Scanner
+//  云鑫全能扫描
 //
 //  Created by Slaven Radic on 2024-09-01.
 //
@@ -13,17 +13,55 @@ import PDFKit
 extension Scan {
 	
 	public func createDefaults(isLive: Bool = false) {
-		// Init
 		id = UUID()
 		timestamp = Date()
-		title = "Scan from " + timestamp!.formatted()
+		title = L10n.t("扫描于 ", "Scanned ") + (timestamp?.formatted(date: .abbreviated, time: .shortened) ?? "")
 		order = Int32(AppState.shared.lastScanIndex)
 		self.isLive = isLive
+		categoryRaw = ScanCategory.office.rawValue
+		locked = false
 		if let location = AppState.shared.locationManager.myLocation {
 			latitude = location.coordinate.latitude
 			longitude = location.coordinate.longitude
 		}
-		
+	}
+	
+	var scanCategory: ScanCategory {
+		get { ScanCategory(rawValue: categoryRaw ?? "") ?? .office }
+		set { categoryRaw = newValue.rawValue }
+	}
+	
+	var isTrashed: Bool { deletedAt != nil }
+	
+	func moveToTrash() {
+		deletedAt = Date()
+		lastUpdate = Date()
+	}
+	
+	func restoreFromTrash() {
+		deletedAt = nil
+		lastUpdate = Date()
+	}
+	
+	func destroyPermanently() {
+		managedObjectContext?.delete(self)
+	}
+	
+	func searchHit(for query: String) -> String? {
+		let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+		guard !needle.isEmpty else { return nil }
+		if title?.localizedCaseInsensitiveContains(needle) == true {
+			return L10n.t("标题匹配", "Title match")
+		}
+		for (index, capture) in capturesArray.enumerated() {
+			for item in capture.recognizedItemsArray {
+				if let text = item.transcript, text.localizedCaseInsensitiveContains(needle) {
+					let snippet = text.trimmingCharacters(in: .whitespacesAndNewlines)
+					return L10n.t("第 \(index + 1) 页 · \(snippet)", "Page \(index + 1) · \(snippet)")
+				}
+			}
+		}
+		return nil
 	}
 	
 	public var capturesArray: [ScanCapture] {
@@ -105,18 +143,43 @@ extension Scan {
 	}
 	
 	public func pdfDocument(addWatermark: Bool = false) -> PDFDocument {
-		let flatPdf = PDFDocument()
-		
-		// Add all pages to the document
+		pdfDocument(options: ScanExportOptions(watermark: addWatermark ? watermarkText : nil))
+	}
+	
+	func pdfDocument(options: ScanExportOptions) -> PDFDocument {
+		let document = PDFDocument()
 		for capture in reversedCaptures {
-			if let image = prepareImageForExport(capture.image) {
-				if let newPage = PDFPage(image: image) {
-					flatPdf.insert(newPage, at: 0)
-				}
+			guard let source = capture.image else { continue }
+			let text = capture.recognizedItemsArray.compactMap(\.transcript).joined(separator: "\n")
+			let prepared = ScanImageFX.apply(
+				source,
+				filter: options.filter,
+				maxWidth: options.quality.maxWidth,
+				quality: options.quality.jpegQuality,
+				watermark: options.watermark ?? watermarkText,
+				redactDigits: options.redactDigits || scanCategory == .identity,
+				sourceText: text
+			)
+			let pageImage = options.paper == .a4 ? prepared.fittedOnA4() : prepared
+			guard let page = PDFPage(image: pageImage) else { continue }
+			if options.searchable {
+				embedSearchableText(on: page, texts: capture.recognizedItemsArray.compactMap(\.transcript))
 			}
+			document.insert(page, at: 0)
 		}
-		
-		return flatPdf
+		return document
+	}
+	
+	private func embedSearchableText(on page: PDFPage, texts: [String]) {
+		let joined = texts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.joined(separator: "\n")
+		guard !joined.isEmpty else { return }
+		let bounds = page.bounds(for: .mediaBox)
+		let annotation = PDFAnnotation(bounds: bounds, forType: .freeText, withProperties: nil)
+		annotation.contents = joined
+		annotation.fontColor = .clear
+		annotation.color = .clear
+		annotation.font = UIFont.systemFont(ofSize: 8)
+		page.addAnnotation(annotation)
 	}
 	
 	private func prepareImageForExport(_ image: UIImage?, addWatermark: Bool = false) -> UIImage? {
@@ -148,21 +211,57 @@ extension Scan {
 	}
 	
 	public func pdfDocumentFile(addWatermark: Bool = false) -> URL? {
-
-		// Save file
-		let filename = ((title ?? "Document") + ".pdf").sanitized().whitespaceCondensed()
-		let url = FileManager
-			.default
-			.temporaryDirectory
-			.appendingPathComponent(filename)
-
-		let didWrite = pdfDocument().write(to: url)
-		
-		return didWrite ? url : nil
+		pdfDocumentFile(options: ScanExportOptions(watermark: addWatermark ? watermarkText : nil))
+	}
+	
+	func pdfDocumentFile(options: ScanExportOptions) -> URL? {
+		let filename = ((title ?? L10n.t("文档", "Document")) + ".pdf").sanitized().whitespaceCondensed()
+		let url = FileManager.default.temporaryDirectory.appendingPathComponent(filename)
+		return pdfDocument(options: options).write(to: url) ? url : nil
+	}
+	
+	func jpegFiles(options: ScanExportOptions) -> [URL] {
+		var urls: [URL] = []
+		for (index, capture) in capturesArray.enumerated() {
+			guard let source = capture.image else { continue }
+			let text = capture.recognizedItemsArray.compactMap(\.transcript).joined(separator: "\n")
+			let prepared = ScanImageFX.apply(
+				source,
+				filter: options.filter,
+				maxWidth: options.quality.maxWidth,
+				quality: options.quality.jpegQuality,
+				watermark: options.watermark ?? watermarkText,
+				redactDigits: options.redactDigits || scanCategory == .identity,
+				sourceText: text
+			)
+			let name = "\((title ?? "scan").sanitized().whitespaceCondensed())-\(index + 1).jpg"
+			let url = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+			if let data = prepared.jpegData(compressionQuality: options.quality.jpegQuality) {
+				try? data.write(to: url)
+				urls.append(url)
+			}
+		}
+		return urls
+	}
+	
+	func exportImages(options: ScanExportOptions) -> [UIImage] {
+		capturesArray.compactMap { capture in
+			guard let source = capture.image else { return nil }
+			let text = capture.recognizedItemsArray.compactMap(\.transcript).joined(separator: "\n")
+			return ScanImageFX.apply(
+				source,
+				filter: options.filter,
+				maxWidth: options.quality.maxWidth,
+				quality: options.quality.jpegQuality,
+				watermark: options.watermark ?? watermarkText,
+				redactDigits: options.redactDigits || scanCategory == .identity,
+				sourceText: text
+			)
+		}
 	}
 	
 	func firstPageImage() -> UIImage? {
-		guard let document = CGPDFDocument(pdfDocumentFile()! as CFURL) else { return nil }
+		guard let fileURL = pdfDocumentFile(), let document = CGPDFDocument(fileURL as CFURL) else { return nil }
 		guard let page = document.page(at: 1) else { return nil }
 
 		let pageRect = page.getBoxRect(.mediaBox)
@@ -191,7 +290,7 @@ extension Scan {
 		}
 
 		// Save file
-		let filename = ((title ?? "Document") + ".text").sanitized().whitespaceCondensed()
+		let filename = ((title ?? "文档") + ".txt").sanitized().whitespaceCondensed()
 		let url = FileManager
 			.default
 			.temporaryDirectory
@@ -213,7 +312,8 @@ extension ScanCapture {
 	public var recognizedItemsArray: [ScanRecognizedItem] {
 	  let set = recognizedItems as? Set<ScanRecognizedItem> ?? []
 	  return set.sorted {
-		$0.timestamp! < $1.timestamp!
+		if $0.order != $1.order { return $0.order < $1.order }
+		return ($0.timestamp ?? .distantPast) < ($1.timestamp ?? .distantPast)
 	  }
 	}
 	
@@ -278,7 +378,7 @@ extension ScanCapture {
 	}
 	
 	public var titleSuggestion: String {
-		var title = parent?.title ?? "Scanned text"
+		var title = parent?.title ?? "扫描文本"
 		if let firstItem = recognizedItemsArray.first {
 			title = firstItem.transcript?.sanitized().whitespaceCondensed() ?? title
 		}
@@ -296,7 +396,7 @@ extension ScanCapture {
 		}
 
 		// Save file
-		let filename = (titleSuggestion + ".text").sanitized().whitespaceCondensed()
+		let filename = (titleSuggestion + ".txt").sanitized().whitespaceCondensed()
 		let url = FileManager
 			.default
 			.temporaryDirectory
@@ -317,7 +417,7 @@ extension ScanCapture {
 extension ScanRecognizedItem {
 	
 	public var titleSuggestion: String {
-		var title = parent?.titleSuggestion ?? "Scanned text"
+		var title = parent?.titleSuggestion ?? "扫描文本"
 		title = transcript?.sanitized().whitespaceCondensed() ?? title
 		return title
 	}
@@ -327,7 +427,7 @@ extension ScanRecognizedItem {
 		guard let str = transcript else { return nil }
 
 		// Save file
-		let filename = titleSuggestion + ".text"
+		let filename = titleSuggestion + ".txt"
 		let url = FileManager
 			.default
 			.temporaryDirectory
@@ -383,11 +483,11 @@ extension ScanRecognizedItem {
 		do {
 			// Create an NSDataDetector to parse the text, searching for various fields of interest.
 			let detector = try NSDataDetector(types: NSTextCheckingAllTypes)
-			let matches = detector.matches(in: text, options: .init(), range: NSRange(location: 0, length: text.count))
+			let fullRange = NSRange(text.startIndex..<text.endIndex, in: text)
+			let matches = detector.matches(in: text, options: .init(), range: fullRange)
 			for match in matches {
-				let matchStartIdx = text.index(text.startIndex, offsetBy: match.range.location)
-				let matchEndIdx = text.index(text.startIndex, offsetBy: match.range.location + match.range.length)
-				let matchedString = String(text[matchStartIdx..<matchEndIdx])
+				guard let range = Range(match.range, in: text) else { continue }
+				let matchedString = String(text[range])
 				
 				if match.resultType == checkingType {
 					

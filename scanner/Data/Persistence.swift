@@ -1,6 +1,6 @@
 //
 //  Persistence.swift
-//  Open Scanner
+//  云鑫全能扫描
 //
 //  Created by Slaven Radic on 2024-09-01.
 //
@@ -10,7 +10,7 @@ import CoreData
 struct PersistenceController {
 	static let shared = PersistenceController()
 	
-	private (set) var spotlightIndexer: NSCoreDataCoreSpotlightDelegate?
+	private var spotlightIndexer: NSCoreDataCoreSpotlightDelegate?
 	
 	let container: NSPersistentCloudKitContainer
 	
@@ -44,9 +44,22 @@ struct PersistenceController {
 		spotlightIndexer?.startSpotlightIndexing()
 		
 		if !inMemory {
-			// Permanent store options
 			container.viewContext.automaticallyMergesChangesFromParent = true
 			container.viewContext.mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
+			purgeExpiredTrash()
+		}
+	}
+	
+	func purgeExpiredTrash() {
+		let request = Scan.fetchRequest()
+		let cutoff = Date().addingTimeInterval(-30 * 24 * 60 * 60)
+		request.predicate = NSPredicate(format: "deletedAt != nil AND deletedAt < %@", cutoff as NSDate)
+		let context = container.viewContext
+		if let expired = try? context.fetch(request) {
+			expired.forEach(context.delete)
+			if context.hasChanges {
+				try? context.save()
+			}
 		}
 	}
 	

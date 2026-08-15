@@ -1,6 +1,6 @@
 //
 //  ViewExtensions.swift
-//  Open Scanner
+//  云鑫全能扫描
 //
 //  Created by Slaven Radic on 2024-09-01.
 //
@@ -11,11 +11,31 @@ import LinkPresentation
 import UIKit
 import ImageIO
 
+enum ScanTheme {
+	static let canvas = adaptive(light: (0.941, 0.957, 0.961), dark: (0.078, 0.110, 0.122))
+	static let card = adaptive(light: (1.000, 1.000, 1.000), dark: (0.129, 0.176, 0.192))
+	static let ink = adaptive(light: (0.090, 0.212, 0.247), dark: (0.890, 0.933, 0.941))
+	static let muted = adaptive(light: (0.290, 0.400, 0.430), dark: (0.640, 0.720, 0.740))
+	static let line = adaptive(light: (0.820, 0.870, 0.880), dark: (0.220, 0.280, 0.300))
+	static let cta = adaptive(light: (0.090, 0.212, 0.247), dark: (0.950, 0.760, 0.280))
+	static let onCta = adaptive(light: (1.000, 1.000, 1.000), dark: (0.090, 0.180, 0.200))
+	static let gold = adaptive(light: (0.720, 0.500, 0.050), dark: (0.950, 0.760, 0.280))
+	static let well = adaptive(light: (0.890, 0.933, 0.941), dark: (0.160, 0.220, 0.240))
+	static let selected = adaptive(light: (0.925, 0.953, 0.957), dark: (0.160, 0.230, 0.250))
+	
+	static func adaptive(light: (CGFloat, CGFloat, CGFloat), dark: (CGFloat, CGFloat, CGFloat)) -> Color {
+		Color(uiColor: UIColor { traits in
+			let rgb = traits.userInterfaceStyle == .dark ? dark : light
+			return UIColor(red: rgb.0, green: rgb.1, blue: rgb.2, alpha: 1)
+		})
+	}
+}
+
 public extension Color {
 	
 	static let background = Color("background")
 	static let foreground = Color("foreground")
-	static let accent = Color("accent")
+	static let accent = Color("brandAccent")
 	
 	
 	init(hex: UInt, alpha: Double = 1) {
@@ -32,11 +52,10 @@ public extension Color {
 var DefaultBackgroundGradient: LinearGradient {
 	LinearGradient(
 		colors: [
-			Color("gradientMainTop"),
-			Color("gradientMainBottom")],
+			ScanTheme.canvas,
+			ScanTheme.canvas],
 		startPoint: .topLeading,
 		endPoint: .bottomTrailing)
-	
 }
 
 func getDocumentsDirectory() -> URL {
@@ -49,7 +68,36 @@ func getTemporaryDirectory() -> URL {
 	return previewURL
 }
 
-class ShareImage: UIActivityItemProvider {
+enum SharePresenter {
+	@discardableResult
+	static func present(_ controller: UIViewController, animated: Bool = true, completion: (() -> Void)? = nil) -> Bool {
+		#if WIDGET
+		return false
+		#else
+		guard let presenter = topViewController() else {
+			completion?()
+			return false
+		}
+		presenter.present(controller, animated: animated, completion: completion)
+		return true
+		#endif
+	}
+	
+	#if !WIDGET
+	static func topViewController() -> UIViewController? {
+		let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+		let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
+		let window = scene?.windows.first(where: \.isKeyWindow) ?? scene?.windows.first
+		var top = window?.rootViewController
+		while let presented = top?.presentedViewController, !presented.isBeingDismissed {
+			top = presented
+		}
+		return top
+	}
+	#endif
+}
+
+class ShareImage: UIActivityItemProvider, @unchecked Sendable {
 	var image: UIImage
 	
 	override var item: Any {
@@ -99,6 +147,19 @@ extension UIImage {
 	
 	var aspectRatio: CGFloat {
 		size.width / size.height
+	}
+	
+	func fittedOnA4() -> UIImage {
+		let page = CGSize(width: 595.2, height: 841.8)
+		let renderer = UIGraphicsImageRenderer(size: page)
+		return renderer.image { _ in
+			UIColor.white.setFill()
+			UIRectFill(CGRect(origin: .zero, size: page))
+			let ratio = min(page.width / size.width, page.height / size.height)
+			let fitted = CGSize(width: size.width * ratio, height: size.height * ratio)
+			let origin = CGPoint(x: (page.width - fitted.width) / 2, y: (page.height - fitted.height) / 2)
+			self.draw(in: CGRect(origin: origin, size: fitted))
+		}
 	}
 	
 	func resizeToWidth(_ width: CGFloat) -> UIImage {
@@ -274,14 +335,3 @@ struct DataTagModifier: ViewModifier {
 	}
 }
 
-extension Date: RawRepresentable {
-	private static let formatter = ISO8601DateFormatter()
-	
-	public var rawValue: String {
-		Date.formatter.string(from: self)
-	}
-	
-	public init?(rawValue: String) {
-		self = Date.formatter.date(from: rawValue) ?? Date()
-	}
-}

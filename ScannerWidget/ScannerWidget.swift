@@ -29,10 +29,10 @@ struct ClassicScanWidget: Widget {
 		IntentConfiguration(kind: kind, intent: ConfigurationIntent.self, provider: Provider(context: PersistenceController.shared.container.viewContext)) { entry in
 			ScannerWidgetEntryView(entry: entry, viewState: .Page)
 				.environment(\.managedObjectContext, persistenceController.container.viewContext)
-				.widgetURL(URL(string: "openscanner://scan/classic"))
+				.widgetURL(AppBrand.scanDeepLink)
 		}
-		.configurationDisplayName("Document Scanner")
-		.description("Open Scanner widget - Document Scanner")
+		.configurationDisplayName("文档扫描")
+		.description("云鑫全能扫描小组件，一键开始扫描")
 		.supportedFamilies([.systemSmall, .accessoryCircular])
 	}
 }

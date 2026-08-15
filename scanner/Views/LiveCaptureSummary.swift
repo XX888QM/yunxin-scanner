@@ -1,6 +1,6 @@
 //
 //  LiveCaptureSummary.swift
-//  Open Scanner
+//  云鑫全能扫描
 //
 //  Created by Slaven Radic on 2024-09-01.
 //
@@ -33,7 +33,7 @@ struct LiveCaptureSummary: View {
 					.opacity(showingMenuFor == nil || showingMenuFor == nil ? 1 : 0)
 					.animation(.default, value: showingMenuFor)
 			}
-			.accessibilityLabel("View scan image")
+			.accessibilityLabel("查看扫描图")
 			
 			LazyVStack(alignment: .leading) {
 				
@@ -79,19 +79,19 @@ struct LiveCaptureSummary: View {
 		let item = ShareImage(placeholderItem: data)
 		let activityViewController = UIActivityViewController(activityItems: [item], applicationActivities: nil)
 		
-		UIApplication.shared.windows.first?.rootViewController?.present(activityViewController, animated: true, completion: nil)
+		SharePresenter.present(activityViewController)
 	}
 	
 	func shareText() {
 		if let url = capture.textDocument {
 			let activityVC = UIActivityViewController(activityItems: [url], applicationActivities: nil)
-			UIApplication.shared.windows.first?.rootViewController?.present(activityVC, animated: true, completion: nil)
+			SharePresenter.present(activityVC)
 		}
 	}
 	
 	var ocrButton: some View {
 		Button { } label: {
-			Label("Detect text", systemImage: "text.viewfinder")
+			Label("识别文字", systemImage: "text.viewfinder")
 		}
 		.padding(.top)
 	}

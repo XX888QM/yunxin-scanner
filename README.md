@@ -1,44 +1,36 @@
-# Open Scanner
+# 云鑫全能扫描
 
-Open Scanner is a fast, free document scanning app for iPhone. You can [download it from the App Store](https://apps.apple.com/app/id6578414558).
+云鑫全能扫描是一款 iPhone 文档扫描 App，用来拍收据、笔记、教材和其他纸质内容。扫描件保存在本机资料库，并可通过你自己的 iCloud 同步到其他设备。
 
-## About the app
+本项目基于 [Open Scanner](https://github.com/pencilresearch/OpenScanner)（MIT 协议）改编，已改成云鑫自己的应用标识、中文界面和品牌页。
 
-### What is Open Scanner?
+## 功能
 
-Open Scanner scans your receipts, notes, textbooks, and anything else you point your iPhone at.
+- 调用系统文档相机扫描纸质内容
+- 本地资料库管理扫描件
+- 可选记录拍摄地点
+- 导出 PDF / 文本
+- 桌面小组件一键开扫
+- 无广告、无内购、无订阅
 
-It saves your scans into its built-in library, and syncs them to all your devices.
+## 权限
 
-Unlike other scanner apps, Open Scanner is free, and always will be: no ads, no in-app purchases, no subscriptions.
+- **相机**：拍摄和扫描，必须授权
+- **定位**：可选，仅用于在扫描件上标注地点
 
-### Why should I trust Open Scanner?
+## 工程配置
 
-Open Scanner is open source (MIT License). That means another app developer can take the source code and audit it, or republish it as their own app.
+- 显示名：云鑫全能扫描
+- Bundle ID：`com.yunxin.scanner`
+- 小组件：`com.yunxin.scanner.widget`
+- Team：`GQ88TJ8DVY`
+- iCloud 容器：`iCloud.com.yunxin.scanner`
+- App Group：`group.com.yunxin.scanner`
 
-You can even run your own private version of Open Scanner on your iPhone, if you’re adventurous.
+第一次用 Xcode 打开时，在 Signing & Capabilities 里确认已勾选 iCloud（CloudKit）和 App Groups。自动签名一般会在你的开发者账号下创建对应容器。
 
-### What permissions does Open Scanner ask for?
+技术栈：Swift / SwiftUI，Core Data 本地存储，CloudKit 同步。支持 iOS 16.0+。
 
-Open Scanner will prompt you for the following permissions:
+## 开源说明
 
- - **Camera**: Required for scanning your documents.
- - **Location**: Optional. If you grant location permission, Open Scanner will annotate your scans with location data.
-
-### What data does Open Scanner collect?
-
-Please see [Open Scanner's privacy policy](https://openscanner.app/#privacy).
-
-### Who made Open Scanner?
-
-[Pencil Research](https://pencilresearch.com).
-
-## About this project
-
-This project's purpose is to provide iPhone users with a free (and ad-free), privacy-respecting, and auditable document scanning app.
-
-Open Scanner is written in Swift and built with SwiftUI. It uses Core Data for data storage, and CloudKit for synchronization. It supports iOS 16.0+ and visionOS 1.2+.
-
-Contributions to the project, either as issues or pull requests, are welcome.
-
-The version numbers in [Releases](https://github.com/pencilresearch/OpenScanner/releases) correspond to the version numbers in Open Scanner's App Store listing.
+原始项目由 Pencil Research 以 MIT 协议发布。你可以自由使用、修改和再发布，但必须保留原许可证与版权声明。

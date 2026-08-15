@@ -125,13 +125,13 @@ struct CaptureSummary: View {
 		let item = ShareImage(placeholderItem: data)
 		let activityViewController = UIActivityViewController(activityItems: [item], applicationActivities: nil)
 		
-		UIApplication.shared.windows.first?.rootViewController?.present(activityViewController, animated: true, completion: nil)
+		SharePresenter.present(activityViewController)
 	}
 	
 	func shareText() {
 		if let url = capture.textDocument {
 			let activityVC = UIActivityViewController(activityItems: [url], applicationActivities: nil)
-			UIApplication.shared.windows.first?.rootViewController?.present(activityVC, animated: true, completion: nil)
+			SharePresenter.present(activityVC)
 		}
 	}
 

@@ -37,12 +37,10 @@ struct Provider: IntentTimelineProvider {
 		
 		let sort = NSSortDescriptor(key: "order", ascending: true)
 		
-		let sortDescriptor = NSSortDescriptor(keyPath: \Scan.order, ascending: true)
 		let request = NSFetchRequest<Scan>(entityName: "Scan")
 		request.sortDescriptors = [sort]
 		do {
-			let dates = try viewContext.fetch(request)
-			
+			_ = try viewContext.fetch(request)
 			entries.append(createEntry())
 		}
 		catch {
