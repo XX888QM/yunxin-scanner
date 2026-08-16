@@ -3,6 +3,7 @@
 //  云鑫全能扫描
 //
 
+import AVFoundation
 import CoreData
 import SwiftUI
 import UniformTypeIdentifiers
@@ -77,7 +78,7 @@ struct ScanDetailView: View {
 		}
 		.onAppear {
 			titleValue = scan.title ?? ""
-			watermarkDraft = scan.watermarkText ?? L10n.t("仅用于办理业务", "For official use only")
+			ensureIdentityWatermark()
 			revealIfAllowed()
 		}
 		.onDisappear {
@@ -121,24 +122,45 @@ struct ScanDetailView: View {
 	@ViewBuilder
 	var detailToolbar: some View {
 		Button {
+			scan.fave.toggle()
+			ScanSave.context(viewContext)
+		} label: {
+			Image(systemName: scan.fave ? "star.fill" : "star")
+				.frame(minWidth: 44, minHeight: 44)
+		}
+		.accessibilityLabel(scan.fave ? L10n.t("取消收藏", "Remove from favorites") : L10n.t("收藏", "Add to favorites"))
+		
+		Button {
 			toggleLock()
 		} label: {
 			Image(systemName: scan.locked ? "lock.fill" : "lock.open")
 				.frame(minWidth: 44, minHeight: 44)
 		}
-		.accessibilityLabel(scan.locked ? L10n.t("已锁定", "Locked") : L10n.t("未锁定", "Unlocked"))
+		.accessibilityLabel(scan.locked ? L10n.t("解锁这份扫描件", "Unlock this scan") : L10n.t("锁定这份扫描件", "Lock this scan"))
+		.accessibilityValue(scan.locked ? L10n.t("已锁定", "Locked") : L10n.t("未锁定", "Unlocked"))
 		
 		Button { showExport = true } label: {
-			Image(systemName: "square.and.arrow.down")
+			Image(systemName: "square.and.arrow.up")
 				.frame(minWidth: 44, minHeight: 44)
 		}
-		.accessibilityLabel(L10n.t("保存", "Save"))
+		.accessibilityLabel(L10n.t("导出", "Export"))
+		.accessibilityHint(L10n.t("打开导出选项", "Opens export options"))
 		
 		Button(role: .destructive) { showDeleteConfirm = true } label: {
 			Image(systemName: "trash")
 				.frame(minWidth: 44, minHeight: 44)
 		}
 		.accessibilityLabel(L10n.t("删除", "Delete"))
+	}
+	
+	var redactionNotice: String {
+		if scan.canRedactSensitiveNumbers {
+			return L10n.t("导出时会遮住识别到的证件号。请在导出后自行核对一遍。", "The ID number we detected will be covered on export. Please double-check the result.")
+		}
+		if ocr.isRunning(scan) {
+			return L10n.t("正在识别，识别完才能判断能否遮住号码。", "Still recognizing — we’ll know if the number can be covered once it finishes.")
+		}
+		return L10n.t("没有识别到成串的证件号，导出时不会自动遮挡。请自行确认是否需要处理。", "No long ID number was detected, so nothing will be covered automatically. Please check before sharing.")
 	}
 	
 	func revealIfAllowed() {
@@ -171,7 +193,7 @@ struct ScanDetailView: View {
 				}
 				Text(L10n.t("\(scan.capturesArray.count) 页", "\(scan.capturesArray.count) pages"))
 				if let timestamp = scan.timestamp {
-					Text(timestamp, style: .date)
+					Text(ScanDateFormat.label(timestamp))
 				}
 			}
 			.font(.system(size: 14))
@@ -198,6 +220,9 @@ struct ScanDetailView: View {
 				ForEach(ScanCategory.allCases) { category in
 					Button {
 						scan.scanCategory = category
+						if category == .identity {
+							ensureIdentityWatermark()
+						}
 						ScanSave.context(viewContext)
 					} label: {
 						Text(category.title)
@@ -206,8 +231,11 @@ struct ScanDetailView: View {
 							.padding(.horizontal, 12)
 							.frame(minHeight: 36)
 							.background(scan.scanCategory == category ? ScanTheme.cta : ScanTheme.well, in: Capsule())
+							.contentShape(Capsule())
+							.frame(minHeight: 44)
 					}
 					.buttonStyle(SettingsPressStyle())
+					.accessibilityAddTraits(scan.scanCategory == category ? [.isSelected] : [])
 				}
 			}
 		}
@@ -268,9 +296,16 @@ struct ScanDetailView: View {
 					Label(L10n.t("后移", "Move later"), systemImage: "arrow.right")
 				}
 				Button(role: .destructive) {
+					let wasLastPage = scan.capturesArray.count <= 1
 					viewContext.delete(capture)
-					reindex()
-					ScanSave.context(viewContext)
+					if wasLastPage {
+						scan.moveToTrash()
+						ScanSave.context(viewContext)
+						close()
+					} else {
+						reindex()
+						ScanSave.context(viewContext)
+					}
 				} label: {
 					Label(L10n.t("删除此页", "Delete page"), systemImage: "trash")
 				}
@@ -382,10 +417,19 @@ struct ScanDetailView: View {
 				}
 				.buttonStyle(SettingsPressStyle())
 			} else {
-				Text(L10n.t("先加第二页（反面），再合成。导出时会涂黑长数字。", "Add the back page first. Long numbers are redacted on export."))
+				Text(L10n.t("先加第二页（反面），再合成。", "Add the back page first, then combine."))
 					.font(.system(size: 15))
 					.foregroundColor(ScanTheme.muted)
 			}
+			
+			Label {
+				Text(redactionNotice)
+			} icon: {
+				Image(systemName: scan.canRedactSensitiveNumbers ? "checkmark.shield" : "exclamationmark.triangle")
+			}
+			.font(.system(size: 14))
+			.foregroundColor(scan.canRedactSensitiveNumbers ? ScanTheme.muted : ScanTheme.gold)
+			.fixedSize(horizontal: false, vertical: true)
 		}
 		.padding(16)
 		.background(ScanTheme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -393,13 +437,22 @@ struct ScanDetailView: View {
 	}
 	
 	var hintCard: some View {
-		Text(L10n.t("点开某一页，就能用系统标注签名、划线和涂黑。", "Open a page to sign, underline, or redact with system Markup."))
-			.font(.system(size: 14))
-			.foregroundColor(ScanTheme.muted)
+		VStack(alignment: .leading, spacing: 6) {
+			Text(L10n.t("点开某一页，就能用系统标注签名、划线和涂黑。", "Open a page to sign, underline, or redact with system Markup."))
+			Text(L10n.t(
+				"分类只用来整理和筛选。其中「收据」会尝试自动命名，「证件」可以合成正反面并遮挡号码。",
+				"Categories are for filing and filtering. Receipts get an auto-suggested name, and IDs can be combined front-and-back with the number covered."
+			))
+		}
+		.font(.system(size: 14))
+		.foregroundColor(ScanTheme.muted)
+		.fixedSize(horizontal: false, vertical: true)
 	}
 	
 	func saveTitle() {
+		guard scan.title != titleValue else { return }
 		scan.title = titleValue
+		scan.lastUpdate = Date()
 		ScanSave.context(viewContext)
 	}
 	
@@ -412,6 +465,10 @@ struct ScanDetailView: View {
 				}
 			}
 		} else {
+			guard ScanAuth.isAvailable else {
+				AppState.shared.presentError(.biometryUnavailable)
+				return
+			}
 			scan.locked = true
 			ScanSave.context(viewContext)
 		}
@@ -437,15 +494,22 @@ struct ScanDetailView: View {
 		scan.lastUpdate = Date()
 	}
 	
+	func ensureIdentityWatermark() {
+		let fallback = L10n.t("仅用于办理业务", "For official use only")
+		if scan.scanCategory == .identity, (scan.watermarkText ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+			scan.watermarkText = fallback
+			ScanSave.context(viewContext)
+		}
+		watermarkDraft = scan.watermarkText ?? fallback
+	}
+	
 	func composeIdentity() {
 		let pages = scan.capturesArray
 		guard pages.count >= 2, let front = pages[0].image, let back = pages[1].image else { return }
-		scan.watermarkText = watermarkDraft
-		let composed = ScanImageFX.composeIdentity(front: front, back: back, watermark: watermarkDraft)
+		ensureIdentityWatermark()
+		let composed = ScanImageFX.composeIdentity(front: front, back: back)
 		ScanImport.replace(pages[0], with: composed)
-		for extra in pages.dropFirst() {
-			viewContext.delete(extra)
-		}
+		viewContext.delete(pages[1])
 		reindex()
 		ScanSave.context(viewContext)
 	}
@@ -470,10 +534,16 @@ struct ScanExportSheet: View {
 	@State private var filter: ScanExportFilter = .color
 	@State private var paper: ScanExportPaper = .original
 	@State private var kind = "pdf"
-	@State private var folderMessage: String?
+	@State private var result: ExportResult?
+	
+	struct ExportResult: Identifiable {
+		let id = UUID()
+		let succeeded: Bool
+		let message: String
+	}
 	
 	var options: ScanExportOptions {
-		ScanExportOptions(quality: quality, filter: filter, paper: paper, searchable: true, watermark: scan.watermarkText, redactDigits: scan.scanCategory == .identity)
+		ScanExportOptions(quality: quality, filter: filter, paper: paper, searchable: true, watermark: scan.resolvedWatermark, redactDigits: scan.scanCategory == .identity)
 	}
 	
 	var folderButtonTitle: String {
@@ -521,18 +591,42 @@ struct ScanExportSheet: View {
 						}
 						if kind != "text" {
 							exportButton(L10n.t("打印", "Print"), prominent: false) {
-								ScanPrinter.print(images: scan.exportImages(options: options))
+								let images = scan.exportImages(options: options)
+								guard !images.isEmpty else {
+									show(false, L10n.t("没有可导出的页面。", "There are no pages to export."))
+									return
+								}
+								ScanPrinter.print(images: images)
 							}
 						}
 						exportButton(folderButtonTitle, prominent: false) {
 							saveToFolder()
 						}
 					}
-					if let folderMessage {
-						Text(folderMessage)
-							.font(.system(size: 14))
-							.foregroundColor(ScanTheme.muted)
-							.frame(maxWidth: .infinity, alignment: .leading)
+					if let result {
+						HStack(spacing: 12) {
+							Image(systemName: result.succeeded ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+								.font(.system(size: 24, weight: .semibold))
+								.foregroundColor(result.succeeded ? Color(red: 0.13, green: 0.62, blue: 0.35) : ScanTheme.gold)
+							Text(result.message)
+								.font(.system(size: 16, weight: .semibold))
+								.foregroundColor(ScanTheme.ink)
+								.fixedSize(horizontal: false, vertical: true)
+							Spacer(minLength: 0)
+						}
+						.padding(16)
+						.frame(maxWidth: .infinity, alignment: .leading)
+						.background(
+							(result.succeeded ? Color(red: 0.13, green: 0.62, blue: 0.35) : ScanTheme.gold).opacity(0.12),
+							in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+						)
+						.overlay(
+							RoundedRectangle(cornerRadius: 14, style: .continuous)
+								.stroke((result.succeeded ? Color(red: 0.13, green: 0.62, blue: 0.35) : ScanTheme.gold).opacity(0.45), lineWidth: 1)
+						)
+						.transition(.move(edge: .bottom).combined(with: .opacity))
+						.accessibilityElement(children: .combine)
+						.accessibilityAddTraits(.isStaticText)
 					}
 				}
 				.padding(20)
@@ -576,8 +670,11 @@ struct ScanExportSheet: View {
 				.padding(.horizontal, 12)
 				.frame(minHeight: 36)
 				.background(active ? ScanTheme.cta : ScanTheme.well, in: Capsule())
+				.contentShape(Capsule())
+				.frame(minHeight: 44)
 		}
 		.buttonStyle(SettingsPressStyle())
+		.accessibilityAddTraits(active ? [.isSelected] : [])
 	}
 	
 	func exportButton(_ title: String, prominent: Bool, action: @escaping () -> Void) -> some View {
@@ -610,25 +707,39 @@ struct ScanExportSheet: View {
 		default:
 			items = [scan.pdfDocumentFile(options: options)].compactMap { $0 }
 		}
-		guard !items.isEmpty else { return }
+		guard !items.isEmpty else {
+			show(false, L10n.t("没有可导出的页面。", "There are no pages to export."))
+			return
+		}
 		SharePresenter.present(UIActivityViewController(activityItems: items, applicationActivities: nil))
+	}
+	
+	func show(_ succeeded: Bool, _ message: String) {
+		withAnimation(.easeOut(duration: 0.2)) {
+			result = ExportResult(succeeded: succeeded, message: message)
+		}
 	}
 	
 	func saveToPhotos() {
 		remember()
 		let images = scan.exportImages(options: options)
-		guard !images.isEmpty else { return }
+		guard !images.isEmpty else {
+			show(false, L10n.t("没有可导出的页面。", "There are no pages to export."))
+			return
+		}
 		ScanPhotoLibrary.save(images) { ok in
-			folderMessage = ok
-				? L10n.t("已保存到相册。", "Saved to Photos.")
-				: L10n.t("没能保存到相册。", "Couldn’t save to Photos.")
+			if ok {
+				show(true, L10n.t("已保存 \(images.count) 张到相册", "Saved \(images.count) image(s) to Photos"))
+			} else {
+				show(false, L10n.t("没能保存到相册", "Couldn’t save to Photos"))
+			}
 		}
 	}
 	
 	func canExportText() -> Bool {
 		guard kind == "text" else { return true }
 		guard scan.totalRecognizedItems > 0 else {
-			folderMessage = L10n.t("还没有识别文字。先回到详情点「开始识别」。", "No text yet. Recognize text on the scan first.")
+			show(false, L10n.t("还没有识别文字。先回到详情点「开始识别」。", "No text yet. Recognize text on the scan first."))
 			return false
 		}
 		return true
@@ -646,13 +757,18 @@ struct ScanExportSheet: View {
 		default:
 			urls = [scan.pdfDocumentFile(options: options)].compactMap { $0 }
 		}
-		guard !urls.isEmpty else { return }
-		if ScanFolderStore.resolvedURL() == nil {
-			folderMessage = L10n.t("还没选定文件夹。去设置里选一个。", "Choose a folder in Settings first.")
-		} else if urls.allSatisfy({ ScanFolderStore.save($0) }) {
-			folderMessage = L10n.t("已保存到常用文件夹。", "Saved to your folder.")
+		guard !urls.isEmpty else {
+			show(false, L10n.t("没有可导出的页面。", "There are no pages to export."))
+			return
+		}
+		if let folder = ScanFolderStore.resolvedURL() {
+			if urls.allSatisfy({ ScanFolderStore.save($0) }) {
+				show(true, L10n.t("已保存到「\(folder.lastPathComponent)」", "Saved to “\(folder.lastPathComponent)”"))
+			} else {
+				show(false, L10n.t("没能写进这个文件夹，请在设置里重新选一次", "Couldn’t write to that folder. Pick it again in Settings."))
+			}
 		} else {
-			folderMessage = L10n.t("没能写进这个文件夹，请在设置里重新选一次。", "Couldn’t write to that folder. Pick it again in Settings.")
+			show(false, L10n.t("还没选定文件夹，去设置里选一个", "Choose a folder in Settings first."))
 		}
 	}
 }
@@ -716,29 +832,49 @@ struct ReceiptConfirmSheet: View {
 struct LiveTextScanView: View {
 	@Environment(\.dismiss) private var dismiss
 	@State private var copied = false
+	@State private var cameraStatus = AVCaptureDevice.authorizationStatus(for: .video)
 	
 	var body: some View {
 		NavigationView {
 			ZStack {
-				if DataScannerViewController.isSupported, DataScannerViewController.isAvailable {
+				if !DataScannerViewController.isSupported {
+					Text(L10n.t("这台设备不能实时识字。", "Live text isn’t available on this device."))
+						.foregroundColor(ScanTheme.muted)
+						.padding()
+				} else if cameraStatus == .denied || cameraStatus == .restricted {
+					VStack(spacing: 14) {
+						Text(L10n.t("需要相机权限才能识字扫码。", "Camera access is needed for live text."))
+							.foregroundColor(ScanTheme.muted)
+							.multilineTextAlignment(.center)
+						Button(L10n.t("去设置", "Settings")) { ScanAuth.openSettings() }
+							.font(.system(size: 16, weight: .semibold))
+							.foregroundColor(ScanTheme.onCta)
+							.frame(minHeight: 48)
+							.padding(.horizontal, 24)
+							.background(ScanTheme.cta, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+					}
+					.padding()
+				} else if DataScannerViewController.isAvailable {
 					LiveTextScannerRepresentable { text in
 						UIPasteboard.general.string = text
 						copied = true
 					}
 					.ignoresSafeArea()
 				} else {
-					Text(L10n.t("这台设备不能实时识字。", "Live text isn’t available on this device."))
+					Text(L10n.t("相机正被占用，请稍后再试。", "The camera is busy. Try again in a moment."))
 						.foregroundColor(ScanTheme.muted)
 						.padding()
 				}
-				VStack {
-					Spacer()
-					Text(copied ? L10n.t("已复制", "Copied") : L10n.t("对准文字或二维码，点一下即可复制。", "Point at text or a QR code, then tap to copy."))
-						.font(.system(size: 15, weight: .medium))
-						.foregroundColor(ScanTheme.ink)
-						.padding(14)
-						.background(ScanTheme.card, in: Capsule())
-						.padding(.bottom, 24)
+				if DataScannerViewController.isSupported, cameraStatus != .denied, cameraStatus != .restricted {
+					VStack {
+						Spacer()
+						Text(copied ? L10n.t("已复制", "Copied") : L10n.t("对准文字或二维码，点一下即可复制。", "Point at text or a QR code, then tap to copy."))
+							.font(.system(size: 15, weight: .medium))
+							.foregroundColor(ScanTheme.ink)
+							.padding(14)
+							.background(ScanTheme.card, in: Capsule())
+							.padding(.bottom, 24)
+					}
 				}
 			}
 			.navigationTitle(L10n.t("识字 / 扫码", "Live text"))
@@ -746,6 +882,15 @@ struct LiveTextScanView: View {
 			.toolbar {
 				ToolbarItem(placement: .cancellationAction) {
 					Button(L10n.t("完成", "Done")) { dismiss() }
+				}
+			}
+			.onAppear {
+				if cameraStatus == .notDetermined {
+					AVCaptureDevice.requestAccess(for: .video) { _ in
+						DispatchQueue.main.async {
+							cameraStatus = AVCaptureDevice.authorizationStatus(for: .video)
+						}
+					}
 				}
 			}
 		}
@@ -814,7 +959,7 @@ struct RecentlyDeletedView: View {
 					Text(scan.title ?? L10n.t("未命名", "Untitled"))
 						.font(.system(size: 17, weight: .semibold))
 					if let deletedAt = scan.deletedAt {
-						Text(L10n.t("删除于 ", "Deleted ") + deletedAt.formatted(date: .abbreviated, time: .shortened))
+						Text(L10n.t("删除于 ", "Deleted ") + ScanDateFormat.label(deletedAt))
 							.font(.system(size: 13))
 							.foregroundColor(ScanTheme.muted)
 					}

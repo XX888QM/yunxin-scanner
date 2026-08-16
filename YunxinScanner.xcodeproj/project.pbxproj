@@ -7,8 +7,6 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
-		A30439A128A317B0002DE651 /* PageScanSummary.swift in Sources */ = {isa = PBXBuildFile; fileRef = A30439A028A317B0002DE651 /* PageScanSummary.swift */; };
-		A30A91D1288A3AB800D8228B /* DataScannerViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A30A91D0288A3AB800D8228B /* DataScannerViewController.swift */; };
 		A30A91D5288DB6CA00D8228B /* AppState.swift in Sources */ = {isa = PBXBuildFile; fileRef = A30A91D4288DB6CA00D8228B /* AppState.swift */; };
 		A30E5C8E288A2FF40099985F /* scannerApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A30E5C8D288A2FF40099985F /* scannerApp.swift */; };
 		A30E5C90288A2FF40099985F /* Persistence.swift in Sources */ = {isa = PBXBuildFile; fileRef = A30E5C8F288A2FF40099985F /* Persistence.swift */; };
@@ -19,17 +17,9 @@
 		A30E5CA5288A2FF50099985F /* scannerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A30E5CA4288A2FF50099985F /* scannerTests.swift */; };
 		A30E5CAF288A2FF50099985F /* scannerUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A30E5CAE288A2FF50099985F /* scannerUITests.swift */; };
 		A30E5CB1288A2FF50099985F /* scannerUITestsLaunchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A30E5CB0288A2FF50099985F /* scannerUITestsLaunchTests.swift */; };
-		A30FC73B2892033000C75CFB /* LiveScanSummary.swift in Sources */ = {isa = PBXBuildFile; fileRef = A30FC73A2892033000C75CFB /* LiveScanSummary.swift */; };
 		A30FC73D2892200900C75CFB /* DataExtensions.swift in Sources */ = {isa = PBXBuildFile; fileRef = A30FC73C2892200900C75CFB /* DataExtensions.swift */; };
-		A30FC73F289248C300C75CFB /* LiveCaptureSummary.swift in Sources */ = {isa = PBXBuildFile; fileRef = A30FC73E289248C300C75CFB /* LiveCaptureSummary.swift */; };
-		A30FC7412893496400C75CFB /* DocumentCameraWrapper.swift in Sources */ = {isa = PBXBuildFile; fileRef = A30FC7402893496400C75CFB /* DocumentCameraWrapper.swift */; };
-		A30FC7432893BAA700C75CFB /* TaskButton.swift in Sources */ = {isa = PBXBuildFile; fileRef = A30FC7422893BAA700C75CFB /* TaskButton.swift */; };
-		A30FC748289479A300C75CFB /* ToolButton.swift in Sources */ = {isa = PBXBuildFile; fileRef = A30FC747289479A300C75CFB /* ToolButton.swift */; };
-		A30FC74A289495A500C75CFB /* InfoButton.swift in Sources */ = {isa = PBXBuildFile; fileRef = A30FC749289495A500C75CFB /* InfoButton.swift */; };
 		A30FC74C28949B9500C75CFB /* AboutView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A30FC74B28949B9500C75CFB /* AboutView.swift */; };
-		A30FC74E2894F6D500C75CFB /* ZoomableScrollView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A30FC74D2894F6D500C75CFB /* ZoomableScrollView.swift */; };
 		A30FC7522895A22700C75CFB /* QuickLookController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A30FC7512895A22700C75CFB /* QuickLookController.swift */; };
-		A3134DAA28B57477001A3EF3 /* RecognizedItemView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A3134DA928B57477001A3EF3 /* RecognizedItemView.swift */; };
 		A3233D3128BC49B60088268F /* WidgetKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A3233D3028BC49B60088268F /* WidgetKit.framework */; };
 		A3233D3328BC49B60088268F /* SwiftUI.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A3233D3228BC49B60088268F /* SwiftUI.framework */; };
 		A3233D3628BC49B60088268F /* ScannerWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = A3233D3528BC49B60088268F /* ScannerWidget.swift */; };
@@ -46,15 +36,12 @@
 		A3233D4D28BC94CB0088268F /* AppState.swift in Sources */ = {isa = PBXBuildFile; fileRef = A30A91D4288DB6CA00D8228B /* AppState.swift */; };
 		A3233D4E28BC95030088268F /* ViewExtensions.swift in Sources */ = {isa = PBXBuildFile; fileRef = A325C2D1288F75C800E83CF6 /* ViewExtensions.swift */; };
 		A3233D4F28BEE12C0088268F /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A30E5C96288A2FF50099985F /* Assets.xcassets */; };
-		A325C2C9288B8E9600E83CF6 /* OpenScannerButton.swift in Sources */ = {isa = PBXBuildFile; fileRef = A325C2C8288B8E9600E83CF6 /* OpenScannerButton.swift */; };
 		A325C2D0288F0F0200E83CF6 /* PageScan.swift in Sources */ = {isa = PBXBuildFile; fileRef = A325C2CF288F0F0200E83CF6 /* PageScan.swift */; };
 		A325C2D2288F75C800E83CF6 /* ViewExtensions.swift in Sources */ = {isa = PBXBuildFile; fileRef = A325C2D1288F75C800E83CF6 /* ViewExtensions.swift */; };
-		A3A4F88C289DE36300986816 /* SmallGlyphButton.swift in Sources */ = {isa = PBXBuildFile; fileRef = A3A4F88B289DE36300986816 /* SmallGlyphButton.swift */; };
 		A3B9F72E28A6F97C00EEDDFF /* StringMetrics.swift in Sources */ = {isa = PBXBuildFile; fileRef = A3B9F72D28A6F97C00EEDDFF /* StringMetrics.swift */; };
 		A3B9F73028AF007300EEDDFF /* AppIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = A3B9F72F28AF007300EEDDFF /* AppIntents.swift */; };
 		A3B9F73228AF021000EEDDFF /* NavigationManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A3B9F73128AF021000EEDDFF /* NavigationManager.swift */; };
 		A3DE6DD9289C303D00A7E740 /* HomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A3DE6DD8289C303D00A7E740 /* HomeView.swift */; };
-		A3DE6DDB289C365400A7E740 /* ScanStartPicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = A3DE6DDA289C365400A7E740 /* ScanStartPicker.swift */; };
 		B10A000228C00001000CA002 /* ScanKit.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10A000128C00001000CA001 /* ScanKit.swift */; };
 		B10A000428C00001000CA004 /* ScanWorkspace.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10A000328C00001000CA003 /* ScanWorkspace.swift */; };
 		B10A000528C00001000CA005 /* ScanKit.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10A000128C00001000CA001 /* ScanKit.swift */; };
@@ -99,8 +86,6 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
-		A30439A028A317B0002DE651 /* PageScanSummary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PageScanSummary.swift; sourceTree = "<group>"; };
-		A30A91D0288A3AB800D8228B /* DataScannerViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DataScannerViewController.swift; sourceTree = "<group>"; };
 		A30A91D4288DB6CA00D8228B /* AppState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppState.swift; sourceTree = "<group>"; };
 		A30E5C8A288A2FF40099985F /* scanner.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = scanner.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A30E5C8D288A2FF40099985F /* scannerApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = scannerApp.swift; sourceTree = "<group>"; };
@@ -115,17 +100,9 @@
 		A30E5CAA288A2FF50099985F /* scannerUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = scannerUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		A30E5CAE288A2FF50099985F /* scannerUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = scannerUITests.swift; sourceTree = "<group>"; };
 		A30E5CB0288A2FF50099985F /* scannerUITestsLaunchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = scannerUITestsLaunchTests.swift; sourceTree = "<group>"; };
-		A30FC73A2892033000C75CFB /* LiveScanSummary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveScanSummary.swift; sourceTree = "<group>"; };
 		A30FC73C2892200900C75CFB /* DataExtensions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DataExtensions.swift; sourceTree = "<group>"; };
-		A30FC73E289248C300C75CFB /* LiveCaptureSummary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveCaptureSummary.swift; sourceTree = "<group>"; };
-		A30FC7402893496400C75CFB /* DocumentCameraWrapper.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DocumentCameraWrapper.swift; sourceTree = "<group>"; };
-		A30FC7422893BAA700C75CFB /* TaskButton.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TaskButton.swift; sourceTree = "<group>"; };
-		A30FC747289479A300C75CFB /* ToolButton.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ToolButton.swift; sourceTree = "<group>"; };
-		A30FC749289495A500C75CFB /* InfoButton.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InfoButton.swift; sourceTree = "<group>"; };
 		A30FC74B28949B9500C75CFB /* AboutView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AboutView.swift; sourceTree = "<group>"; };
-		A30FC74D2894F6D500C75CFB /* ZoomableScrollView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZoomableScrollView.swift; sourceTree = "<group>"; };
 		A30FC7512895A22700C75CFB /* QuickLookController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickLookController.swift; sourceTree = "<group>"; };
-		A3134DA928B57477001A3EF3 /* RecognizedItemView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecognizedItemView.swift; sourceTree = "<group>"; };
 		A3233D2F28BC49B60088268F /* ScannerWidgetExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = ScannerWidgetExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		A3233D3028BC49B60088268F /* WidgetKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = WidgetKit.framework; path = System/Library/Frameworks/WidgetKit.framework; sourceTree = SDKROOT; };
 		A3233D3228BC49B60088268F /* SwiftUI.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SwiftUI.framework; path = System/Library/Frameworks/SwiftUI.framework; sourceTree = SDKROOT; };
@@ -136,16 +113,13 @@
 		A3233D4428BC4BF80088268F /* WidgetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WidgetView.swift; sourceTree = "<group>"; };
 		A3233D4628BC4C830088268F /* TimelineProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TimelineProvider.swift; sourceTree = "<group>"; };
 		A3233D4928BC4ECC0088268F /* TimelineEntry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TimelineEntry.swift; sourceTree = "<group>"; };
-		A325C2C8288B8E9600E83CF6 /* OpenScannerButton.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OpenScannerButton.swift; sourceTree = "<group>"; };
 		A325C2CC288DCAEF00E83CF6 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		A325C2CF288F0F0200E83CF6 /* PageScan.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PageScan.swift; sourceTree = "<group>"; };
 		A325C2D1288F75C800E83CF6 /* ViewExtensions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ViewExtensions.swift; sourceTree = "<group>"; };
-		A3A4F88B289DE36300986816 /* SmallGlyphButton.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SmallGlyphButton.swift; sourceTree = "<group>"; };
 		A3B9F72D28A6F97C00EEDDFF /* StringMetrics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StringMetrics.swift; sourceTree = "<group>"; };
 		A3B9F72F28AF007300EEDDFF /* AppIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppIntents.swift; sourceTree = "<group>"; };
 		A3B9F73128AF021000EEDDFF /* NavigationManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NavigationManager.swift; sourceTree = "<group>"; };
 		A3DE6DD8289C303D00A7E740 /* HomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeView.swift; sourceTree = "<group>"; };
-		A3DE6DDA289C365400A7E740 /* ScanStartPicker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanStartPicker.swift; sourceTree = "<group>"; };
 		B10A000128C00001000CA001 /* ScanKit.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanKit.swift; sourceTree = "<group>"; };
 		B10A000328C00001000CA003 /* ScanWorkspace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanWorkspace.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -257,10 +231,7 @@
 		A30FC7382891ACA800C75CFB /* UIKit */ = {
 			isa = PBXGroup;
 			children = (
-				A30FC7402893496400C75CFB /* DocumentCameraWrapper.swift */,
-				A30A91D0288A3AB800D8228B /* DataScannerViewController.swift */,
 				A30FC7512895A22700C75CFB /* QuickLookController.swift */,
-				A30FC74D2894F6D500C75CFB /* ZoomableScrollView.swift */,
 			);
 			path = UIKit;
 			sourceTree = "<group>";
@@ -278,11 +249,6 @@
 		A30FC7462894799300C75CFB /* Buttons */ = {
 			isa = PBXGroup;
 			children = (
-				A325C2C8288B8E9600E83CF6 /* OpenScannerButton.swift */,
-				A30FC7422893BAA700C75CFB /* TaskButton.swift */,
-				A30FC749289495A500C75CFB /* InfoButton.swift */,
-				A30FC747289479A300C75CFB /* ToolButton.swift */,
-				A3A4F88B289DE36300986816 /* SmallGlyphButton.swift */,
 			);
 			path = Buttons;
 			sourceTree = "<group>";
@@ -306,12 +272,7 @@
 			children = (
 				A30FC74B28949B9500C75CFB /* AboutView.swift */,
 				A3DE6DD8289C303D00A7E740 /* HomeView.swift */,
-				A30FC73E289248C300C75CFB /* LiveCaptureSummary.swift */,
-				A30FC73A2892033000C75CFB /* LiveScanSummary.swift */,
 				A325C2CF288F0F0200E83CF6 /* PageScan.swift */,
-				A30439A028A317B0002DE651 /* PageScanSummary.swift */,
-				A3134DA928B57477001A3EF3 /* RecognizedItemView.swift */,
-				A3DE6DDA289C365400A7E740 /* ScanStartPicker.swift */,
 				B10A000328C00001000CA003 /* ScanWorkspace.swift */,
 			);
 			path = Views;
@@ -503,30 +464,17 @@
 			buildActionMask = 2147483647;
 			files = (
 				A3B9F73228AF021000EEDDFF /* NavigationManager.swift in Sources */,
-				A30FC7432893BAA700C75CFB /* TaskButton.swift in Sources */,
 				A30FC7522895A22700C75CFB /* QuickLookController.swift in Sources */,
-				A3134DAA28B57477001A3EF3 /* RecognizedItemView.swift in Sources */,
 				A30FC74C28949B9500C75CFB /* AboutView.swift in Sources */,
 				A3B9F73028AF007300EEDDFF /* AppIntents.swift in Sources */,
-				A30FC73F289248C300C75CFB /* LiveCaptureSummary.swift in Sources */,
 				A30A91D5288DB6CA00D8228B /* AppState.swift in Sources */,
-				A30439A128A317B0002DE651 /* PageScanSummary.swift in Sources */,
 				A30E5C8E288A2FF40099985F /* scannerApp.swift in Sources */,
-				A3DE6DDB289C365400A7E740 /* ScanStartPicker.swift in Sources */,
-				A30FC748289479A300C75CFB /* ToolButton.swift in Sources */,
-				A30FC73B2892033000C75CFB /* LiveScanSummary.swift in Sources */,
 				A3DE6DD9289C303D00A7E740 /* HomeView.swift in Sources */,
-				A30A91D1288A3AB800D8228B /* DataScannerViewController.swift in Sources */,
 				A3233D3C28BC49B70088268F /* ScannerWidget.intentdefinition in Sources */,
-				A325C2C9288B8E9600E83CF6 /* OpenScannerButton.swift in Sources */,
-				A3A4F88C289DE36300986816 /* SmallGlyphButton.swift in Sources */,
-				A30FC7412893496400C75CFB /* DocumentCameraWrapper.swift in Sources */,
 				A30E5C93288A2FF40099985F /* scanner.xcdatamodeld in Sources */,
 				A30E5C95288A2FF40099985F /* ContentView.swift in Sources */,
 				A3B9F72E28A6F97C00EEDDFF /* StringMetrics.swift in Sources */,
-				A30FC74E2894F6D500C75CFB /* ZoomableScrollView.swift in Sources */,
 				A30FC73D2892200900C75CFB /* DataExtensions.swift in Sources */,
-				A30FC74A289495A500C75CFB /* InfoButton.swift in Sources */,
 				A325C2D2288F75C800E83CF6 /* ViewExtensions.swift in Sources */,
 				A30E5C90288A2FF40099985F /* Persistence.swift in Sources */,
 				A325C2D0288F0F0200E83CF6 /* PageScan.swift in Sources */,
@@ -729,9 +677,7 @@
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
 				INFOPLIST_KEY_NSCameraUsageDescription = "用于拍摄和扫描纸质文件、收据与笔记";
 				INFOPLIST_KEY_NSFaceIDUsageDescription = "用于锁定资料库和重要扫描件";
-				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "用于从相册导入已有照片并整理成扫描件";
 				INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "用于把扫描件保存到你的相册";
-				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "可选。开启后会把拍摄地点记在扫描件上，仅供你自己查阅；不授权也能正常使用。";
 				"INFOPLIST_KEY_UILaunchScreen_Generation[sdk=iphoneos*]" = YES;
 				"INFOPLIST_KEY_UILaunchScreen_Generation[sdk=iphonesimulator*]" = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations = UIInterfaceOrientationPortrait;
@@ -771,9 +717,7 @@
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
 				INFOPLIST_KEY_NSCameraUsageDescription = "用于拍摄和扫描纸质文件、收据与笔记";
 				INFOPLIST_KEY_NSFaceIDUsageDescription = "用于锁定资料库和重要扫描件";
-				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "用于从相册导入已有照片并整理成扫描件";
 				INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "用于把扫描件保存到你的相册";
-				INFOPLIST_KEY_NSLocationWhenInUseUsageDescription = "可选。开启后会把拍摄地点记在扫描件上，仅供你自己查阅；不授权也能正常使用。";
 				"INFOPLIST_KEY_UILaunchScreen_Generation[sdk=iphoneos*]" = YES;
 				"INFOPLIST_KEY_UILaunchScreen_Generation[sdk=iphonesimulator*]" = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations = UIInterfaceOrientationPortrait;

@@ -12,18 +12,12 @@ import PDFKit
 
 extension Scan {
 	
-	public func createDefaults(isLive: Bool = false) {
+	public func createDefaults() {
 		id = UUID()
 		timestamp = Date()
-		title = L10n.t("扫描于 ", "Scanned ") + (timestamp?.formatted(date: .abbreviated, time: .shortened) ?? "")
-		order = Int32(AppState.shared.lastScanIndex)
-		self.isLive = isLive
+		title = L10n.t("扫描于 ", "Scanned ") + ScanDateFormat.label(timestamp ?? Date())
 		categoryRaw = ScanCategory.office.rawValue
 		locked = false
-		if let location = AppState.shared.locationManager.myLocation {
-			latitude = location.coordinate.latitude
-			longitude = location.coordinate.longitude
-		}
 	}
 	
 	var scanCategory: ScanCategory {
@@ -32,6 +26,16 @@ extension Scan {
 	}
 	
 	var isTrashed: Bool { deletedAt != nil }
+	
+	/// 证件类界面会预填水印，但用户没改过时 watermarkText 仍是空的；导出必须用同一句默认文案。
+	var resolvedWatermark: String? {
+		if scanCategory == .identity {
+			let text = watermarkText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+			return text.isEmpty ? L10n.t("仅用于办理业务", "For official use only") : text
+		}
+		let text = watermarkText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+		return text.isEmpty ? nil : text
+	}
 	
 	func moveToTrash() {
 		deletedAt = Date()
@@ -53,6 +57,8 @@ extension Scan {
 		if title?.localizedCaseInsensitiveContains(needle) == true {
 			return L10n.t("标题匹配", "Title match")
 		}
+		// 加锁后不能把识别文字当搜索入口，否则等于没锁。
+		guard !locked else { return nil }
 		for (index, capture) in capturesArray.enumerated() {
 			for item in capture.recognizedItemsArray {
 				if let text = item.transcript, text.localizedCaseInsensitiveContains(needle) {
@@ -131,6 +137,10 @@ extension Scan {
 			}
 		}
 
+		if locked {
+			return false
+		}
+
 		if !testTitleOnly {
 			for capture in capturesArray {
 				if capture.containsText(text) {
@@ -147,10 +157,19 @@ extension Scan {
 	}
 	
 	func pdfDocument(options: ScanExportOptions) -> PDFDocument {
-		let document = PDFDocument()
-		for capture in reversedCaptures {
-			guard let source = capture.image else { continue }
-			let text = capture.recognizedItemsArray.compactMap(\.transcript).joined(separator: "\n")
+		guard let data = pdfData(options: options), let document = PDFDocument(data: data) else {
+			return PDFDocument()
+		}
+		return document
+	}
+	
+	/// 用 UIGraphicsPDFRenderer 逐页绘制：先画图，再在原位置叠一层不可见文字。
+	/// 这样 PDF 内容流里有真正的文本，预览、文件、Mac 上都能搜到；
+	/// 早先用透明 freeText 注解的写法既搜不到，写盘时透明色还会退化成黑色印在图上。
+	func pdfData(options: ScanExportOptions) -> Data? {
+		let pages: [(image: UIImage, lines: [ScanRecognizedItem], textBounds: CGRect)] = capturesArray.compactMap { capture in
+			guard let source = capture.image else { return nil }
+			let items = capture.recognizedItemsArray
 			let prepared = ScanImageFX.apply(
 				source,
 				filter: options.filter,
@@ -158,28 +177,58 @@ extension Scan {
 				quality: options.quality.jpegQuality,
 				watermark: options.watermark ?? watermarkText,
 				redactDigits: options.redactDigits || scanCategory == .identity,
-				sourceText: text
+				boxes: items
 			)
-			let pageImage = options.paper == .a4 ? prepared.fittedOnA4() : prepared
-			guard let page = PDFPage(image: pageImage) else { continue }
-			if options.searchable {
-				embedSearchableText(on: page, texts: capture.recognizedItemsArray.compactMap(\.transcript))
+			if options.paper == .a4 {
+				return (prepared.fittedOnA4(), items, ScanA4.contentRect(for: prepared.size))
 			}
-			document.insert(page, at: 0)
+			return (prepared, items, CGRect(origin: .zero, size: prepared.size))
 		}
-		return document
+		guard !pages.isEmpty else { return nil }
+		
+		let renderer = UIGraphicsPDFRenderer(bounds: CGRect(origin: .zero, size: pages[0].image.size))
+		return renderer.pdfData { ctx in
+			for page in pages {
+				let size = page.image.size
+				ctx.beginPage(withBounds: CGRect(origin: .zero, size: size), pageInfo: [:])
+				page.image.draw(in: CGRect(origin: .zero, size: size))
+				guard options.searchable else { continue }
+				drawInvisibleText(page.lines, in: page.textBounds, context: ctx.cgContext, canvasHeight: size.height)
+			}
+		}
 	}
 	
-	private func embedSearchableText(on page: PDFPage, texts: [String]) {
-		let joined = texts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.joined(separator: "\n")
-		guard !joined.isEmpty else { return }
-		let bounds = page.bounds(for: .mediaBox)
-		let annotation = PDFAnnotation(bounds: bounds, forType: .freeText, withProperties: nil)
-		annotation.contents = joined
-		annotation.fontColor = .clear
-		annotation.color = .clear
-		annotation.font = UIFont.systemFont(ofSize: 8)
-		page.addAnnotation(annotation)
+	private func drawInvisibleText(_ items: [ScanRecognizedItem], in bounds: CGRect, context: CGContext, canvasHeight: CGFloat) {
+		let usable = items.filter { $0.boxWidth > 0 && $0.boxHeight > 0 && !($0.transcript ?? "").isEmpty }
+		guard !usable.isEmpty else { return }
+		
+		context.saveGState()
+		// Vision 的 boundingBox 是左下原点，PDF 也是；UIKit 上下文是左上原点，先翻回去。
+		context.translateBy(x: 0, y: canvasHeight)
+		context.scaleBy(x: 1, y: -1)
+		context.setTextDrawingMode(.invisible)
+		
+		for item in usable {
+			guard let text = item.transcript else { continue }
+			let rect = CGRect(
+				x: bounds.minX + item.boxX * bounds.width,
+				y: bounds.minY + item.boxY * bounds.height,
+				width: item.boxWidth * bounds.width,
+				height: item.boxHeight * bounds.height
+			)
+			let font = UIFont.systemFont(ofSize: max(rect.height * 0.8, 1))
+			let line = CTLineCreateWithAttributedString(
+				NSAttributedString(string: text, attributes: [.font: font])
+			)
+			// 横向压缩到与识别框同宽，PDF 阅读器高亮时框才对得上。
+			let natural = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+			let scale = natural > 0 ? rect.width / natural : 1
+			context.textMatrix = CGAffineTransform(scaleX: scale, y: 1)
+			context.textPosition = CGPoint(x: rect.minX, y: rect.minY)
+			CTLineDraw(line, context)
+		}
+		
+		context.restoreGState()
 	}
 	
 	private func prepareImageForExport(_ image: UIImage?, addWatermark: Bool = false) -> UIImage? {
@@ -215,16 +264,21 @@ extension Scan {
 	}
 	
 	func pdfDocumentFile(options: ScanExportOptions) -> URL? {
+		guard let data = pdfData(options: options) else { return nil }
 		let filename = ((title ?? L10n.t("文档", "Document")) + ".pdf").sanitized().whitespaceCondensed()
 		let url = FileManager.default.temporaryDirectory.appendingPathComponent(filename)
-		return pdfDocument(options: options).write(to: url) ? url : nil
+		do {
+			try data.write(to: url, options: .atomic)
+			return url
+		} catch {
+			return nil
+		}
 	}
 	
 	func jpegFiles(options: ScanExportOptions) -> [URL] {
 		var urls: [URL] = []
 		for (index, capture) in capturesArray.enumerated() {
 			guard let source = capture.image else { continue }
-			let text = capture.recognizedItemsArray.compactMap(\.transcript).joined(separator: "\n")
 			let prepared = ScanImageFX.apply(
 				source,
 				filter: options.filter,
@@ -232,7 +286,7 @@ extension Scan {
 				quality: options.quality.jpegQuality,
 				watermark: options.watermark ?? watermarkText,
 				redactDigits: options.redactDigits || scanCategory == .identity,
-				sourceText: text
+				boxes: capture.recognizedItemsArray
 			)
 			let name = "\((title ?? "scan").sanitized().whitespaceCondensed())-\(index + 1).jpg"
 			let url = FileManager.default.temporaryDirectory.appendingPathComponent(name)
@@ -247,7 +301,6 @@ extension Scan {
 	func exportImages(options: ScanExportOptions) -> [UIImage] {
 		capturesArray.compactMap { capture in
 			guard let source = capture.image else { return nil }
-			let text = capture.recognizedItemsArray.compactMap(\.transcript).joined(separator: "\n")
 			return ScanImageFX.apply(
 				source,
 				filter: options.filter,
@@ -255,8 +308,18 @@ extension Scan {
 				quality: options.quality.jpegQuality,
 				watermark: options.watermark ?? watermarkText,
 				redactDigits: options.redactDigits || scanCategory == .identity,
-				sourceText: text
+				boxes: capture.recognizedItemsArray
 			)
+		}
+	}
+	
+	/// 证件类导出时能不能真的遮住号码。识别没跑完或没识别到号码时，界面要如实告诉用户。
+	var canRedactSensitiveNumbers: Bool {
+		capturesArray.contains { capture in
+			capture.recognizedItemsArray.contains {
+				guard let text = $0.transcript else { return false }
+				return ScanImageFX.looksLikeSensitiveNumber(text) && $0.boxWidth > 0
+			}
 		}
 	}
 	

@@ -36,11 +36,21 @@ enum ScanCategory: String, CaseIterable, Identifiable {
 	
 	var systemImage: String {
 		switch self {
-		case .office: return "briefcase"
+		case .office: return "doc.viewfinder"
 		case .receipt: return "doc.text"
 		case .note: return "note.text"
 		case .textbook: return "book"
 		case .identity: return "person.text.rectangle"
+		}
+	}
+	
+	var scanActionTitle: String {
+		switch self {
+		case .office: return L10n.t("扫描文档", "Scan document")
+		case .receipt: return L10n.t("扫描收据", "Scan receipt")
+		case .note: return L10n.t("扫描笔记", "Scan notes")
+		case .textbook: return L10n.t("扫描教材", "Scan textbook")
+		case .identity: return L10n.t("扫描证件", "Scan ID")
 		}
 	}
 }
@@ -124,6 +134,8 @@ enum ScanUserError: Identifiable {
 	case emptyResult
 	case unlockFailed
 	case photosDenied
+	case biometryUnavailable
+	case partialImport(Int)
 	
 	var id: String { title }
 	
@@ -136,6 +148,8 @@ enum ScanUserError: Identifiable {
 		case .emptyResult: return L10n.t("没有可用的页面", "No pages to save")
 		case .unlockFailed: return L10n.t("未能解锁", "Couldn’t unlock")
 		case .photosDenied: return L10n.t("需要相册权限", "Photos access needed")
+		case .biometryUnavailable: return L10n.t("请先设置锁屏密码", "Set a passcode first")
+		case .partialImport: return L10n.t("部分内容没能导入", "Some items didn’t import")
 		}
 	}
 	
@@ -143,8 +157,11 @@ enum ScanUserError: Identifiable {
 		switch self {
 		case .cameraDenied:
 			return L10n.t("请在设置里打开相机权限，才能扫描。", "Turn on Camera access in Settings to scan.")
-		case .cameraFailed(let detail):
-			return detail
+		case .cameraFailed:
+			return L10n.t(
+				"这次扫描没能完成。退出相机重新进入再试一次；如果还是不行，请重启 App。",
+				"This scan didn’t finish. Reopen the camera and try again, or restart the app if it keeps failing."
+			)
 		case .saveFailed:
 			return L10n.t("文件没能写进资料库，请再试一次。", "The scan couldn’t be saved. Try again.")
 		case .importFailed:
@@ -155,14 +172,42 @@ enum ScanUserError: Identifiable {
 			return L10n.t("验证没有通过，这份扫描件保持锁定。", "Authentication failed, so this scan stays locked.")
 		case .photosDenied:
 			return L10n.t("请在设置里允许添加照片，才能保存到相册。", "Allow adding photos in Settings to save to your album.")
+		case .biometryUnavailable:
+			return L10n.t(
+				"这台设备还没有设置锁屏密码或面容，无法为扫描件加锁。请先在系统「设置 — 面容与密码」里设置。",
+				"This device has no passcode or biometrics set up, so scans can’t be locked. Set one up in Settings first."
+			)
+		case .partialImport(let count):
+			return L10n.t(
+				"有 \(count) 张没能导入，可能还没从 iCloud 下载完，或格式不支持。其余已经导入。",
+				"\(count) item(s) couldn’t be imported — they may still be downloading from iCloud or use an unsupported format. The rest were imported."
+			)
 		}
 	}
 	
 	var showsSettings: Bool {
 		switch self {
-		case .cameraDenied, .photosDenied: return true
+		case .cameraDenied, .photosDenied, .biometryUnavailable: return true
 		default: return false
 		}
+	}
+}
+
+/// 列表和详情页统一的时间写法：年月日 + 时分，不显示秒。
+/// 之前用的是相对时间（「11分钟35秒」），秒数一直在跳，看着像在读秒。
+enum ScanDateFormat {
+	private static var cache: (chinese: Bool, formatter: DateFormatter)?
+	
+	static func label(_ date: Date) -> String {
+		let chinese = SettingsStore.shared.usesChinese
+		if let cache, cache.chinese == chinese {
+			return cache.formatter.string(from: date)
+		}
+		let formatter = DateFormatter()
+		formatter.locale = Locale(identifier: chinese ? "zh_Hans_CN" : "en_US")
+		formatter.setLocalizedDateFormatFromTemplate("yMMMdjm")
+		cache = (chinese, formatter)
+		return formatter.string(from: date)
 	}
 }
 
@@ -181,19 +226,88 @@ enum ScanSave {
 	}
 }
 
+/// 面容/密码验证期间的会话状态。系统验证框会把 App 打成 inactive，
+/// 若把这次 inactive 当成「离开 App」再上锁，就会循环弹验证。
+enum ScanLockGate {
+	private static var authenticating = false
+	private static var didAutoPromptThisLock = false
+	private static var ignoreSceneLockUntil: Date?
+	
+	static var isAuthenticating: Bool { authenticating }
+	
+	static var shouldIgnoreSceneLock: Bool {
+		if authenticating { return true }
+		if let until = ignoreSceneLockUntil, Date() < until { return true }
+		return false
+	}
+	
+	/// 开始一次系统验证。自动弹出时，同一次上锁只允许一次，避免取消后立刻再弹。
+	static func beginUnlock(automatic: Bool) -> Bool {
+		if automatic, didAutoPromptThisLock { return false }
+		guard !authenticating else { return false }
+		if automatic { didAutoPromptThisLock = true }
+		authenticating = true
+		return true
+	}
+	
+	static func finishUnlock(success: Bool) {
+		authenticating = false
+		if success {
+			// 验证框收起时 App 仍会短暂 inactive，这段时间不能重新上锁。
+			ignoreSceneLockUntil = Date().addingTimeInterval(1.2)
+		}
+	}
+	
+	/// 用户真正离开 App 后调用，下次回前台才能再自动弹一次。
+	static func markLocked() {
+		didAutoPromptThisLock = false
+	}
+	
+	#if DEBUG
+	static func resetForTests() {
+		authenticating = false
+		didAutoPromptThisLock = false
+		ignoreSceneLockUntil = nil
+	}
+	#endif
+}
+
 enum ScanAuth {
-	static func unlock(reason: String, completion: @escaping (Bool) -> Void) {
+	/// 设备没设锁屏密码时无法验证。此时必须拒绝，否则「锁定」形同虚设。
+	static var isAvailable: Bool {
 		#if WIDGET
-		completion(true)
+		return false
 		#else
+		return LAContext().canEvaluatePolicy(.deviceOwnerAuthentication, error: nil)
+		#endif
+	}
+	
+	static var shouldIgnoreSceneLock: Bool { ScanLockGate.shouldIgnoreSceneLock }
+	
+	static func markLocked() {
+		ScanLockGate.markLocked()
+	}
+	
+	static func unlock(reason: String, completion: @escaping (Bool) -> Void) {
+		unlock(reason: reason, automatic: false, completion: completion)
+	}
+	
+	static func unlock(reason: String, automatic: Bool, completion: @escaping (Bool) -> Void) {
+		#if WIDGET
+		completion(false)
+		#else
+		guard ScanLockGate.beginUnlock(automatic: automatic) else { return }
 		let context = LAContext()
-		var error: NSError?
-		guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) else {
-			completion(true)
+		guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: nil) else {
+			ScanLockGate.finishUnlock(success: false)
+			DispatchQueue.main.async { completion(false) }
 			return
 		}
 		context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { success, _ in
-			DispatchQueue.main.async { completion(success) }
+			DispatchQueue.main.async {
+				ScanLockGate.finishUnlock(success: success)
+				completion(success)
+			}
 		}
 		#endif
 	}
@@ -266,8 +380,14 @@ final class OcrQueue: ObservableObject {
 				let pages = local.capturesArray
 				let total = max(pages.count, 1)
 				for (index, capture) in pages.enumerated() {
-					if capture.recognizedItemsArray.isEmpty {
-						Self.recognize(capture: capture, setScanTitle: setTitleFromFirstPage && index == 0)
+					autoreleasepool {
+						if capture.recognizedItemsArray.isEmpty {
+							Self.recognize(capture: capture, setScanTitle: setTitleFromFirstPage && index == 0)
+						}
+						// 每页存一次，中途被系统回收也不会把已识别的几十页全丢掉。
+						ScanSave.context(background)
+						// 放掉这一页的大图，几十页时否则会把 imageData 全堆在内存里。
+						background.refresh(capture, mergeChanges: false)
 					}
 					DispatchQueue.main.async {
 						self.progress[objectID] = Double(index + 1) / Double(total)
@@ -340,6 +460,13 @@ final class OcrQueue: ObservableObject {
 			item.timestamp = Date()
 			item.order = Int32(index)
 			item.transcript = text
+			// 记下这行字在页面上的位置（左下原点、0~1 归一化），
+			// 导出可搜索 PDF 和证件涂黑都要靠它。
+			let box = observation.boundingBox
+			item.boxX = box.origin.x
+			item.boxY = box.origin.y
+			item.boxWidth = box.width
+			item.boxHeight = box.height
 			capture.addToRecognizedItems(item)
 		}
 		if setScanTitle, let scan = capture.parent {
@@ -382,22 +509,48 @@ enum ReceiptParser {
 		return L10n.t("收据 \(date)", "Receipt \(date)")
 	}
 	
+	/// 取金额时优先找「合计 / 应付 / Total」这类关键行；
+	/// 之前的写法会把「合计 1234.56」里的 1234 截断成 234.56。
 	private static func firstAmount(in text: String) -> String? {
-		let pattern = #"(?:¥|￥|\$|€|£)?\s?\d{1,3}(?:,\d{3})*(?:\.\d{1,2})"#
-		if let match = text.range(of: pattern, options: .regularExpression) {
-			return String(text[match]).replacingOccurrences(of: " ", with: "")
+		let pattern = #"(?:¥|￥|\$|€|£)?\s?\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|(?:¥|￥|\$|€|£)?\s?\d+(?:\.\d{1,2})"#
+		let keywords = ["合计", "总计", "应付", "实付", "金额", "total", "amount", "due"]
+		let lines = text.components(separatedBy: .newlines)
+		let preferred = lines.filter { line in
+			keywords.contains { line.localizedCaseInsensitiveContains($0) }
+		}
+		for line in preferred + lines {
+			guard let match = line.range(of: pattern, options: .regularExpression) else { continue }
+			return String(line[match]).replacingOccurrences(of: " ", with: "")
 		}
 		return nil
 	}
 	
 	private static func firstDate(in text: String) -> Date? {
+		// 先认「2026年8月15日」「2026-08-15」这类中文/数字写法，NSDataDetector 对中文年月日不稳。
+		let pattern = #"(\d{4})\s*[年\-/\.]\s*(\d{1,2})\s*[月\-/\.]\s*(\d{1,2})"#
+		if let match = text.range(of: pattern, options: .regularExpression) {
+			let numbers = String(text[match])
+				.components(separatedBy: CharacterSet.decimalDigits.inverted)
+				.compactMap(Int.init)
+			if numbers.count >= 3 {
+				var components = DateComponents()
+				components.year = numbers[0]
+				components.month = numbers[1]
+				components.day = numbers[2]
+				if let date = Calendar.current.date(from: components) { return date }
+			}
+		}
 		guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.date.rawValue) else { return nil }
 		let range = NSRange(text.startIndex..<text.endIndex, in: text)
 		return detector.firstMatch(in: text, options: [], range: range)?.date
 	}
 	
 	private static func firstMerchant(in lines: [String]) -> String? {
-		let ignored = ["total", "合计", "小计", "收据", "发票", "thank", "谢谢"]
+		let ignored = [
+			"total", "合计", "总计", "小计", "应付", "实付", "金额",
+			"收据", "发票", "订单", "单号", "日期", "时间",
+			"thank", "谢谢", "欢迎光临", "欢迎", "welcome", "receipt", "invoice"
+		]
 		for line in lines {
 			let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
 			guard trimmed.count >= 2, trimmed.count <= 24 else { continue }
@@ -405,7 +558,8 @@ enum ReceiptParser {
 			if ignored.contains(where: { trimmed.localizedCaseInsensitiveContains($0) }) { continue }
 			return trimmed
 		}
-		return lines.first
+		// 宁可留空让用户自己填，也不要把「欢迎光临」当成商家名写进文件名。
+		return nil
 	}
 }
 
@@ -460,23 +614,34 @@ enum ScanImport {
 		OcrQueue.shared.enqueue(capture: capture)
 	}
 	
+	static let pdfPageLimit = 40
+	
 	static func pdfImages(at url: URL) -> [UIImage] {
-		guard let document = PDFDocument(url: url) else { return [] }
+		pdfImport(at: url).images
+	}
+	
+	static func pdfImport(at url: URL, maxPages: Int = pdfPageLimit) -> (images: [UIImage], droppedPages: Int) {
+		guard let document = PDFDocument(url: url) else { return ([], 0) }
+		let limit = min(document.pageCount, maxPages)
 		var images: [UIImage] = []
-		for index in 0..<document.pageCount {
+		for index in 0..<limit {
 			guard let page = document.page(at: index) else { continue }
 			let bounds = page.bounds(for: .mediaBox)
-			let renderer = UIGraphicsImageRenderer(size: bounds.size)
+			guard bounds.width > 1, bounds.height > 1 else { continue }
+			let maxSide: CGFloat = 2400
+			let scale = min(maxSide / max(bounds.width, bounds.height), 3)
+			let size = CGSize(width: bounds.width * scale, height: bounds.height * scale)
+			let renderer = UIGraphicsImageRenderer(size: size)
 			let image = renderer.image { ctx in
 				UIColor.white.set()
-				ctx.fill(bounds)
-				ctx.cgContext.translateBy(x: 0, y: bounds.size.height)
-				ctx.cgContext.scaleBy(x: 1, y: -1)
+				ctx.fill(CGRect(origin: .zero, size: size))
+				ctx.cgContext.translateBy(x: 0, y: size.height)
+				ctx.cgContext.scaleBy(x: scale, y: -scale)
 				page.draw(with: .mediaBox, to: ctx.cgContext)
 			}
 			images.append(image)
 		}
-		return images
+		return (images, max(0, document.pageCount - limit))
 	}
 }
 
@@ -682,7 +847,9 @@ final class CameraScanViewModel: NSObject, ObservableObject, VNDocumentCameraVie
 			self.isPresenting = false
 			if case .create = self.intent {
 				AppState.shared.finishScanning(open: opened)
-			} else if let opened {
+			} else if AppState.shared.openScan != nil, let opened {
+				// 详情页是 push 出来的时候不要动 openScan，
+				// 否则根视图会再叠一层同一份文档，用户得按两次返回。
 				AppState.shared.openScan = opened
 			}
 			AppState.shared.requestReviewIfNecessary()
@@ -691,10 +858,10 @@ final class CameraScanViewModel: NSObject, ObservableObject, VNDocumentCameraVie
 }
 
 enum ScanImageFX {
-	static func apply(_ image: UIImage, filter: ScanExportFilter, maxWidth: CGFloat, quality: CGFloat, watermark: String?, redactDigits: Bool, sourceText: String?) -> UIImage {
+	static func apply(_ image: UIImage, filter: ScanExportFilter, maxWidth: CGFloat, quality: CGFloat, watermark: String?, redactDigits: Bool, boxes: [ScanRecognizedItem]) -> UIImage {
 		var output = image.resizeToWidth(min(image.size.width, maxWidth))
-		if redactDigits, let sourceText {
-			output = redact(output, text: sourceText)
+		if redactDigits {
+			output = redact(output, items: boxes)
 		}
 		output = colorize(output, filter: filter)
 		if let watermark, !watermark.isEmpty {
@@ -724,36 +891,86 @@ enum ScanImageFX {
 		return UIImage(cgImage: cgImage, scale: image.scale, orientation: image.imageOrientation)
 	}
 	
+	/// 整版斜向平铺水印。
+	/// 之前是在正中画一行，正好压在证件信息上，既挡内容又像是显示出错；
+	/// 平铺也更接近证件复印件的通行做法，别人不容易裁掉。
 	private static func stamp(_ image: UIImage, text: String) -> UIImage {
-		let renderer = UIGraphicsImageRenderer(size: image.size)
-		return renderer.image { _ in
-			image.draw(in: CGRect(origin: .zero, size: image.size))
-			let font = UIFont.systemFont(ofSize: max(18, image.size.width / 28), weight: .semibold)
-			let attributes: [NSAttributedString.Key: Any] = [
-				.font: font,
-				.foregroundColor: UIColor.red.withAlphaComponent(0.35)
-			]
-			let size = (text as NSString).size(withAttributes: attributes)
-			let origin = CGPoint(x: (image.size.width - size.width) / 2, y: (image.size.height - size.height) / 2)
-			(text as NSString).draw(at: origin, withAttributes: attributes)
-		}
-	}
-	
-	private static func redact(_ image: UIImage, text: String) -> UIImage {
-		guard let detector = try? NSRegularExpression(pattern: #"\d{14,18}"#) else { return image }
-		let range = NSRange(text.startIndex..<text.endIndex, in: text)
-		let hits = detector.numberOfMatches(in: text, options: [], range: range)
-		guard hits > 0 else { return image }
-		let renderer = UIGraphicsImageRenderer(size: image.size)
+		let content = text.trimmingCharacters(in: .whitespacesAndNewlines)
+		guard !content.isEmpty else { return image }
+		
+		let size = image.size
+		let renderer = UIGraphicsImageRenderer(size: size)
 		return renderer.image { ctx in
-			image.draw(in: CGRect(origin: .zero, size: image.size))
-			UIColor.black.setFill()
-			let band = CGRect(x: image.size.width * 0.12, y: image.size.height * 0.62, width: image.size.width * 0.76, height: image.size.height * 0.08)
-			ctx.fill(band)
+			image.draw(in: CGRect(origin: .zero, size: size))
+			
+			let fontSize = max(12, min(size.width, size.height) / 18)
+			let attributes: [NSAttributedString.Key: Any] = [
+				.font: UIFont.systemFont(ofSize: fontSize, weight: .semibold),
+				.foregroundColor: UIColor(red: 0.16, green: 0.34, blue: 0.52, alpha: 0.20)
+			]
+			let textSize = (content as NSString).size(withAttributes: attributes)
+			
+			let cg = ctx.cgContext
+			cg.saveGState()
+			cg.translateBy(x: size.width / 2, y: size.height / 2)
+			cg.rotate(by: -.pi / 6)
+			cg.translateBy(x: -size.width / 2, y: -size.height / 2)
+			
+			let stepX = textSize.width + fontSize * 2.0
+			let stepY = textSize.height + fontSize * 2.4
+			// 旋转后四角会露白，绘制范围要比画布大一圈。
+			let overscan = max(size.width, size.height) * 0.7
+			var y = -overscan
+			while y < size.height + overscan {
+				var x = -overscan
+				while x < size.width + overscan {
+					(content as NSString).draw(at: CGPoint(x: x, y: y), withAttributes: attributes)
+					x += stepX
+				}
+				y += stepY
+			}
+			cg.restoreGState()
 		}
 	}
 	
-	static func composeIdentity(front: UIImage, back: UIImage, watermark: String?) -> UIImage {
+	/// 判断一行文字是否像证件号 / 银行卡号：去掉空格和连字符后是不是一长串数字。
+	static func looksLikeSensitiveNumber(_ text: String) -> Bool {
+		let compact = text.filter { !$0.isWhitespace && $0 != "-" }
+		guard compact.count >= 12 else { return false }
+		let digits = compact.filter(\.isNumber).count
+		// 身份证末位可能是 X，允许极少量非数字字符。
+		return digits >= 12 && Double(digits) / Double(compact.count) >= 0.9
+	}
+	
+	/// 按识别到的真实位置涂黑，而不是在固定高度画一条黑条。
+	/// 没有位置信息时宁可不画，也不能让用户以为已经遮住了。
+	private static func redact(_ image: UIImage, items: [ScanRecognizedItem]) -> UIImage {
+		let targets = items.filter { item in
+			guard let text = item.transcript, looksLikeSensitiveNumber(text) else { return false }
+			return item.boxWidth > 0 && item.boxHeight > 0
+		}
+		guard !targets.isEmpty else { return image }
+		let size = image.size
+		let renderer = UIGraphicsImageRenderer(size: size)
+		return renderer.image { ctx in
+			image.draw(in: CGRect(origin: .zero, size: size))
+			UIColor.black.setFill()
+			for item in targets {
+				// Vision 是左下原点，绘制上下文是左上原点，翻一下；四周留一点余量。
+				let padX = item.boxWidth * size.width * 0.04
+				let padY = item.boxHeight * size.height * 0.18
+				let rect = CGRect(
+					x: item.boxX * size.width - padX,
+					y: (1 - item.boxY - item.boxHeight) * size.height - padY,
+					width: item.boxWidth * size.width + padX * 2,
+					height: item.boxHeight * size.height + padY * 2
+				)
+				ctx.fill(rect.intersection(CGRect(origin: .zero, size: size)))
+			}
+		}
+	}
+	
+	static func composeIdentity(front: UIImage, back: UIImage) -> UIImage {
 		let width = max(front.size.width, back.size.width)
 		let gap: CGFloat = 24
 		let height = front.size.height + back.size.height + gap
@@ -765,7 +982,8 @@ enum ScanImageFX {
 			front.draw(in: CGRect(x: (width - front.size.width) / 2, y: 0, width: front.size.width, height: front.size.height))
 			back.draw(in: CGRect(x: (width - back.size.width) / 2, y: front.size.height + gap, width: back.size.width, height: back.size.height))
 		}
-		return apply(composed, filter: .color, maxWidth: 2400, quality: 0.8, watermark: watermark, redactDigits: true, sourceText: nil)
+		// 只拼接正反面。水印和涂黑都留到导出，避免合成后再导出叠两层水印。
+		return apply(composed, filter: .color, maxWidth: 2400, quality: 0.8, watermark: nil, redactDigits: false, boxes: [])
 	}
 }
 

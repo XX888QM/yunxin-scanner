@@ -23,7 +23,8 @@ struct scannerApp: App {
 				.environment(\.managedObjectContext, persistenceController.container.viewContext)
 				.onContinueUserActivity(CSSearchableItemActionType, perform: handleSpotlight)
 				.onOpenURL { url in
-					if url.absoluteString.contains("scan") {
+					guard url.scheme == AppBrand.urlScheme else { return }
+					if url.host == "scan" {
 						AppState.shared.openScan = nil
 						AppState.shared.pendingCategory = .office
 						NavigationManager.shared.openClassic()
@@ -31,26 +32,25 @@ struct scannerApp: App {
 				}
 		}
 		.onChange(of: scenePhase) { newPhase in
-			if newPhase == .background {
-				if SettingsStore.shared.faceIDLockApp {
-					AppState.shared.libraryUnlocked = false
-				}
-			}
+			// iOS 在 .inactive 就截取 App 切换器快照，所以离开前台时要上锁。
+			// 但系统面容/密码框也会把 App 打成 inactive，那段时间不能上锁，否则会循环弹验证。
+			guard newPhase != .active,
+				  SettingsStore.shared.faceIDLockApp,
+				  !ScanAuth.shouldIgnoreSceneLock else { return }
+			SharePresenter.dismissModals()
+			AppState.shared.libraryUnlocked = false
+			ScanAuth.markLocked()
 		}
 	}
 	
 	func handleSpotlight(_ userActivity: NSUserActivity) {
-		if let id = userActivity.userInfo?[CSSearchableItemActivityIdentifier] as? String {
-			if let uri = URL(string: id) {
-				if let scan = persistenceController.scanFromUri(uri) {
-					print("****** Found a scan")
-					AppState.shared.openScan = scan
-				} else if let recognizedItem = persistenceController.recognizedItemFromUri(uri) {
-					print("****** Found a recognizedItem")
-					AppState.shared.openScan = recognizedItem.parent?.parent
-				}
-			}
-		}
+		guard let id = userActivity.userInfo?[CSSearchableItemActivityIdentifier] as? String,
+			  let uri = URL(string: id) else { return }
+		let scan = persistenceController.scanFromUri(uri)
+			?? persistenceController.recognizedItemFromUri(uri)?.parent?.parent
+		guard let scan else { return }
+		AppState.shared.viewState = .Home
+		AppState.shared.openScan = scan
 	}
 	
 	func saveAppState() {

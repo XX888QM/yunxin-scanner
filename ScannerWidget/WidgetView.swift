@@ -20,17 +20,19 @@ struct ScannerWidgetEntryView: View {
 		case .systemSmall:
 			// Small home screen widget
 			ZStack {
-				DefaultBackgroundGradient
 				buttonText(scaleBy: 2.5)
 			}
+			.widgetContainerBackground(DefaultBackgroundGradient)
 		case .accessoryCircular:
 			// Small circular lock screen widget
 			ZStack {
 				buttonText()
 			}
+			.widgetContainerBackground(Color.clear)
 		default:
 			ZStack {
 			}
+			.widgetContainerBackground(Color.clear)
 		}
 	}
 	
@@ -48,5 +50,17 @@ struct ScannerWidgetEntryView: View {
 		"扫描"
 	}
 	
+}
+
+extension View {
+	/// iOS 17 起小组件必须声明容器背景，否则在桌面和待机上会退回系统默认底色。
+	@ViewBuilder
+	func widgetContainerBackground(_ background: some ShapeStyle) -> some View {
+		if #available(iOSApplicationExtension 17.0, *) {
+			containerBackground(background, for: .widget)
+		} else {
+			self.background(background)
+		}
+	}
 }
 

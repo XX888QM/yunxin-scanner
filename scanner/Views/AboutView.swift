@@ -40,7 +40,17 @@ struct SettingsView: View {
 					.tint(ScanTheme.gold)
 					.accessibilityHint(L10n.t("用面容或密码保护资料库", "Protect the library with Face ID or passcode"))
 					.onChange(of: settings.faceIDLockApp) { enabled in
-						AppState.shared.libraryUnlocked = !enabled
+						guard enabled else {
+							AppState.shared.libraryUnlocked = true
+							return
+						}
+						guard ScanAuth.isAvailable else {
+							settings.faceIDLockApp = false
+							AppState.shared.presentError(.biometryUnavailable)
+							return
+						}
+						// 人已经在 App 里，本次保持解锁；下次离开后再验证，避免立刻被踢到锁屏。
+						AppState.shared.libraryUnlocked = true
 					}
 					NavigationLink {
 						RecentlyDeletedView()
@@ -346,8 +356,8 @@ struct HelpView: View {
 					systemImage: "doc.viewfinder",
 					title: L10n.t("开始扫描", "Start scanning"),
 					detail: L10n.t(
-						"点首页的「开始扫描」或底部「扫描」，对准纸张后按快门。",
-						"Tap Start Scan on the home screen or Scan at the bottom, then capture the page."
+						"点底部的「扫描」按钮，对准纸张后按快门。",
+						"Tap the Scan button at the bottom, then capture the page."
 					)
 				)
 				helpCard(
@@ -385,8 +395,8 @@ struct HelpView: View {
 				
 				VStack(alignment: .leading, spacing: 16) {
 					Text(L10n.t(
-						"有问题可以发邮件到 \(AppBrand.supportEmail)。模拟器没有邮箱 App，真机上可直接打开邮件。",
-						"Email \(AppBrand.supportEmail) if you need help. The simulator has no Mail app; on a device you can compose a message directly."
+						"有问题可以发邮件到 \(AppBrand.supportEmail)，我们会尽快回复。如果设备上没有邮件 App，可以先复制邮箱地址。",
+						"Email \(AppBrand.supportEmail) and we’ll get back to you. If you don’t have a mail app, copy the address instead."
 					))
 					.font(.system(size: 16))
 					.foregroundColor(ScanTheme.ink)
@@ -486,9 +496,11 @@ struct HelpView: View {
 }
 
 struct LegalDocumentView: View {
-	enum Kind {
+	enum Kind: String, Identifiable {
 		case privacy
 		case terms
+		
+		var id: String { rawValue }
 	}
 	
 	let kind: Kind
@@ -501,9 +513,6 @@ struct LegalDocumentView: View {
 					Text(kind == .privacy ? L10n.t("隐私政策", "Privacy Policy") : L10n.t("用户协议", "User Agreement"))
 						.font(.system(size: 28, weight: .semibold, design: .rounded))
 						.foregroundColor(ScanTheme.ink)
-					Text(AppBrand.versionText)
-						.font(.system(size: 13, weight: .medium))
-						.foregroundColor(ScanTheme.muted)
 				}
 				
 				VStack(alignment: .leading, spacing: 22) {
@@ -543,21 +552,31 @@ struct LegalDocumentView: View {
 		switch kind {
 		case .privacy:
 			return SettingsStore.shared.usesChinese ? [
-				(nil, "云鑫全能扫描（以下简称「本应用」）由云鑫提供。我们重视你的隐私，只会为扫描功能使用必要权限。"),
-				("相机", "用于拍摄和扫描纸质文件、收据与笔记，以及实时识字、扫码。"),
-				("相册", "用于从相册导入已有照片，以及把扫描图片保存到你的相册。PDF 和文本不会写入相册。"),
-				("面容 ID", "可选。用于锁定资料库和单份扫描件。不开启也能正常使用。"),
-				("定位", "可选。开启后会把拍摄地点记在扫描件上，仅供你自己查阅；不授权也能正常使用。"),
-				("数据如何保存", "扫描件保存在本机，并可通过你自己的 iCloud 在设备间同步。我们不会把扫描内容上传到自己的服务器，也不会用于广告或出售。"),
-				("联系我们", "如需了解或行使与个人信息相关的权利，请联系 \(AppBrand.supportEmail)。本政策随产品更新可能调整。继续使用本应用，即表示你了解上述说明。")
+				(nil, "生效日期：\(AppBrand.legalEffectiveDate)　最近更新：\(AppBrand.legalEffectiveDate)"),
+				(nil, "云鑫全能扫描（以下简称「本应用」）由云鑫提供，云鑫为本应用的个人信息处理者。我们重视你的隐私，只会为实现扫描功能使用必要权限。"),
+				("我们不收集什么", "本应用不设账号，不要求注册或登录，不收集你的姓名、手机号、身份证号、通讯录或设备标识用于识别你本人。我们也没有接入任何广告或数据统计的第三方组件。"),
+				("相机", "用于拍摄和扫描纸质文件、收据与笔记，以及实时识字、扫码。画面只在你的设备上处理。"),
+				("相册", "仅在你点击「保存到相册」时写入图片。从相册导入照片使用系统选择器，我们不会访问你的整个相册。"),
+				("面容 ID / 密码", "可选。用于锁定资料库和单份扫描件。验证由系统完成，本应用不会读取或保存你的生物特征。"),
+				("文字识别", "文字识别在你的设备本机完成，识别结果与扫描件一同保存在本地，不会发送到网络。"),
+				("数据如何保存", "扫描件、识别文字保存在本机数据库中。如果你在系统里开启了 iCloud，数据会通过你自己的 Apple 账户在你的设备间同步。这一过程由 Apple 的 iCloud（CloudKit）提供，数据存放在你自己的 iCloud 空间，我们无法访问。我们不会把扫描内容上传到自己的服务器，也不会用于广告或出售。"),
+				("你如何删除数据", "在扫描件上左滑或长按可删除，删除后进入「最近删除」，30 天内可恢复，之后自动清除；也可在「最近删除」里立即彻底删除。卸载本应用会清除本机数据；如需清除 iCloud 中的副本，请在系统「设置 — Apple 账户 — iCloud」中管理。"),
+				("撤回同意", "你可以随时在系统「设置」中关闭已授予本应用的相机、相册等权限。关闭后相关功能将不可用，其余功能不受影响。"),
+				("未成年人", "本应用不面向 14 周岁以下儿童。若你是未成年人，请在监护人陪同下阅读本政策并使用本应用。"),
+				("联系我们", "如需了解或行使查阅、复制、更正、删除等与个人信息相关的权利，或对本政策有疑问，请联系 \(AppBrand.supportEmail)，我们会在 15 个工作日内答复。本政策如有更新，将在本页面公示。")
 			] : [
-				(nil, "Yunxin Scanner (“the App”) is provided by Yunxin. We only use permissions required for scanning."),
-				("Camera", "Used to capture paper documents, receipts, and notes, and for live text or QR codes."),
-				("Photos", "Used to import existing photos and to save scan images to your album. PDFs and text files are not saved to Photos."),
-				("Face ID", "Optional. Used to lock the library or an individual scan. The App works without it."),
-				("Location", "Optional. If enabled, the capture location is stored on the scan for your reference. The App works without this permission."),
-				("How data is stored", "Scans stay on your device and may sync through your own iCloud. We do not upload scan contents to our servers, use them for advertising, or sell them."),
-				("Contact", "To ask about personal information, contact \(AppBrand.supportEmail). This policy may be updated with the product. Continued use means you understand these terms.")
+				(nil, "Effective: \(AppBrand.legalEffectiveDate)　Last updated: \(AppBrand.legalEffectiveDate)"),
+				(nil, "Yunxin Scanner (“the App”) is provided by Yunxin, the controller of any personal information processed. We only use permissions required for scanning."),
+				("What we do not collect", "The App has no accounts and requires no sign-up. We do not collect your name, phone number, ID number, contacts, or device identifiers to identify you, and we include no advertising or analytics SDKs."),
+				("Camera", "Used to capture paper documents, receipts, and notes, and for live text or QR codes. Frames are processed only on your device."),
+				("Photos", "Only used to write images when you tap Save to Photos. Importing uses the system picker and does not access your whole library."),
+				("Face ID / Passcode", "Optional. Used to lock the library or an individual scan. Authentication is handled by the system; the App never reads or stores biometric data."),
+				("Text recognition", "Text recognition runs entirely on your device. Results are stored locally with the scan and are never sent over the network."),
+				("How data is stored", "Scans and recognized text are stored in a local database. If iCloud is enabled on your device, data syncs between your own devices through your Apple Account using Apple’s iCloud (CloudKit). It resides in your own iCloud storage and we cannot access it. We never upload scan contents to our servers, use them for advertising, or sell them."),
+				("How to delete your data", "Swipe or long-press a scan to delete it. Deleted scans move to Recently Deleted, can be restored within 30 days, and are then removed automatically; you can also delete them permanently right away. Deleting the App removes local data. To remove iCloud copies, manage them in Settings › Apple Account › iCloud."),
+				("Withdrawing consent", "You can revoke camera, photo, or other permissions at any time in the system Settings. The related features stop working; everything else is unaffected."),
+				("Minors", "The App is not directed to children under 14. If you are a minor, please read this policy together with your guardian."),
+				("Contact", "To exercise your rights of access, copy, correction, or deletion, or to ask about this policy, contact \(AppBrand.supportEmail). We respond within 15 working days. Updates to this policy are published on this page.")
 			]
 		case .terms:
 			return SettingsStore.shared.usesChinese ? [

@@ -19,7 +19,7 @@ enum ScanTheme {
 	static let line = adaptive(light: (0.820, 0.870, 0.880), dark: (0.220, 0.280, 0.300))
 	static let cta = adaptive(light: (0.090, 0.212, 0.247), dark: (0.950, 0.760, 0.280))
 	static let onCta = adaptive(light: (1.000, 1.000, 1.000), dark: (0.090, 0.180, 0.200))
-	static let gold = adaptive(light: (0.720, 0.500, 0.050), dark: (0.950, 0.760, 0.280))
+	static let gold = adaptive(light: (0.520, 0.340, 0.020), dark: (0.950, 0.760, 0.280))
 	static let well = adaptive(light: (0.890, 0.933, 0.941), dark: (0.160, 0.220, 0.240))
 	static let selected = adaptive(light: (0.925, 0.953, 0.957), dark: (0.160, 0.230, 0.250))
 	
@@ -78,8 +78,26 @@ enum SharePresenter {
 			completion?()
 			return false
 		}
+		// iPad 上 UIActivityViewController / UIAlertController 必须有 popover 锚点，否则直接崩。
+		if let popover = controller.popoverPresentationController, popover.sourceView == nil, popover.barButtonItem == nil {
+			let host = presenter.view!
+			popover.sourceView = host
+			popover.sourceRect = CGRect(x: host.bounds.midX, y: host.bounds.midY, width: 0, height: 0)
+			popover.permittedArrowDirections = []
+		}
 		presenter.present(controller, animated: animated, completion: completion)
 		return true
+		#endif
+	}
+	
+	/// 切后台或上锁前，关掉直接挂在 window 上的分享 / 预览 / 相机层，避免锁屏门禁被绕过。
+	static func dismissModals() {
+		#if !WIDGET
+		guard let root = UIApplication.shared.connectedScenes
+			.compactMap({ $0 as? UIWindowScene })
+			.first(where: { $0.activationState == .foregroundActive })?
+			.windows.first(where: \.isKeyWindow)?.rootViewController else { return }
+		root.presentedViewController?.dismiss(animated: false)
 		#endif
 	}
 	
@@ -143,6 +161,34 @@ extension Animation {
 	}
 }
 
+enum ScanA4 {
+	static let size = CGSize(width: 595.2, height: 841.8)
+	
+	static func drawRect(for imageSize: CGSize) -> CGRect {
+		let width = max(imageSize.width, 1)
+		let height = max(imageSize.height, 1)
+		let ratio = min(size.width / width, size.height / height)
+		let fitted = CGSize(width: width * ratio, height: height * ratio)
+		return CGRect(
+			x: (size.width - fitted.width) / 2,
+			y: (size.height - fitted.height) / 2,
+			width: fitted.width,
+			height: fitted.height
+		)
+	}
+	
+	/// 识别框映射到 A4 画布时用的内容区（Vision / PDF 的左下原点）。
+	static func contentRect(for imageSize: CGSize) -> CGRect {
+		let drawn = drawRect(for: imageSize)
+		return CGRect(
+			x: drawn.minX,
+			y: size.height - drawn.maxY,
+			width: drawn.width,
+			height: drawn.height
+		)
+	}
+}
+
 extension UIImage {
 	
 	var aspectRatio: CGFloat {
@@ -150,15 +196,12 @@ extension UIImage {
 	}
 	
 	func fittedOnA4() -> UIImage {
-		let page = CGSize(width: 595.2, height: 841.8)
+		let page = ScanA4.size
 		let renderer = UIGraphicsImageRenderer(size: page)
 		return renderer.image { _ in
 			UIColor.white.setFill()
 			UIRectFill(CGRect(origin: .zero, size: page))
-			let ratio = min(page.width / size.width, page.height / size.height)
-			let fitted = CGSize(width: size.width * ratio, height: size.height * ratio)
-			let origin = CGPoint(x: (page.width - fitted.width) / 2, y: (page.height - fitted.height) / 2)
-			self.draw(in: CGRect(origin: origin, size: fitted))
+			self.draw(in: ScanA4.drawRect(for: size))
 		}
 	}
 	

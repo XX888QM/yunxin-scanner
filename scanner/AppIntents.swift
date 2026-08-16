@@ -31,6 +31,8 @@ struct OpenAppIntent: AppIntent {
 
 	@MainActor
 	func perform() async throws -> some IntentResult {
+		AppState.shared.openScan = nil
+		AppState.shared.viewState = .Home
 		NavigationManager.shared.openApp()
 		return .result(dialog: "好的，正在打开云鑫全能扫描。")
 	}

@@ -6,77 +6,120 @@
 //
 
 import CoreData
+import CoreSpotlight
+
+/// 只把未删除、未加锁的内容交给系统搜索。
+/// 默认委托会把回收站里的、以及加了面容锁的扫描件全文索引进 Spotlight，
+/// 等于绕过 App 内的锁。
+final class ScanSpotlightDelegate: NSCoreDataCoreSpotlightDelegate {
+	override func domainIdentifier() -> String {
+		"com.yunxin.scanner.scans"
+	}
+	
+	override func attributeSet(for object: NSManagedObject) -> CSSearchableItemAttributeSet? {
+		switch object {
+		case let scan as Scan:
+			guard scan.deletedAt == nil, !scan.locked else { return nil }
+			let attributes = CSSearchableItemAttributeSet(contentType: .content)
+			attributes.title = scan.title
+			attributes.contentDescription = scan.scanCategory.title
+			return attributes
+		case let item as ScanRecognizedItem:
+			guard let scan = item.parent?.parent, scan.deletedAt == nil, !scan.locked else { return nil }
+			let attributes = CSSearchableItemAttributeSet(contentType: .text)
+			attributes.title = scan.title
+			attributes.contentDescription = item.transcript
+			return attributes
+		default:
+			return nil
+		}
+	}
+}
 
 struct PersistenceController {
 	static let shared = PersistenceController()
 	
-	private var spotlightIndexer: NSCoreDataCoreSpotlightDelegate?
+	private var spotlightIndexer: ScanSpotlightDelegate?
 	
 	let container: NSPersistentCloudKitContainer
+	/// store 打不开时为 true。此时界面要提示，而不是崩溃。
+	private(set) var loadError: NSError?
 	
 	init(inMemory: Bool = false) {
 		container = NSPersistentCloudKitContainer(name: "scanner")
 		
-		guard let description = container.persistentStoreDescriptions.first else {
-			fatalError("###\(#function): Failed to retrieve a persistent store description.")
-		}
-		
-		description.type = NSSQLiteStoreType
-		description.setOption(true as NSNumber, forKey: NSPersistentStoreRemoteChangeNotificationPostOptionKey)
-		description.setOption(true as NSNumber, forKey: NSPersistentHistoryTrackingKey)
+		let description = container.persistentStoreDescriptions.first
+		description?.type = NSSQLiteStoreType
+		description?.setOption(true as NSNumber, forKey: NSPersistentStoreRemoteChangeNotificationPostOptionKey)
+		description?.setOption(true as NSNumber, forKey: NSPersistentHistoryTrackingKey)
+		description?.shouldMigrateStoreAutomatically = true
+		description?.shouldInferMappingModelAutomatically = true
 		
 		if inMemory {
-			// Preview and in memory experiments
-			description.url = URL(fileURLWithPath: "/dev/null")
-			description.cloudKitContainerOptions = nil
+			description?.url = URL(fileURLWithPath: "/dev/null")
+			description?.cloudKitContainerOptions = nil
 		}
 		
-		container.loadPersistentStores(completionHandler: { (storeDescription, error) in
-			if let error = error as NSError? {
-				fatalError("Unresolved error \(error), \(error.userInfo)")
+		var failure: NSError?
+		container.loadPersistentStores { _, error in
+			failure = error as NSError?
+		}
+		loadError = failure
+		
+		if failure != nil {
+			// 打不开就退到内存库，让用户还能看到提示并联系我们，而不是每次启动都闪退。
+			container.persistentStoreDescriptions.forEach {
+				$0.url = URL(fileURLWithPath: "/dev/null")
+				$0.cloudKitContainerOptions = nil
 			}
-		})
+			container.loadPersistentStores { _, _ in }
+		}
 		
-		spotlightIndexer = NSCoreDataCoreSpotlightDelegate(
-			forStoreWith: description,
-			coordinator: container.persistentStoreCoordinator
-		)
-		spotlightIndexer?.startSpotlightIndexing()
+		container.viewContext.automaticallyMergesChangesFromParent = true
+		container.viewContext.mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
 		
-		if !inMemory {
-			container.viewContext.automaticallyMergesChangesFromParent = true
-			container.viewContext.mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
+		if failure == nil, !inMemory, let description {
+			spotlightIndexer = ScanSpotlightDelegate(
+				forStoreWith: description,
+				coordinator: container.persistentStoreCoordinator
+			)
+			spotlightIndexer?.startSpotlightIndexing()
 			purgeExpiredTrash()
 		}
 	}
 	
+	/// 回收站清理放到后台上下文，避免启动时在主线程遍历整库。
 	func purgeExpiredTrash() {
-		let request = Scan.fetchRequest()
-		let cutoff = Date().addingTimeInterval(-30 * 24 * 60 * 60)
-		request.predicate = NSPredicate(format: "deletedAt != nil AND deletedAt < %@", cutoff as NSDate)
-		let context = container.viewContext
-		if let expired = try? context.fetch(request) {
+		let context = container.newBackgroundContext()
+		context.perform {
+			let request = Scan.fetchRequest()
+			let cutoff = Date().addingTimeInterval(-30 * 24 * 60 * 60)
+			request.predicate = NSPredicate(format: "deletedAt != nil AND deletedAt < %@", cutoff as NSDate)
+			guard let expired = try? context.fetch(request), !expired.isEmpty else { return }
 			expired.forEach(context.delete)
-			if context.hasChanges {
-				try? context.save()
-			}
+			try? context.save()
 		}
 	}
 	
 	func scanFromUri(_ uri: URL) -> Scan? {
-		guard let objectID = container.viewContext.persistentStoreCoordinator?.managedObjectID(forURIRepresentation: uri)
+		guard let objectID = container.viewContext.persistentStoreCoordinator?.managedObjectID(forURIRepresentation: uri),
+			  let scan = try? container.viewContext.existingObject(with: objectID) as? Scan,
+			  scan.deletedAt == nil
 		else {
 			return nil
 		}
-		return container.viewContext.object(with: objectID) as? Scan
+		return scan
 	}
 	
 	func recognizedItemFromUri(_ uri: URL) -> ScanRecognizedItem? {
-		guard let objectID = container.viewContext.persistentStoreCoordinator?.managedObjectID(forURIRepresentation: uri)
+		guard let objectID = container.viewContext.persistentStoreCoordinator?.managedObjectID(forURIRepresentation: uri),
+			  let item = try? container.viewContext.existingObject(with: objectID) as? ScanRecognizedItem,
+			  let scan = item.parent?.parent,
+			  scan.deletedAt == nil
 		else {
 			return nil
 		}
-		return container.viewContext.object(with: objectID) as? ScanRecognizedItem
+		return item
 	}
 	
 	static var preview: PersistenceController = {
@@ -95,14 +138,7 @@ struct PersistenceController {
 				}
 			}
 		}
-		do {
-			try viewContext.save()
-		} catch {
-			// Replace this implementation with code to handle the error appropriately.
-			// fatalError() causes the application to generate a crash log and terminate. You should not use this function in a shipping application, although it may be useful during development.
-			let nsError = error as NSError
-			fatalError("Unresolved error \(nsError), \(nsError.userInfo)")
-		}
+		try? viewContext.save()
 		return result
 	}()
 	

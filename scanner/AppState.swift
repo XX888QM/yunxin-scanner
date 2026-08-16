@@ -8,11 +8,6 @@
 import Foundation
 import AppIntents
 import CoreData
-import AVFoundation
-import CoreLocation
-#if canImport(CoreLocationUI)
-import CoreLocationUI
-#endif
 import StoreKit
 import SwiftUI
 import UIKit
@@ -33,6 +28,8 @@ enum AppBrand {
 		]
 		return components.url ?? URL(string: "mailto:\(supportEmail)")!
 	}
+	
+	static let legalEffectiveDate = "2026年8月16日"
 	
 	static var versionText: String {
 		let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
@@ -60,6 +57,7 @@ final class SettingsStore: ObservableObject {
 	static let shared = SettingsStore()
 	
 	@AppStorage("appLanguage") var languageRaw: String = AppLanguage.system.rawValue
+	@AppStorage("privacyAccepted") var privacyAccepted: Bool = false
 	@AppStorage("faceIDLockApp") var faceIDLockApp: Bool = false
 	@AppStorage("lastExportQuality") var lastExportQuality: String = ScanExportQuality.standard.rawValue
 	@AppStorage("lastExportFilter") var lastExportFilter: String = ScanExportFilter.color.rawValue
@@ -108,13 +106,8 @@ extension ViewState: AppEnum {
 class AppState: ObservableObject {
 	
 	public static let shared = AppState()
-	var locationManager = LocationManager()
 	
-	@Published var viewState = ViewState.Home {
-		didSet {
-			stopSpeaking()
-		}
-	}
+	@Published var viewState = ViewState.Home
 	
 	@AppStorage("lastReviewPrompt") private var lastReviewPromptStamp: Double = Date().addingTimeInterval(-365 * 24 * 60 * 60).timeIntervalSince1970
 	
@@ -124,58 +117,23 @@ class AppState: ObservableObject {
 	}
 
 	@Published var openScan: Scan?
-	@Published var openRecognizedItem: ScanRecognizedItem?
 	@Published var userError: ScanUserError?
 	@Published var pendingCategory: ScanCategory = .office
 	@Published var libraryUnlocked: Bool = !UserDefaults.standard.bool(forKey: "faceIDLockApp")
 	
-	private let speechSynthesizer = AVSpeechSynthesizer()
 	
-	var lastScanIndex: Int {
-		
-		let request = Scan.fetchRequest()
-		request.predicate = NSPredicate(format: "deletedAt == nil")
-		do {
-			let scans = try PersistenceController.shared.container.viewContext.fetch(request)
-			return scans.count - 1
-		} catch {
-			print("Fetch failed")
-		}
-		
-		return 0
-	}
+	@AppStorage("completedScanCount") private var completedScanCount: Int = 0
 	
-	func speak(text: String?) {
-		guard let text = text else { return }
-		
-		if speechSynthesizer.isSpeaking {
-			speechSynthesizer.stopSpeaking(at: .immediate)
-		}
-		let utterance = AVSpeechUtterance(string: text)
-		utterance.voice = AVSpeechSynthesisVoice(language: SettingsStore.shared.usesChinese ? "zh-CN" : "en-US")
-
-		speechSynthesizer.speak(utterance)
-	}
-	
-	var isSpeaking: Bool {
-		return speechSynthesizer.isSpeaking
-	}
-	
-	func stopSpeaking() {
-		if speechSynthesizer.isSpeaking {
-			speechSynthesizer.stopSpeaking(at: .word)
-		}
-	}
-	
+	/// 攒够一定使用量、且距上次询问超过 120 天才提示评分，避免连扫几份就被反复打断。
 	func requestReviewIfNecessary() {
-		let minutesBetweenReviews = 10.0
-		if lastReviewPrompt.addingTimeInterval(TimeInterval(minutesBetweenReviews*60)) < Date() {
-			DispatchQueue.main.asyncAfter(deadline: .now() + 9) {
-				self.lastReviewPrompt = Date()
-				self.requestReview()
-			}
+		completedScanCount += 1
+		let daysBetweenReviews = 120.0
+		guard completedScanCount >= 5,
+			  lastReviewPrompt.addingTimeInterval(daysBetweenReviews * 24 * 60 * 60) < Date() else { return }
+		DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+			self.lastReviewPrompt = Date()
+			self.requestReview()
 		}
-
 	}
 	
 	func presentError(_ error: ScanUserError) {
@@ -202,31 +160,5 @@ class AppState: ObservableObject {
 		}
 		SKStoreReviewController.requestReview(in: scene)
 		#endif
-	}
-}
-
-
-class LocationManager: NSObject, ObservableObject, CLLocationManagerDelegate {
-	let manager = CLLocationManager()
-
-	@Published var location: CLLocationCoordinate2D?
-	private var locations: [CLLocation] = [CLLocation]()
-
-	override init() {
-		super.init()
-		manager.delegate = self
-	}
-
-	func requestLocation() {
-		manager.requestWhenInUseAuthorization()
-		locationManager(manager, didUpdateLocations: locations)
-	}
-	
-	func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-		location = locations.first?.coordinate
-	}
-	
-	var myLocation: CLLocation? {
-		return manager.location
 	}
 }

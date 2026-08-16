@@ -9,7 +9,6 @@
 import WidgetKit
 import SwiftUI
 import Intents
-import CoreData
 
 @main
 struct ScannerWidgetBundle: WidgetBundle {
@@ -22,13 +21,11 @@ struct ScannerWidgetBundle: WidgetBundle {
 }
 
 struct ClassicScanWidget: Widget {
-	let persistenceController = PersistenceController.shared
 	let kind: String = "ClassicScannerWidget"
 	
 	var body: some WidgetConfiguration {
-		IntentConfiguration(kind: kind, intent: ConfigurationIntent.self, provider: Provider(context: PersistenceController.shared.container.viewContext)) { entry in
+		IntentConfiguration(kind: kind, intent: ConfigurationIntent.self, provider: Provider()) { entry in
 			ScannerWidgetEntryView(entry: entry, viewState: .Page)
-				.environment(\.managedObjectContext, persistenceController.container.viewContext)
 				.widgetURL(AppBrand.scanDeepLink)
 		}
 		.configurationDisplayName("文档扫描")

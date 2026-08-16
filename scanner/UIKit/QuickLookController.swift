@@ -75,47 +75,37 @@ struct QuickLookController: UIViewControllerRepresentable {
 		func previewController(_ controller: QLPreviewController, editingModeFor previewItem: QLPreviewItem) -> QLPreviewItemEditingMode { .updateContents }
 		
 		func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem {
-			
-			var url: URL? = nil
-			let data: Data = self.parent.scanCapture.imageData ?? Data()
-			url = imageUrl
-			do {
-				try data.write(to: url!)
-			} catch {
-				print("Error loading image")
+			let url = imageUrl
+			if let data = parent.scanCapture.imageData {
+				try? data.write(to: url, options: .atomic)
 			}
-			
-			let previewItem = ScanPreview(url: url, title: "扫描件")
-			return previewItem as QLPreviewItem
+			return ScanPreview(url: url, title: L10n.t("扫描件", "Scan"))
 		}
 		
 		func previewController(_ controller: QLPreviewController, didUpdateContentsOf previewItem: QLPreviewItem) {
-			
-			do {
-				let imageData = try Data(contentsOf: imageUrl)
-				parent.scanCapture.imageData = imageData
-				parent.scanCapture.parent?.lastUpdate = Date()
-				parent.scanCapture.createThumbnail()
-				saveContext()
-			} catch {
-				print("Error loading modified image")
+			applyEditedImage(from: imageUrl)
+		}
+		
+		func previewController(_ controller: QLPreviewController, didSaveEditedCopyOf previewItem: QLPreviewItem, at modifiedContentsURL: URL) {
+			applyEditedImage(from: modifiedContentsURL)
+		}
+		
+		func applyEditedImage(from url: URL) {
+			guard let imageData = try? Data(contentsOf: url), !imageData.isEmpty else { return }
+			parent.scanCapture.imageData = imageData
+			parent.scanCapture.parent?.lastUpdate = Date()
+			parent.scanCapture.createThumbnail()
+			if let context = parent.scanCapture.managedObjectContext {
+				for item in parent.scanCapture.recognizedItemsArray {
+					context.delete(item)
+				}
 			}
+			ScanSave.context(PersistenceController.shared.container.viewContext)
+			OcrQueue.shared.enqueue(capture: parent.scanCapture)
 		}
 		
 		var imageUrl: URL {
-			getDocumentsDirectory().appendingPathComponent((self.parent.scanCapture.id?.uuidString ?? "scan") + ".jpg")
-		}
-		
-		func saveContext() {
-			let viewContext = PersistenceController.shared.container.viewContext
-			if viewContext.hasChanges {
-				do {
-					try viewContext.save()
-				} catch {
-					let nserror = error as NSError
-					print("Error saving context: \(nserror)")
-				}
-			}
+			FileManager.default.temporaryDirectory.appendingPathComponent((parent.scanCapture.id?.uuidString ?? UUID().uuidString) + ".jpg")
 		}
 	}
 }

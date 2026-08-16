@@ -26,6 +26,7 @@ struct HomeView: View {
 	@State private var showFileImporter = false
 	@State private var pendingDelete: Scan?
 	@State private var undoScan: Scan?
+	@State private var isImporting = false
 	
 	enum LibraryFilter: String, CaseIterable, Identifiable {
 		case all, fave, receipt, note, textbook, office, identity
@@ -94,6 +95,20 @@ struct HomeView: View {
 				bottomBar
 					.padding(.horizontal, 20)
 					.padding(.bottom, 12)
+					.disabled(isImporting)
+			}
+			
+			if isImporting {
+				VStack(spacing: 12) {
+					ProgressView()
+					Text(L10n.t("正在导入…", "Importing…"))
+						.font(.system(size: 15, weight: .medium))
+						.foregroundColor(ScanTheme.ink)
+				}
+				.padding(24)
+				.background(ScanTheme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+				.overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(ScanTheme.line, lineWidth: 1))
+				.accessibilityLabel(L10n.t("正在导入", "Importing"))
 			}
 		}
 		.toolbar {
@@ -145,11 +160,6 @@ struct HomeView: View {
 				}
 			}
 		}
-		.onAppear {
-			if AppState.shared.isSpeaking {
-				AppState.shared.stopSpeaking()
-			}
-		}
 	}
 	
 	var emptyLibrary: some View {
@@ -171,8 +181,8 @@ struct HomeView: View {
 				.padding(.bottom, 10)
 			
 			Text(L10n.t(
-				"对准纸张拍成文档，也可以从相册或文件导入。文件在本机，可用你的 iCloud 同步。",
-				"Scan paper, or import from Photos and Files. Items stay on this device and can sync with your iCloud."
+				"点右下角「扫描」拍纸质文件，点左下角「+」从相册、文件导入，或识字扫码。文件在本机，可用你的 iCloud 同步。",
+				"Tap Scan to capture paper, or + to import from Photos and Files or scan live text. Items stay on this device and can sync with your iCloud."
 			))
 			.font(.system(size: 16))
 			.foregroundColor(ScanTheme.muted)
@@ -215,7 +225,7 @@ struct HomeView: View {
 				} else {
 					ForEach(visibleScans, id: \.objectID) { scan in
 						NavigationLink(destination: ScanDetailView(scan: scan)) {
-							scanCard(scan)
+							ScanRowCard(scan: scan, searchText: searchText)
 						}
 						.buttonStyle(.plain)
 						.contextMenu {
@@ -252,8 +262,11 @@ struct HomeView: View {
 							.padding(.horizontal, 12)
 							.frame(minHeight: 36)
 							.background(filter == item ? ScanTheme.cta : ScanTheme.well, in: Capsule())
+							.contentShape(Capsule())
+							.frame(minHeight: 44)
 					}
 					.buttonStyle(SettingsPressStyle())
+					.accessibilityAddTraits(filter == item ? [.isSelected] : [])
 				}
 			}
 		}
@@ -274,9 +287,11 @@ struct HomeView: View {
 	var bottomBar: some View {
 		HStack(spacing: 10) {
 			Menu {
-				Button { startScan(category: .office) } label: { Label(L10n.t("扫描文档", "Scan document"), systemImage: "doc.viewfinder") }
-				Button { startScan(category: .receipt) } label: { Label(L10n.t("扫描收据", "Scan receipt"), systemImage: "doc.text") }
-				Button { startScan(category: .identity) } label: { Label(L10n.t("扫描证件", "Scan ID"), systemImage: "person.text.rectangle") }
+				ForEach(ScanCategory.allCases) { category in
+					Button { startScan(category: category) } label: {
+						Label(category.scanActionTitle, systemImage: category.systemImage)
+					}
+				}
 				Divider()
 				Button { pickPhotos() } label: { Label(L10n.t("从相册导入", "Import photos"), systemImage: "photo.on.rectangle") }
 				Button { showFileImporter = true } label: { Label(L10n.t("从文件导入", "Import files"), systemImage: "folder") }
@@ -289,7 +304,8 @@ struct HomeView: View {
 					.background(ScanTheme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
 					.overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(ScanTheme.line, lineWidth: 1))
 			}
-			.accessibilityLabel(L10n.t("更多", "More"))
+			.accessibilityLabel(L10n.t("更多扫描方式", "More ways to scan"))
+			.accessibilityHint(L10n.t("扫描收据、证件，或从相册、文件导入，也可识字扫码", "Scan receipts or IDs, import from Photos or Files, or scan live text"))
 			
 			Button { startScan() } label: {
 				HStack(spacing: 10) {
@@ -302,64 +318,6 @@ struct HomeView: View {
 				.background(ScanTheme.cta, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
 			}
 			.accessibilityLabel(L10n.t("开始扫描", "Start Scan"))
-		}
-	}
-	
-	func scanCard(_ scan: Scan) -> some View {
-		VStack(alignment: .leading, spacing: 12) {
-			scanThumbnails(scan)
-			HStack(alignment: .firstTextBaseline, spacing: 8) {
-				if scan.locked {
-					Image(systemName: "lock.fill").foregroundColor(ScanTheme.muted).font(.system(size: 13))
-				}
-				if scan.fave {
-					Image(systemName: "star.fill").foregroundColor(ScanTheme.gold).font(.system(size: 13))
-				}
-				Text(scan.title?.isEmpty == false ? scan.title! : L10n.t("未命名", "Untitled"))
-					.font(.system(size: 17, weight: .semibold))
-					.foregroundColor(ScanTheme.ink)
-					.lineLimit(1)
-				Spacer(minLength: 8)
-				Text(L10n.t("\(scan.capturesArray.count) 页", "\(scan.capturesArray.count) pages"))
-					.font(.system(size: 13, weight: .medium))
-					.foregroundColor(ScanTheme.muted)
-			}
-			HStack {
-				Text(scan.scanCategory.title)
-				if let timestamp = scan.timestamp {
-					Text(timestamp, style: .relative)
-				}
-			}
-			.font(.system(size: 13))
-			.foregroundColor(ScanTheme.muted)
-			
-			if let hit = scan.searchHit(for: searchText) {
-				Text(hit)
-					.font(.system(size: 13))
-					.foregroundColor(ScanTheme.ink)
-					.lineLimit(2)
-			}
-		}
-		.padding(14)
-		.background(ScanTheme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-		.overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(ScanTheme.line, lineWidth: 1))
-		.id(scan.lastUpdate)
-	}
-	
-	func scanThumbnails(_ scan: Scan) -> some View {
-		let pages = scan.capturesArray
-		let extras = max(0, pages.count - 3)
-		return HStack(spacing: 8) {
-			ForEach(Array(pages.prefix(3)), id: \.objectID) { capture in
-				ScanCardThumb(image: capture.thumbnail)
-			}
-			if extras > 0 {
-				ZStack {
-					ScanCardThumb(image: nil)
-					Text("+\(extras)").font(.system(size: 15, weight: .semibold)).foregroundColor(ScanTheme.ink)
-				}
-			}
-			Spacer(minLength: 0)
 		}
 	}
 	
@@ -376,43 +334,163 @@ struct HomeView: View {
 	
 	func importPhotos(_ items: [PhotosPickerItem]) {
 		guard !items.isEmpty else { return }
+		photoItems = []
+		isImporting = true
 		Task {
-			var images: [UIImage] = []
+			var payloads: [Data] = []
 			for item in items {
-				if let data = try? await item.loadTransferable(type: Data.self), let image = UIImage(data: data) {
-					images.append(image)
+				if let data = try? await item.loadTransferable(type: Data.self) {
+					payloads.append(data)
 				}
 			}
+			// 解码和缩放放在后台，20 张 iCloud 照片在主线程做会把界面冻住十几秒。
+			let images = await Task.detached(priority: .userInitiated) {
+				payloads.compactMap { UIImage(data: $0) }
+			}.value
 			await MainActor.run {
-				photoItems = []
-				if let scan = ScanImport.images(images) {
-					appState.openScan = scan
-				} else if !images.isEmpty {
-					appState.presentError(.importFailed)
-				}
+				finishImport(images: images, requested: items.count)
 			}
 		}
 	}
 	
 	func importFiles(_ result: Result<[URL], Error>) {
 		switch result {
-		case .failure:
+		case .failure(let error):
+			// 用户点「取消」也会走到这里，不该报错吓人。
+			guard (error as NSError).code != NSUserCancelledError else { return }
 			appState.presentError(.importFailed)
 		case .success(let urls):
-			var images: [UIImage] = []
+			guard !urls.isEmpty else { return }
+			isImporting = true
+			var copies: [URL] = []
 			for url in urls {
 				let accessed = url.startAccessingSecurityScopedResource()
 				defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-				if url.pathExtension.lowercased() == "pdf" {
-					images.append(contentsOf: ScanImport.pdfImages(at: url))
-				} else if let data = try? Data(contentsOf: url), let image = UIImage(data: data) {
-					images.append(image)
+				let ext = url.pathExtension.isEmpty ? "bin" : url.pathExtension
+				let dest = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + "." + ext)
+				if (try? FileManager.default.copyItem(at: url, to: dest)) != nil {
+					copies.append(dest)
 				}
 			}
-			if let scan = ScanImport.images(images) {
-				appState.openScan = scan
-			} else {
-				appState.presentError(.importFailed)
+			let requested = urls.count
+			let copyFailures = requested - copies.count
+			Task {
+				let (images, dropped) = await Task.detached(priority: .userInitiated) {
+					var collected: [UIImage] = []
+					var droppedItems = 0
+					for url in copies {
+						if url.pathExtension.lowercased() == "pdf" {
+							let imported = ScanImport.pdfImport(at: url)
+							collected.append(contentsOf: imported.images)
+							droppedItems += imported.droppedPages
+							if imported.images.isEmpty { droppedItems += 1 }
+						} else if let data = try? Data(contentsOf: url), let image = UIImage(data: data) {
+							collected.append(image)
+						} else {
+							droppedItems += 1
+						}
+					}
+					return (collected, droppedItems)
+				}.value
+				await MainActor.run {
+					finishImport(images: images, requested: requested, extraDropped: dropped + copyFailures)
+				}
+			}
+		}
+	}
+	
+	func finishImport(images: [UIImage], requested: Int, extraDropped: Int = 0) {
+		isImporting = false
+		guard !images.isEmpty else {
+			appState.presentError(.importFailed)
+			return
+		}
+		if let scan = ScanImport.images(images) {
+			appState.openScan = scan
+			// 部分失败时也要说一声，别让用户以为 20 张全进来了。
+			let missing = extraDropped > 0 ? extraDropped : max(0, requested - images.count)
+			if missing > 0 {
+				appState.presentError(.partialImport(missing))
+			}
+		} else {
+			appState.presentError(.importFailed)
+		}
+	}
+}
+
+/// 列表卡片必须以 @ObservedObject 观察这份扫描件本身。
+/// 之前是普通函数返回视图，改完标题回到列表时不会重画，还显示旧名字。
+struct ScanRowCard: View {
+	@ObservedObject var scan: Scan
+	var searchText: String
+	
+	var body: some View {
+		VStack(alignment: .leading, spacing: 12) {
+			thumbnails
+			HStack(alignment: .firstTextBaseline, spacing: 8) {
+				if scan.locked {
+					Image(systemName: "lock.fill").foregroundColor(ScanTheme.muted).font(.system(size: 13))
+				}
+				if scan.fave {
+					Image(systemName: "star.fill").foregroundColor(ScanTheme.gold).font(.system(size: 13))
+				}
+				Text(scan.title?.isEmpty == false ? scan.title! : L10n.t("未命名", "Untitled"))
+					.font(.system(size: 17, weight: .semibold))
+					.foregroundColor(ScanTheme.ink)
+					.lineLimit(1)
+				Spacer(minLength: 8)
+				Text(L10n.t("\(scan.capturesArray.count) 页", "\(scan.capturesArray.count) pages"))
+					.font(.system(size: 13, weight: .medium))
+					.foregroundColor(ScanTheme.muted)
+			}
+			HStack(spacing: 8) {
+				Text(scan.scanCategory.title)
+				if let timestamp = scan.timestamp {
+					Text(ScanDateFormat.label(timestamp))
+				}
+			}
+			.font(.system(size: 13))
+			.foregroundColor(ScanTheme.muted)
+			
+			if let hit = scan.searchHit(for: searchText) {
+				Text(hit)
+					.font(.system(size: 13))
+					.foregroundColor(ScanTheme.ink)
+					.lineLimit(2)
+			}
+		}
+		.padding(14)
+		.background(ScanTheme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+		.overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(ScanTheme.line, lineWidth: 1))
+	}
+	
+	@ViewBuilder
+	var thumbnails: some View {
+		if scan.locked {
+			HStack(spacing: 8) {
+				ZStack {
+					ScanCardThumb(image: nil)
+					Image(systemName: "lock.fill")
+						.font(.system(size: 16, weight: .semibold))
+						.foregroundColor(ScanTheme.muted)
+				}
+				.accessibilityLabel(L10n.t("已锁定，预览已隐藏", "Locked, preview hidden"))
+				Spacer(minLength: 0)
+			}
+		} else {
+			let pages = scan.capturesArray
+			let extras = max(0, pages.count - 3)
+			HStack(spacing: 8) {
+				ForEach(Array(pages.prefix(3)), id: \.objectID) { capture in
+					ScanCardThumb(image: capture.thumbnail)
+				}
+				if extras > 0 {
+					ZStack {
+						ScanCardThumb(image: nil)
+						Text("+\(extras)").font(.system(size: 15, weight: .semibold)).foregroundColor(ScanTheme.ink)
+					}
+				}
+				Spacer(minLength: 0)
 			}
 		}
 	}
