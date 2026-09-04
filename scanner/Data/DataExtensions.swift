@@ -275,27 +275,47 @@ extension Scan {
 		}
 	}
 	
-	func jpegFiles(options: ScanExportOptions) -> [URL] {
+	func jpegFiles(options: ScanExportOptions, write: (Data, URL) throws -> Void = { try $0.write(to: $1, options: .atomic) }) throws -> [URL] {
 		var urls: [URL] = []
-		for (index, capture) in capturesArray.enumerated() {
-			guard let source = capture.image else { continue }
-			let prepared = ScanImageFX.apply(
-				source,
-				filter: options.filter,
-				maxWidth: options.quality.maxWidth,
-				quality: options.quality.jpegQuality,
-				watermark: options.watermark ?? watermarkText,
-				redactDigits: options.redactDigits || scanCategory == .identity,
-				boxes: capture.recognizedItemsArray
-			)
-			let name = "\((title ?? "scan").sanitized().whitespaceCondensed())-\(index + 1).jpg"
-			let url = FileManager.default.temporaryDirectory.appendingPathComponent(name)
-			if let data = prepared.jpegData(compressionQuality: options.quality.jpegQuality) {
-				try? data.write(to: url)
+		let folder = Self.jpegExportRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
+		do {
+			try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+			for (index, capture) in capturesArray.enumerated() {
+				guard let source = capture.image else { throw CocoaError(.fileReadCorruptFile) }
+				let prepared = ScanImageFX.apply(
+					source,
+					filter: options.filter,
+					maxWidth: options.quality.maxWidth,
+					quality: options.quality.jpegQuality,
+					watermark: options.watermark ?? watermarkText,
+					redactDigits: options.redactDigits || scanCategory == .identity,
+					boxes: capture.recognizedItemsArray
+				)
+				let name = "\((title ?? "scan").sanitized().whitespaceCondensed())-\(index + 1).jpg"
+				let url = folder.appendingPathComponent(name)
+				guard let data = prepared.jpegData(compressionQuality: options.quality.jpegQuality) else {
+					throw CocoaError(.fileWriteUnknown)
+				}
+				try write(data, url)
 				urls.append(url)
 			}
+		} catch {
+			try? FileManager.default.removeItem(at: folder)
+			throw error
 		}
+		if urls.isEmpty { try? FileManager.default.removeItem(at: folder) }
 		return urls
+	}
+
+	static func removeJPEGFiles(_ urls: [URL]) {
+		guard let folder = urls.first?.deletingLastPathComponent(),
+			  folder.deletingLastPathComponent().standardizedFileURL == jpegExportRoot.standardizedFileURL,
+			  UUID(uuidString: folder.lastPathComponent) != nil else { return }
+		try? FileManager.default.removeItem(at: folder)
+	}
+
+	private static var jpegExportRoot: URL {
+		FileManager.default.temporaryDirectory.appendingPathComponent("YunxinScanner-JPEG-Exports", isDirectory: true)
 	}
 	
 	func exportImages(options: ScanExportOptions) -> [UIImage] {
@@ -400,13 +420,13 @@ extension ScanCapture {
 	
 	public func createImage(fullSizedImage: UIImage) {
 		let newWidth = 2400.0
-		imageData = fullSizedImage.resizeToWidth(newWidth).jpegData(compressionQuality: 0.75)
+		imageData = fullSizedImage.resizeToWidth(min(newWidth, fullSizedImage.size.width)).jpegData(compressionQuality: 0.75)
 	}
 	
 	public func createThumbnail(fullSizedImage: UIImage? = nil) {
 		let newWidth = 360.0
 		if let fullSizedImage = fullSizedImage {
-			thumbnailData = fullSizedImage.resizeToWidth(newWidth).jpegData(compressionQuality: 0.75)
+			thumbnailData = fullSizedImage.resizeToWidth(min(newWidth, fullSizedImage.size.width)).jpegData(compressionQuality: 0.75)
 		} else if let image = image {
 			thumbnailData = image.resizeToWidth(newWidth).jpegData(compressionQuality: 0.75)
 		}

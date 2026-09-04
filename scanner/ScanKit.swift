@@ -611,7 +611,6 @@ enum ScanImport {
 			}
 		}
 		capture.parent?.lastUpdate = Date()
-		OcrQueue.shared.enqueue(capture: capture)
 	}
 	
 	static let pdfPageLimit = 40
@@ -625,23 +624,74 @@ enum ScanImport {
 		let limit = min(document.pageCount, maxPages)
 		var images: [UIImage] = []
 		for index in 0..<limit {
-			guard let page = document.page(at: index) else { continue }
-			let bounds = page.bounds(for: .mediaBox)
-			guard bounds.width > 1, bounds.height > 1 else { continue }
-			let maxSide: CGFloat = 2400
-			let scale = min(maxSide / max(bounds.width, bounds.height), 3)
-			let size = CGSize(width: bounds.width * scale, height: bounds.height * scale)
-			let renderer = UIGraphicsImageRenderer(size: size)
-			let image = renderer.image { ctx in
-				UIColor.white.set()
-				ctx.fill(CGRect(origin: .zero, size: size))
-				ctx.cgContext.translateBy(x: 0, y: size.height)
-				ctx.cgContext.scaleBy(x: scale, y: -scale)
-				page.draw(with: .mediaBox, to: ctx.cgContext)
+			if let page = document.page(at: index), let image = image(from: page) {
+				images.append(image)
 			}
-			images.append(image)
 		}
 		return (images, max(0, document.pageCount - limit))
+	}
+
+	static func files(
+		_ urls: [URL],
+		in context: NSManagedObjectContext,
+		maxPDFPages: Int = pdfPageLimit
+	) -> (scanID: NSManagedObjectID?, importedPages: Int, droppedItems: Int) {
+		var scanID: NSManagedObjectID?
+		var importedPages = 0
+		var droppedItems = 0
+		context.performAndWait {
+			let scan = Scan(context: context)
+			scan.createDefaults()
+			scan.scanCategory = .office
+			for url in urls {
+				if url.pathExtension.lowercased() == "pdf" {
+					guard let document = PDFDocument(url: url) else {
+						droppedItems += 1
+						continue
+					}
+					let limit = min(document.pageCount, maxPDFPages)
+					for index in 0..<limit {
+						let imported = autoreleasepool { () -> Bool in
+							guard let page = document.page(at: index), let pageImage = image(from: page) else { return false }
+							append(pageImage, to: scan, order: Int32(importedPages))
+							return true
+						}
+						if imported { importedPages += 1 } else { droppedItems += 1 }
+					}
+					droppedItems += max(0, document.pageCount - limit)
+					if document.pageCount == 0 { droppedItems += 1 }
+				} else {
+					let imported = autoreleasepool { () -> Bool in
+						guard let data = try? Data(contentsOf: url), let fileImage = UIImage(data: data) else { return false }
+						append(fileImage, to: scan, order: Int32(importedPages))
+						return true
+					}
+					if imported { importedPages += 1 } else { droppedItems += 1 }
+				}
+			}
+			guard importedPages > 0, ScanSave.context(context) else {
+				context.rollback()
+				return
+			}
+			scanID = scan.objectID
+		}
+		return (scanID, importedPages, droppedItems)
+	}
+
+	private static func image(from page: PDFPage) -> UIImage? {
+		let bounds = page.bounds(for: .mediaBox)
+		guard bounds.width > 1, bounds.height > 1 else { return nil }
+		let maxSide: CGFloat = 2400
+		let scale = min(maxSide / max(bounds.width, bounds.height), 3)
+		let size = CGSize(width: bounds.width * scale, height: bounds.height * scale)
+		let renderer = UIGraphicsImageRenderer(size: size)
+		return renderer.image { ctx in
+			UIColor.white.set()
+			ctx.fill(CGRect(origin: .zero, size: size))
+			ctx.cgContext.translateBy(x: 0, y: size.height)
+			ctx.cgContext.scaleBy(x: scale, y: -scale)
+			page.draw(with: .mediaBox, to: ctx.cgContext)
+		}
 	}
 }
 
@@ -680,14 +730,27 @@ enum ScanFolderStore {
 		defer { folder.stopAccessingSecurityScopedResource() }
 		let destination = folder.appendingPathComponent(fileURL.lastPathComponent)
 		do {
-			if FileManager.default.fileExists(atPath: destination.path) {
-				try FileManager.default.removeItem(at: destination)
-			}
-			try FileManager.default.copyItem(at: fileURL, to: destination)
+			try replaceCopy(fileURL, at: destination)
 			return true
 		} catch {
 			print("Folder save failed: \(error)")
 			return false
+		}
+	}
+
+	static func replaceCopy(_ source: URL, at destination: URL, fileManager: FileManager = .default) throws {
+		let staging = destination.deletingLastPathComponent()
+			.appendingPathComponent(".\(UUID().uuidString)-\(destination.lastPathComponent).tmp")
+		do {
+			try fileManager.copyItem(at: source, to: staging)
+			if fileManager.fileExists(atPath: destination.path) {
+				_ = try fileManager.replaceItemAt(destination, withItemAt: staging)
+			} else {
+				try fileManager.moveItem(at: staging, to: destination)
+			}
+		} catch {
+			try? fileManager.removeItem(at: staging)
+			throw error
 		}
 	}
 }
@@ -839,7 +902,9 @@ final class CameraScanViewModel: NSObject, ObservableObject, VNDocumentCameraVie
 		case .replace(let capture):
 			if scan.pageCount > 0 {
 				ScanImport.replace(capture, with: scan.imageOfPage(at: 0))
-				ScanSave.context(context)
+				if ScanSave.context(context) {
+					OcrQueue.shared.enqueue(capture: capture)
+				}
 			}
 			opened = capture.parent
 		}

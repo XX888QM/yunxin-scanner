@@ -12,6 +12,7 @@ import VisionKit
 struct ScanDetailView: View {
 	@Environment(\.managedObjectContext) private var viewContext
 	@Environment(\.presentationMode) private var presentationMode
+	@Environment(\.scenePhase) private var scenePhase
 	@ObservedObject var scan: Scan
 	@ObservedObject private var ocr = OcrQueue.shared
 	
@@ -84,15 +85,35 @@ struct ScanDetailView: View {
 		.onDisappear {
 			saveTitle()
 		}
+		.onChange(of: scenePhase) { phase in
+			if Self.shouldRelock(phase: phase, isLocked: scan.locked, ignoringSceneLock: ScanAuth.shouldIgnoreSceneLock) {
+				revealed = false
+				showExport = false
+				showReceipt = false
+				showDeleteConfirm = false
+				ScanAuth.markLocked()
+			} else if phase == .active, scan.locked, !revealed {
+				revealIfAllowed()
+			}
+		}
 		.onReceive(NotificationCenter.default.publisher(for: .scanOcrDidFinish)) { note in
 			guard let id = note.object as? NSManagedObjectID, id == scan.objectID else { return }
-			if scan.scanCategory == .receipt, scan.merchant != nil || scan.amountText != nil {
+			if Self.shouldPresentReceipt(scan: scan, revealed: revealed, phase: scenePhase) {
 				showReceipt = true
 			}
 			if titleValue.isEmpty || titleValue == scan.title {
 				titleValue = scan.title ?? titleValue
 			}
 		}
+	}
+
+	static func shouldRelock(phase: ScenePhase, isLocked: Bool, ignoringSceneLock: Bool) -> Bool {
+		phase != .active && isLocked && !ignoringSceneLock
+	}
+
+	static func shouldPresentReceipt(scan: Scan, revealed: Bool, phase: ScenePhase) -> Bool {
+		phase == .active && (!scan.locked || revealed)
+			&& scan.scanCategory == .receipt && (scan.merchant != nil || scan.amountText != nil)
 	}
 	
 	var detailScroll: some View {
@@ -469,6 +490,7 @@ struct ScanDetailView: View {
 				AppState.shared.presentError(.biometryUnavailable)
 				return
 			}
+			revealed = false
 			scan.locked = true
 			ScanSave.context(viewContext)
 		}
@@ -511,7 +533,9 @@ struct ScanDetailView: View {
 		ScanImport.replace(pages[0], with: composed)
 		viewContext.delete(pages[1])
 		reindex()
-		ScanSave.context(viewContext)
+		if ScanSave.context(viewContext) {
+			OcrQueue.shared.enqueue(capture: pages[0])
+		}
 	}
 	
 	var isPresentedAsRoot: Bool {
@@ -701,7 +725,12 @@ struct ScanExportSheet: View {
 		let items: [Any]
 		switch kind {
 		case "jpg":
-			items = scan.jpegFiles(options: options)
+			do {
+				items = try scan.jpegFiles(options: options)
+			} catch {
+				show(false, L10n.t("图片导出失败，未生成完整文件。请检查页面和可用空间后重试。", "Image export failed. No complete set was created. Check the pages and available storage, then try again."))
+				return
+			}
 		case "text":
 			items = [scan.textDocument].compactMap { $0 }
 		default:
@@ -711,7 +740,14 @@ struct ScanExportSheet: View {
 			show(false, L10n.t("没有可导出的页面。", "There are no pages to export."))
 			return
 		}
-		SharePresenter.present(UIActivityViewController(activityItems: items, applicationActivities: nil))
+		let controller = UIActivityViewController(activityItems: items, applicationActivities: nil)
+		let jpegURLs = kind == "jpg" ? items.compactMap { $0 as? URL } : []
+		controller.completionWithItemsHandler = { _, _, _, _ in
+			Scan.removeJPEGFiles(jpegURLs)
+		}
+		if !SharePresenter.present(controller) {
+			Scan.removeJPEGFiles(jpegURLs)
+		}
 	}
 	
 	func show(_ succeeded: Bool, _ message: String) {
@@ -751,7 +787,12 @@ struct ScanExportSheet: View {
 		let urls: [URL]
 		switch kind {
 		case "jpg":
-			urls = scan.jpegFiles(options: options)
+			do {
+				urls = try scan.jpegFiles(options: options)
+			} catch {
+				show(false, L10n.t("图片导出失败，未生成完整文件。请检查页面和可用空间后重试。", "Image export failed. No complete set was created. Check the pages and available storage, then try again."))
+				return
+			}
 		case "text":
 			urls = [scan.textDocument].compactMap { $0 }
 		default:
@@ -761,6 +802,7 @@ struct ScanExportSheet: View {
 			show(false, L10n.t("没有可导出的页面。", "There are no pages to export."))
 			return
 		}
+		defer { if kind == "jpg" { Scan.removeJPEGFiles(urls) } }
 		if let folder = ScanFolderStore.resolvedURL() {
 			if urls.allSatisfy({ ScanFolderStore.save($0) }) {
 				show(true, L10n.t("已保存到「\(folder.lastPathComponent)」", "Saved to “\(folder.lastPathComponent)”"))
@@ -927,11 +969,7 @@ struct LiveTextScannerRepresentable: UIViewControllerRepresentable {
 				onText(text.transcript)
 			case .barcode(let code):
 				if let value = code.payloadStringValue {
-					if let url = URL(string: value), UIApplication.shared.canOpenURL(url) {
-						UIApplication.shared.open(url)
-					} else {
-						onText(value)
-					}
+					onText(value)
 				}
 			default:
 				break

@@ -3,6 +3,7 @@
 //  云鑫全能扫描
 //
 
+import CoreData
 import PhotosUI
 import SwiftUI
 import UniformTypeIdentifiers
@@ -375,25 +376,14 @@ struct HomeView: View {
 			let requested = urls.count
 			let copyFailures = requested - copies.count
 			Task {
-				let (images, dropped) = await Task.detached(priority: .userInitiated) {
-					var collected: [UIImage] = []
-					var droppedItems = 0
-					for url in copies {
-						if url.pathExtension.lowercased() == "pdf" {
-							let imported = ScanImport.pdfImport(at: url)
-							collected.append(contentsOf: imported.images)
-							droppedItems += imported.droppedPages
-							if imported.images.isEmpty { droppedItems += 1 }
-						} else if let data = try? Data(contentsOf: url), let image = UIImage(data: data) {
-							collected.append(image)
-						} else {
-							droppedItems += 1
-						}
-					}
-					return (collected, droppedItems)
+				let imported = await Task.detached(priority: .userInitiated) {
+					defer { copies.forEach { try? FileManager.default.removeItem(at: $0) } }
+					let context = PersistenceController.shared.container.newBackgroundContext()
+					context.mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
+					return ScanImport.files(copies, in: context)
 				}.value
 				await MainActor.run {
-					finishImport(images: images, requested: requested, extraDropped: dropped + copyFailures)
+					finishFileImport(imported, copyFailures: copyFailures)
 				}
 			}
 		}
@@ -414,6 +404,24 @@ struct HomeView: View {
 			}
 		} else {
 			appState.presentError(.importFailed)
+		}
+	}
+
+	func finishFileImport(
+		_ result: (scanID: NSManagedObjectID?, importedPages: Int, droppedItems: Int),
+		copyFailures: Int
+	) {
+		isImporting = false
+		guard let scanID = result.scanID,
+			  let scan = try? viewContext.existingObject(with: scanID) as? Scan else {
+			appState.presentError(.importFailed)
+			return
+		}
+		OcrQueue.shared.enqueue(scan, setTitleFromFirstPage: true)
+		appState.openScan = scan
+		let missing = result.droppedItems + copyFailures
+		if missing > 0 {
+			appState.presentError(.partialImport(missing))
 		}
 	}
 }

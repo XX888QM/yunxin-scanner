@@ -144,17 +144,10 @@ struct LockedGateView: View {
 						.frame(width: 168, height: 168)
 						.scaleEffect(breathing ? 1.06 : 0.94)
 					Circle()
-						.fill(ScanTheme.gold.opacity(0.14))
-						.frame(width: 118, height: 118)
-					ZStack {
-						RoundedRectangle(cornerRadius: 24, style: .continuous)
-							.fill(ScanTheme.cta)
-							.frame(width: 84, height: 84)
-						Image(systemName: ScanAuth.unlockSystemImage)
-							.font(.system(size: 36, weight: .medium))
-							.foregroundColor(ScanTheme.onCta)
-					}
-					.shadow(color: ScanTheme.ink.opacity(0.16), radius: 18, x: 0, y: 10)
+						.fill(ScanTheme.gold.opacity(0.08))
+						.frame(width: 128, height: 128)
+					SettingsMark(size: 96)
+						.shadow(color: ScanTheme.ink.opacity(0.12), radius: 16, x: 0, y: 8)
 				}
 				.accessibilityHidden(true)
 				.padding(.bottom, 32)

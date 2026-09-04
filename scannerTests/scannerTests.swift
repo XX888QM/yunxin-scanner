@@ -304,6 +304,25 @@ final class scannerTests: XCTestCase {
 		XCTAssertLessThanOrEqual(imported.images[0].size.width, 2400)
 		XCTAssertLessThanOrEqual(imported.images[0].size.height, 2400)
 	}
+
+	func testFileImportStreamsPdfPagesIntoCoreData() throws {
+		let renderer = UIGraphicsPDFRenderer(bounds: CGRect(x: 0, y: 0, width: 600, height: 800))
+		let data = renderer.pdfData { ctx in
+			for _ in 0..<3 {
+				ctx.beginPage()
+				UIColor.white.setFill()
+				ctx.fill(CGRect(x: 0, y: 0, width: 600, height: 800))
+			}
+		}
+		let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".pdf")
+		try data.write(to: url)
+		defer { try? FileManager.default.removeItem(at: url) }
+		let importContext = persistence.container.newBackgroundContext()
+		let result = ScanImport.files([url], in: importContext, maxPDFPages: 2)
+		XCTAssertEqual(result.importedPages, 2)
+		XCTAssertEqual(result.droppedItems, 1)
+		XCTAssertNotNil(result.scanID)
+	}
 	
 	// MARK: - 导出文件名
 	
@@ -326,7 +345,90 @@ final class scannerTests: XCTestCase {
 		scan.addToCaptures(extra)
 		try context.save()
 		
-		XCTAssertEqual(scan.jpegFiles(options: ScanExportOptions()).count, 2, "多页导出图片时漏页了")
+		let urls = try scan.jpegFiles(options: ScanExportOptions())
+		XCTAssertEqual(urls.count, 2, "多页导出图片时漏页了")
+		XCTAssertTrue(urls.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
+		XCTAssertEqual(Set(urls.map { $0.deletingLastPathComponent() }).count, 1)
+		let folder = try XCTUnwrap(urls.first?.deletingLastPathComponent())
+		Scan.removeJPEGFiles(urls)
+		XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
+	}
+
+	func testJpegCleanupRejectsNonExportDirectory() throws {
+		let folder = FileManager.default.temporaryDirectory
+			.appendingPathComponent("YunxinScanner-JPEG-Exports/not-an-export", isDirectory: true)
+		try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+		let file = folder.appendingPathComponent("keep.jpg")
+		try Data("keep".utf8).write(to: file)
+		defer { try? FileManager.default.removeItem(at: folder) }
+
+		Scan.removeJPEGFiles([file])
+		XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+	}
+
+	func testJpegExportRejectsPartialOutput() throws {
+		let scan = makeScan(category: .office, lines: [])
+		let extra = ScanCapture(context: context)
+		extra.order = 1
+		scan.addToCaptures(extra)
+		let original = scan.capturesArray[0].imageData
+		let root = FileManager.default.temporaryDirectory.appendingPathComponent("YunxinScanner-JPEG-Exports")
+		let before = Set((try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? [])
+		defer {
+			let after = Set((try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? [])
+			for folder in after.subtracting(before) { try? FileManager.default.removeItem(at: folder) }
+		}
+
+		XCTAssertThrowsError(try scan.jpegFiles(options: ScanExportOptions()))
+		let after = Set((try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? [])
+		XCTAssertEqual(after, before, "失败后必须清掉已导出的部分页面")
+		XCTAssertEqual(scan.capturesArray[0].imageData, original, "导出失败不能改动原件")
+	}
+
+	func testJpegExportCleansUpAfterLaterWriteFailure() throws {
+		let scan = makeScan(category: .office, lines: [])
+		let page = ScanCapture(context: context)
+		page.order = 1
+		page.createImage(fullSizedImage: pageImage(size: CGSize(width: 16, height: 16)))
+		scan.addToCaptures(page)
+		var written: [URL] = []
+		defer { Scan.removeJPEGFiles(written) }
+
+		XCTAssertThrowsError(try scan.jpegFiles(options: ScanExportOptions(), write: { data, url in
+			if !written.isEmpty { throw CocoaError(.fileWriteOutOfSpace) }
+			try data.write(to: url, options: .atomic)
+			written.append(url)
+		})) { error in
+			XCTAssertEqual((error as NSError).code, CocoaError.fileWriteOutOfSpace.rawValue)
+		}
+		let folder = try XCTUnwrap(written.first?.deletingLastPathComponent())
+		XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
+		XCTAssertEqual(scan.capturesArray.count, 2)
+	}
+
+	func testFolderReplacementPreservesOldFileWhenCopyFails() throws {
+		let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+		try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+		defer { try? FileManager.default.removeItem(at: folder) }
+		let destination = folder.appendingPathComponent("scan.pdf")
+		try Data("old".utf8).write(to: destination)
+		let missingSource = folder.appendingPathComponent("missing.pdf")
+
+		XCTAssertThrowsError(try ScanFolderStore.replaceCopy(missingSource, at: destination))
+		XCTAssertEqual(try Data(contentsOf: destination), Data("old".utf8))
+	}
+
+	func testFolderReplacementOverwritesAfterSuccessfulCopy() throws {
+		let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+		try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+		defer { try? FileManager.default.removeItem(at: folder) }
+		let source = folder.appendingPathComponent("new.pdf")
+		let destination = folder.appendingPathComponent("scan.pdf")
+		try Data("new".utf8).write(to: source)
+		try Data("old".utf8).write(to: destination)
+
+		try ScanFolderStore.replaceCopy(source, at: destination)
+		XCTAssertEqual(try Data(contentsOf: destination), Data("new".utf8))
 	}
 	
 	// MARK: - 水印
@@ -380,6 +482,27 @@ final class scannerTests: XCTestCase {
 		ScanLockGate.markLocked()
 		XCTAssertTrue(ScanLockGate.beginUnlock(automatic: true), "真正离开后再回前台应允许自动验证")
 		ScanLockGate.finishUnlock(success: false)
+	}
+
+	func testLockedScanRelocksWhenLeavingForeground() {
+		XCTAssertTrue(ScanDetailView.shouldRelock(phase: .inactive, isLocked: true, ignoringSceneLock: false))
+		XCTAssertTrue(ScanDetailView.shouldRelock(phase: .background, isLocked: true, ignoringSceneLock: false))
+		XCTAssertFalse(ScanDetailView.shouldRelock(phase: .active, isLocked: true, ignoringSceneLock: false))
+		XCTAssertFalse(ScanDetailView.shouldRelock(phase: .inactive, isLocked: false, ignoringSceneLock: false))
+		XCTAssertFalse(ScanDetailView.shouldRelock(phase: .inactive, isLocked: true, ignoringSceneLock: true))
+	}
+
+	func testReceiptCompletionDoesNotRevealLockedOrBackgroundScan() {
+		let scan = makeScan(category: .receipt, lines: [])
+		scan.merchant = "私密商家"
+		XCTAssertTrue(ScanDetailView.shouldPresentReceipt(scan: scan, revealed: false, phase: .active))
+		scan.locked = true
+		XCTAssertFalse(ScanDetailView.shouldPresentReceipt(scan: scan, revealed: false, phase: .active))
+		XCTAssertTrue(ScanDetailView.shouldPresentReceipt(scan: scan, revealed: true, phase: .active))
+		XCTAssertFalse(ScanDetailView.shouldPresentReceipt(scan: scan, revealed: true, phase: .inactive))
+		XCTAssertFalse(ScanDetailView.shouldPresentReceipt(scan: scan, revealed: true, phase: .background))
+		scan.scanCategory = .office
+		XCTAssertFalse(ScanDetailView.shouldPresentReceipt(scan: scan, revealed: true, phase: .active))
 	}
 	
 	// MARK: - 工具
