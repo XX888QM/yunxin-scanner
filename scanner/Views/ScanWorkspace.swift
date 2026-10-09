@@ -14,18 +14,46 @@ struct ScanDetailView: View {
 	@Environment(\.presentationMode) private var presentationMode
 	@Environment(\.scenePhase) private var scenePhase
 	@ObservedObject var scan: Scan
+	let initialMatch: ScanSearchMatch?
 	@ObservedObject private var ocr = OcrQueue.shared
+	@ObservedObject private var accessSession = ScanAccessSession.shared
+	@ObservedObject private var appState = AppState.shared
 	
 	@State private var titleValue = ""
 	@State private var showExport = false
+	@State private var openingPendingOCRPageTools = false
+	@State private var identityExportLayout: ScanIdentityLayout?
 	@State private var showDeleteConfirm = false
+	@State private var showUnlockProtectionConfirmation = false
 	@State private var showReceipt = false
 	@State private var revealed = false
+	@State private var accessGrant: ScanAccessGrant?
+	@State private var isAuthorizing = false
+	@State private var isVisible = false
 	@State private var watermarkDraft = ""
+
+	init(scan: Scan, initialMatch: ScanSearchMatch? = nil) {
+		_scan = ObservedObject(wrappedValue: scan)
+		self.initialMatch = initialMatch
+	}
+
+	private var currentInitialMatch: ScanSearchMatch? {
+		initialMatch?.current(in: scan)
+	}
+
+	var hasCurrentAccess: Bool {
+		guard scenePhase == .active, revealed, let accessGrant else { return false }
+		do {
+			try accessSession.validate(accessGrant, scans: [scan])
+			return true
+		} catch {
+			return false
+		}
+	}
 	
 	var body: some View {
 		Group {
-			if scan.locked && !revealed {
+			if !hasCurrentAccess {
 				VStack(spacing: 14) {
 					ProgressView()
 					Text(L10n.t("正在验证…", "Authenticating…"))
@@ -56,17 +84,35 @@ struct ScanDetailView: View {
 				}
 			}
 			ToolbarItemGroup(placement: .navigationBarTrailing) {
-				if !scan.locked || revealed {
+				if hasCurrentAccess {
 					detailToolbar
 				}
 			}
 		}
-		.sheet(isPresented: $showExport) {
-			ScanExportSheet(scan: scan)
+		.sheet(isPresented: $showExport, onDismiss: {
+			identityExportLayout = nil
+			appState.pendingExportTask = nil
+		}) {
+			if scan.scanCategory == .identity || identityExportLayout != nil {
+				ScanIdentityExportView(scan: scan, layout: identityExportLayout ?? .pages) {
+					showExport = false
+					identityExportLayout = nil
+				}
+			} else {
+			let resumed = appState.pendingExportTask?.kind == .export && appState.pendingExportTask?.destinationScanID == scan.id ? appState.pendingExportTask : nil
+			let pages = resumed?.orderedPageReferences ?? scan.capturesArray.compactMap { capture in
+					guard let scanID = scan.id, let pageID = capture.id else { return nil }
+					return ScanPageReference(scanID: scanID, pageID: pageID)
+				}
+			let request = resumed?.preset?.makeRequest(pages: pages, displayName: scan.title ?? L10n.t("扫描件", "Scan"))
+				?? ScanExportRequest(pages: pages, kind: .pdf, options: ScanExportOptions(), targetBytes: nil, redactions: [], displayName: scan.title ?? L10n.t("扫描件", "Scan"))
+			ScanExportSheet(request: request, resumedTask: resumed)
+			}
 		}
 		.alert(L10n.t("移到最近删除？", "Move to Recently Deleted?"), isPresented: $showDeleteConfirm) {
 			Button(L10n.t("取消", "Cancel"), role: .cancel) {}
 			Button(L10n.t("删除", "Delete"), role: .destructive) {
+				guard hasCurrentAccess else { return }
 				scan.moveToTrash()
 				ScanSave.context(viewContext)
 				close()
@@ -74,27 +120,50 @@ struct ScanDetailView: View {
 		} message: {
 			Text(L10n.t("30 天内可在设置里找回。", "You can restore it from Settings within 30 days."))
 		}
+		.confirmationDialog(L10n.t("移除这份扫描件的锁定保护？", "Remove persistent protection from this scan?"), isPresented: $showUnlockProtectionConfirmation, titleVisibility: .visible) {
+			Button(L10n.t("验证并取消保护", "Authenticate and remove protection"), role: .destructive) { removePersistentProtection() }
+			Button(L10n.t("取消", "Cancel"), role: .cancel) {}
+		} message: {
+			Text(L10n.t("需要再次验证。完成后这份扫描件将不再要求单独解锁。", "Authentication is required. Afterward, this scan will no longer require a separate unlock."))
+		}
 		.sheet(isPresented: $showReceipt) {
-			ReceiptConfirmSheet(scan: scan)
+			if let grant = accessGrant, hasCurrentAccess {
+				ScanReceiptEditorView(scan: scan, grant: grant) { draft in
+					try ScanReceipts(access: accessSession).confirm(draft, for: scan, grant: grant)
+				}
+			}
 		}
 		.onAppear {
-			titleValue = scan.title ?? ""
-			ensureIdentityWatermark()
+			isVisible = true
 			revealIfAllowed()
+			resumePendingExportIfNeeded()
+			if appState.pendingOCRConfirmationPageID != nil,
+				appState.pendingOCRConfirmationTaskID != nil { openingPendingOCRPageTools = true }
 		}
 		.onDisappear {
+			isVisible = false
 			saveTitle()
 		}
-		.onChange(of: scenePhase) { phase in
-			if Self.shouldRelock(phase: phase, isLocked: scan.locked, ignoringSceneLock: ScanAuth.shouldIgnoreSceneLock) {
+		.task(id: scenePhase) {
+			let phase = scenePhase
+			guard !Task.isCancelled, phase != .active || UIApplication.shared.applicationState == .active else { return }
+			accessSession.sceneDidChange(phase)
+			let shouldRelock = Self.shouldRelock(phase: phase, isLocked: scan.locked, ignoringSceneLock: ScanAuth.shouldIgnoreSceneLock)
+			if phase == .background || shouldRelock {
+				accessGrant = nil
 				revealed = false
 				showExport = false
 				showReceipt = false
 				showDeleteConfirm = false
-				ScanAuth.markLocked()
-			} else if phase == .active, scan.locked, !revealed {
+				if shouldRelock { ScanAuth.markLocked() }
+			} else if Self.shouldAuthorizeOnForeground(phase: phase, hasCurrentAccess: hasCurrentAccess) {
 				revealIfAllowed()
 			}
+		}
+		.onChange(of: accessSession.generation) { _ in
+			accessGrant = nil
+			revealed = false
+			if scenePhase == .active { revealIfAllowed() }
 		}
 		.onReceive(NotificationCenter.default.publisher(for: .scanOcrDidFinish)) { note in
 			guard let id = note.object as? NSManagedObjectID, id == scan.objectID else { return }
@@ -107,16 +176,27 @@ struct ScanDetailView: View {
 		}
 	}
 
+	private func resumePendingExportIfNeeded() {
+		guard hasCurrentAccess, appState.pendingExportTask?.destinationScanID == scan.id else { return }
+		showExport = true
+	}
+
 	static func shouldRelock(phase: ScenePhase, isLocked: Bool, ignoringSceneLock: Bool) -> Bool {
 		phase != .active && isLocked && !ignoringSceneLock
 	}
 
+	static func shouldAuthorizeOnForeground(phase: ScenePhase, hasCurrentAccess: Bool) -> Bool {
+		phase == .active && !hasCurrentAccess
+	}
+
 	static func shouldPresentReceipt(scan: Scan, revealed: Bool, phase: ScenePhase) -> Bool {
 		phase == .active && (!scan.locked || revealed)
-			&& scan.scanCategory == .receipt && (scan.merchant != nil || scan.amountText != nil)
+			&& scan.scanCategory == .receipt && scan.receiptConfirmedAt == nil
+			&& (scan.merchant != nil || scan.amountText != nil)
 	}
 	
 	var detailScroll: some View {
+		ScrollViewReader { proxy in
 		ScrollView {
 			VStack(alignment: .leading, spacing: 18) {
 				titleBlock
@@ -138,11 +218,17 @@ struct ScanDetailView: View {
 			.padding(.bottom, 40)
 		}
 		.background(ScanTheme.canvas.ignoresSafeArea())
+		.onAppear {
+			guard let itemID = currentInitialMatch?.itemID else { return }
+			DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { proxy.scrollTo(itemID, anchor: .center) }
+		}
+		}
 	}
 	
 	@ViewBuilder
 	var detailToolbar: some View {
 		Button {
+			guard hasCurrentAccess else { return }
 			scan.fave.toggle()
 			ScanSave.context(viewContext)
 		} label: {
@@ -151,23 +237,34 @@ struct ScanDetailView: View {
 		}
 		.accessibilityLabel(scan.fave ? L10n.t("取消收藏", "Remove from favorites") : L10n.t("收藏", "Add to favorites"))
 		
-		Button {
-			toggleLock()
-		} label: {
-			Image(systemName: scan.locked ? "lock.fill" : "lock.open")
-				.frame(minWidth: 44, minHeight: 44)
+		if scan.locked {
+			Menu {
+				Button(L10n.t("立即重新锁定", "Relock now"), systemImage: "lock.fill") { relockNow() }
+				Button(role: .destructive) { showUnlockProtectionConfirmation = true } label: {
+					Label(L10n.t("取消锁定保护…", "Remove persistent protection…"), systemImage: "lock.open")
+				}
+			} label: { Image(systemName: "lock.fill").frame(minWidth: 44, minHeight: 44) }
+			.accessibilityLabel(L10n.t("锁定操作", "Protection actions"))
+		} else {
+			Button { toggleLock() } label: { Image(systemName: "lock.open").frame(minWidth: 44, minHeight: 44) }
+			.accessibilityLabel(L10n.t("锁定这份扫描件", "Protect this scan"))
 		}
-		.accessibilityLabel(scan.locked ? L10n.t("解锁这份扫描件", "Unlock this scan") : L10n.t("锁定这份扫描件", "Lock this scan"))
-		.accessibilityValue(scan.locked ? L10n.t("已锁定", "Locked") : L10n.t("未锁定", "Unlocked"))
 		
-		Button { showExport = true } label: {
+		Button {
+			guard hasCurrentAccess else { return }
+			showExport = true
+		} label: {
 			Image(systemName: "square.and.arrow.up")
 				.frame(minWidth: 44, minHeight: 44)
 		}
 		.accessibilityLabel(L10n.t("导出", "Export"))
 		.accessibilityHint(L10n.t("打开导出选项", "Opens export options"))
-		
-		Button(role: .destructive) { showDeleteConfirm = true } label: {
+		.accessibilityIdentifier("library.export.open")
+
+		Button(role: .destructive) {
+			guard hasCurrentAccess else { return }
+			showDeleteConfirm = true
+		} label: {
 			Image(systemName: "trash")
 				.frame(minWidth: 44, minHeight: 44)
 		}
@@ -185,16 +282,31 @@ struct ScanDetailView: View {
 	}
 	
 	func revealIfAllowed() {
-		guard scan.locked else {
-			revealed = true
-			return
-		}
-		ScanAuth.unlock(reason: L10n.t("解锁这份扫描件", "Unlock this scan")) { ok in
-			if ok {
+		guard isVisible, UIApplication.shared.applicationState == .active, !isAuthorizing, !hasCurrentAccess else { return }
+		isAuthorizing = true
+		let requestGeneration = accessSession.generation
+		Task {
+			defer {
+				isAuthorizing = false
+				if requestGeneration != accessSession.generation, UIApplication.shared.applicationState == .active { revealIfAllowed() }
+			}
+			do {
+				let grant = try await accessSession.authorize(scans: [scan], reason: L10n.t("解锁这份扫描件", "Unlock this scan"))
+				guard isVisible else { return }
+				try accessSession.validate(grant, scans: [scan])
+				accessGrant = grant
+				titleValue = scan.title ?? ""
 				revealed = true
-			} else {
-				AppState.shared.presentError(.unlockFailed)
-				close()
+				ensureIdentityWatermark()
+				resumePendingExportIfNeeded()
+			} catch {
+				accessGrant = nil
+				revealed = false
+				guard isVisible, requestGeneration == accessSession.generation, UIApplication.shared.applicationState == .active else { return }
+				if scan.locked {
+					AppState.shared.presentError(.unlockFailed)
+					close()
+				}
 			}
 		}
 	}
@@ -213,6 +325,7 @@ struct ScanDetailView: View {
 					Image(systemName: "star.fill").foregroundColor(ScanTheme.gold)
 				}
 				Text(L10n.t("\(scan.capturesArray.count) 页", "\(scan.capturesArray.count) pages"))
+					.accessibilityIdentifier("scan.pageCount")
 				if let timestamp = scan.timestamp {
 					Text(ScanDateFormat.label(timestamp))
 				}
@@ -229,6 +342,12 @@ struct ScanDetailView: View {
 				.foregroundColor(ScanTheme.ink)
 			ProgressView(value: ocr.fraction(for: scan))
 				.tint(ScanTheme.gold)
+			if let progress = ocr.pageProgress[scan.objectID] {
+				Text(L10n.t("已处理 \(progress.processed)/\(progress.total) 页，成功保存 \(progress.committed) 页", "Processed \(progress.processed)/\(progress.total) pages; \(progress.committed) committed"))
+					.font(.system(size: 13)).foregroundColor(ScanTheme.muted).accessibilityIdentifier("ocr.progress.count")
+				Button(L10n.t("暂停识别", "Pause recognition"), role: .cancel) { ocr.cancel(scanID: scan.objectID) }
+					.font(.system(size: 14, weight: .semibold)).accessibilityIdentifier("ocr.progress.cancel")
+			}
 		}
 		.padding(14)
 		.frame(maxWidth: .infinity, alignment: .leading)
@@ -240,6 +359,7 @@ struct ScanDetailView: View {
 			HStack(spacing: 8) {
 				ForEach(ScanCategory.allCases) { category in
 					Button {
+						guard hasCurrentAccess else { return }
 						scan.scanCategory = category
 						if category == .identity {
 							ensureIdentityWatermark()
@@ -264,16 +384,37 @@ struct ScanDetailView: View {
 	
 	var pagesRow: some View {
 		VStack(alignment: .leading, spacing: 10) {
-			Text(L10n.t("页面", "Pages"))
-				.font(.system(size: 13, weight: .semibold))
-				.foregroundColor(ScanTheme.muted)
+			HStack {
+				Text(L10n.t("页面", "Pages"))
+					.font(.system(size: 13, weight: .semibold))
+					.foregroundColor(ScanTheme.muted)
+				Spacer(minLength: 8)
+				NavigationLink(destination: ScanPageEditorView(
+					scan: scan,
+					initialMatch: currentInitialMatch,
+					initialRescanPageID: appState.pendingOCRConfirmationPageID,
+					initialRescanTaskID: appState.pendingOCRConfirmationTaskID
+				), isActive: $openingPendingOCRPageTools) {
+					Label(L10n.t("整理页面与 OCR", "Organize pages and OCR"), systemImage: "rectangle.split.2x1")
+						.font(.system(size: 12, weight: .semibold))
+						.foregroundColor(ScanTheme.ink)
+						.padding(.horizontal, 10)
+						.frame(minHeight: 44)
+						.background(ScanTheme.card, in: Capsule())
+						.overlay(Capsule().stroke(ScanTheme.line, lineWidth: 1))
+				}
+				.disabled(!hasCurrentAccess)
+				.accessibilityLabel(L10n.t("整理页面与 OCR", "Organize pages and OCR"))
+				.accessibilityIdentifier("pages.edit")
+			}
 			ScrollView(.horizontal, showsIndicators: false) {
 				HStack(spacing: 12) {
 					ForEach(scan.capturesArray, id: \.objectID) { capture in
 						pageCard(capture)
 					}
 					Button {
-						CameraScanViewModel.shared.present(.append(scan))
+						guard hasCurrentAccess else { return }
+						if let accessGrant { CameraScanViewModel.shared.present(.append(scan, accessGrant)) }
 					} label: {
 						VStack(spacing: 8) {
 							Image(systemName: "plus")
@@ -294,42 +435,50 @@ struct ScanDetailView: View {
 	
 	func pageCard(_ capture: ScanCapture) -> some View {
 		VStack(spacing: 8) {
-			NavigationLink(destination: QuickLookView(scanCapture: capture)) {
-				ScanCardThumb(image: capture.thumbnail)
+			if let accessGrant, hasCurrentAccess {
+				NavigationLink(destination: QuickLookView(scanCapture: capture, grant: accessGrant)) {
+					ScanCardThumb(
+						image: capture.thumbnail,
+						highlightRect: currentInitialMatch?.page.pageID == capture.id ? currentInitialMatch?.rect : nil,
+						highlightTurns: capture.rotationQuarterTurns
+					)
+						.frame(width: 108, height: 140)
+				}
+					.accessibilityLabel(L10n.t("打开第 \(Int(capture.order) + 1) 页，可签名和涂改", "Open page \(Int(capture.order) + 1) to sign or mark up"))
+					.accessibilityIdentifier(currentInitialMatch?.page.pageID == capture.id ? "library.match.page.\(Int(capture.order) + 1)" : "library.page.\(Int(capture.order) + 1)")
+					.accessibilityValue(currentInitialMatch?.page.pageID == capture.id ? currentInitialMatch?.snippet ?? "" : "")
+			} else {
+				ScanCardThumb(image: nil)
 					.frame(width: 108, height: 140)
 			}
-			.accessibilityLabel(L10n.t("打开第 \(Int(capture.order) + 1) 页，可签名和涂改", "Open page \(Int(capture.order) + 1) to sign or mark up"))
 			
 			Menu {
-				Button {
-					CameraScanViewModel.shared.present(.replace(capture))
+			Button {
+					guard hasCurrentAccess else { return }
+					if let accessGrant { CameraScanViewModel.shared.present(.replace(capture, accessGrant)) }
 				} label: {
 					Label(L10n.t("重扫这一页", "Rescan page"), systemImage: "camera.rotate")
 				}
 				Button {
+					guard hasCurrentAccess else { return }
 					move(capture, by: -1)
 				} label: {
 					Label(L10n.t("前移", "Move earlier"), systemImage: "arrow.left")
 				}
 				Button {
+					guard hasCurrentAccess else { return }
 					move(capture, by: 1)
 				} label: {
 					Label(L10n.t("后移", "Move later"), systemImage: "arrow.right")
 				}
 				Button(role: .destructive) {
-					let wasLastPage = scan.capturesArray.count <= 1
-					viewContext.delete(capture)
-					if wasLastPage {
-						scan.moveToTrash()
-						ScanSave.context(viewContext)
-						close()
-					} else {
-						reindex()
-						ScanSave.context(viewContext)
-					}
+					guard hasCurrentAccess, let accessGrant else { return }
+					do { try ScanPageEdits(access: accessSession).trash(capture, grant: accessGrant) }
+					catch { AppState.shared.presentError(.cameraFailed(error.localizedDescription)) }
 				} label: {
 					Label(L10n.t("删除此页", "Delete page"), systemImage: "trash")
 				}
+				.disabled(scan.capturesArray.count <= 1)
 			} label: {
 				HStack(spacing: 4) {
 					Text(L10n.t("第 \(Int(capture.order) + 1) 页", "Page \(Int(capture.order) + 1)"))
@@ -352,14 +501,20 @@ struct ScanDetailView: View {
 				Spacer()
 				if scan.totalRecognizedItems == 0, !ocr.isRunning(scan) {
 					Button(L10n.t("开始识别", "Recognize")) {
-						OcrQueue.shared.enqueue(scan)
+						guard hasCurrentAccess else { return }
+						OcrQueue.shared.enqueue(scan, access: accessSession, grant: accessGrant)
 					}
 					.font(.system(size: 14, weight: .semibold))
 					.foregroundColor(ScanTheme.ink)
 					.padding(.horizontal, 12)
 					.frame(minHeight: 36)
 					.background(ScanTheme.well, in: Capsule())
+					.accessibilityIdentifier("ocr.start")
 				}
+			}
+			if !ocr.isRunning(scan), let progress = ocr.pageProgress[scan.objectID], progress.total > 0 {
+				Text(L10n.t("最近处理 \(progress.processed)/\(progress.total) 页；成功保存 \(progress.committed)/\(progress.total) 页", "Last run processed \(progress.processed)/\(progress.total) pages; committed \(progress.committed)/\(progress.total) pages"))
+					.font(.system(size: 13)).foregroundColor(ScanTheme.muted).accessibilityIdentifier("ocr.progress.completed")
 			}
 			if scan.totalRecognizedItems == 0 {
 				Text(L10n.t("还没有文字。识别完成后可以搜索和复制。", "No text yet. After recognition you can search and copy."))
@@ -367,15 +522,22 @@ struct ScanDetailView: View {
 					.foregroundColor(ScanTheme.muted)
 			} else {
 				ForEach(scan.capturesArray, id: \.objectID) { capture in
-					if !capture.recognizedItemsArray.isEmpty {
+					if !capture.currentOCRItems.isEmpty {
 						Text(L10n.t("第 \(Int(capture.order) + 1) 页", "Page \(Int(capture.order) + 1)"))
 							.font(.system(size: 13, weight: .semibold))
 							.foregroundColor(ScanTheme.gold)
-						Text(capture.recognizedItemsArray.compactMap(\.transcript).joined(separator: "\n"))
-							.font(.system(size: 16))
-							.foregroundColor(ScanTheme.ink)
-							.lineSpacing(4)
-							.textSelection(.enabled)
+						ForEach(capture.currentOCRItems, id: \.objectID) { item in
+							if let itemID = item.id, let text = item.effectiveText {
+								Text(text)
+									.font(.system(size: 16))
+									.foregroundColor(ScanTheme.ink)
+									.lineSpacing(4)
+									.padding(.vertical, 2)
+									.background(itemID == currentInitialMatch?.itemID ? ScanTheme.gold.opacity(0.28) : .clear, in: RoundedRectangle(cornerRadius: 4))
+									.id(itemID)
+									.textSelection(.enabled)
+							}
+						}
 					}
 				}
 			}
@@ -400,9 +562,16 @@ struct ScanDetailView: View {
 			}
 			.foregroundColor(ScanTheme.muted)
 			Button(L10n.t("用这些信息命名", "Use this as the title")) {
+				guard hasCurrentAccess else { return }
 				scan.title = ReceiptParser.suggestedTitle(for: scan)
 				titleValue = scan.title ?? titleValue
 				ScanSave.context(viewContext)
+			}
+			.font(.system(size: 15, weight: .semibold))
+			.foregroundColor(ScanTheme.ink)
+			Button(L10n.t("编辑收据信息", "Edit receipt details")) {
+				guard hasCurrentAccess else { return }
+				showReceipt = true
 			}
 			.font(.system(size: 15, weight: .semibold))
 			.foregroundColor(ScanTheme.ink)
@@ -422,6 +591,7 @@ struct ScanDetailView: View {
 				.padding(12)
 				.background(ScanTheme.well, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 				.onChange(of: watermarkDraft) { value in
+					guard hasCurrentAccess else { return }
 					scan.watermarkText = value
 					ScanSave.context(viewContext)
 				}
@@ -471,45 +641,73 @@ struct ScanDetailView: View {
 	}
 	
 	func saveTitle() {
-		guard scan.title != titleValue else { return }
+		guard hasCurrentAccess, scan.title != titleValue else { return }
 		scan.title = titleValue
 		scan.lastUpdate = Date()
 		ScanSave.context(viewContext)
 	}
 	
 	func toggleLock() {
-		if scan.locked {
-			ScanAuth.unlock(reason: L10n.t("解锁这份扫描件", "Unlock this scan")) { ok in
-				if ok {
-					scan.locked = false
-					ScanSave.context(viewContext)
-				}
+		guard hasCurrentAccess else { return }
+		guard ScanAuth.isAvailable else { AppState.shared.presentError(.biometryUnavailable); return }
+		guard let grant = accessGrant else { return }
+		do {
+			try ScanPersistentProtection.enable(from: scan, grant: grant, access: accessSession, context: viewContext) {
+				finishRelockAfterSuccess()
 			}
-		} else {
-			guard ScanAuth.isAvailable else {
-				AppState.shared.presentError(.biometryUnavailable)
-				return
-			}
+		} catch ScanAccessError.denied {
+			accessGrant = nil
 			revealed = false
-			scan.locked = true
-			ScanSave.context(viewContext)
+			close()
+		} catch {
+			AppState.shared.presentError(.saveFailed)
+		}
+	}
+
+	func relockNow() {
+		guard hasCurrentAccess else { return }
+		finishRelockAfterSuccess()
+	}
+
+	private func finishRelockAfterSuccess() {
+		accessSession.invalidate()
+		accessGrant = nil
+		revealed = false
+		watermarkDraft = ""
+		showExport = false
+		showReceipt = false
+		showDeleteConfirm = false
+		showUnlockProtectionConfirmation = false
+		identityExportLayout = nil
+		openingPendingOCRPageTools = false
+		close()
+	}
+
+	func removePersistentProtection() {
+		guard hasCurrentAccess else { return }
+		Task {
+			do {
+				let grant = try await accessSession.authorize(scans: [scan], reason: L10n.t("取消这份扫描件的锁定保护", "Remove protection from this scan"))
+				try ScanPersistentProtection.remove(from: scan, grant: grant, access: accessSession, context: viewContext)
+				accessSession.invalidate()
+				accessGrant = nil
+				revealed = false
+				close()
+			} catch {
+				appState.presentError(.cameraFailed(error.localizedDescription))
+			}
 		}
 	}
 	
 	func move(_ capture: ScanCapture, by delta: Int) {
-		var pages = scan.capturesArray
-		guard let index = pages.firstIndex(of: capture) else { return }
-		let next = index + delta
-		guard pages.indices.contains(next) else { return }
-		pages.swapAt(index, next)
-		for (order, page) in pages.enumerated() {
-			page.order = Int32(order)
-		}
-		scan.lastUpdate = Date()
-		ScanSave.context(viewContext)
+		guard hasCurrentAccess, let accessGrant else { return }
+		guard let pages = ScanDetailPageOrdering.moved(scan.capturesArray, page: capture, by: delta) else { return }
+		do { try ScanPageEdits(access: accessSession).reorder(pages, in: scan, grant: accessGrant) }
+		catch { appState.presentError(.cameraFailed(error.localizedDescription)) }
 	}
 	
 	func reindex() {
+		guard hasCurrentAccess else { return }
 		for (order, page) in scan.capturesArray.enumerated() {
 			page.order = Int32(order)
 		}
@@ -517,6 +715,7 @@ struct ScanDetailView: View {
 	}
 	
 	func ensureIdentityWatermark() {
+		guard hasCurrentAccess else { return }
 		let fallback = L10n.t("仅用于办理业务", "For official use only")
 		if scan.scanCategory == .identity, (scan.watermarkText ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
 			scan.watermarkText = fallback
@@ -525,17 +724,10 @@ struct ScanDetailView: View {
 		watermarkDraft = scan.watermarkText ?? fallback
 	}
 	
-	func composeIdentity() {
-		let pages = scan.capturesArray
-		guard pages.count >= 2, let front = pages[0].image, let back = pages[1].image else { return }
-		ensureIdentityWatermark()
-		let composed = ScanImageFX.composeIdentity(front: front, back: back)
-		ScanImport.replace(pages[0], with: composed)
-		viewContext.delete(pages[1])
-		reindex()
-		if ScanSave.context(viewContext) {
-			OcrQueue.shared.enqueue(capture: pages[0])
-		}
+		func composeIdentity() {
+		guard hasCurrentAccess else { return }
+		identityExportLayout = .frontBack
+		showExport = true
 	}
 	
 	var isPresentedAsRoot: Bool {
@@ -543,331 +735,11 @@ struct ScanDetailView: View {
 	}
 	
 	func close() {
+		isVisible = false
 		if AppState.shared.openScan?.objectID == scan.objectID {
 			AppState.shared.openScan = nil
 		}
 		presentationMode.wrappedValue.dismiss()
-	}
-}
-
-struct ScanExportSheet: View {
-	@Environment(\.dismiss) private var dismiss
-	@ObservedObject var scan: Scan
-	@ObservedObject private var settings = SettingsStore.shared
-	@State private var quality: ScanExportQuality = .standard
-	@State private var filter: ScanExportFilter = .color
-	@State private var paper: ScanExportPaper = .original
-	@State private var kind = "pdf"
-	@State private var result: ExportResult?
-	
-	struct ExportResult: Identifiable {
-		let id = UUID()
-		let succeeded: Bool
-		let message: String
-	}
-	
-	var options: ScanExportOptions {
-		ScanExportOptions(quality: quality, filter: filter, paper: paper, searchable: true, watermark: scan.resolvedWatermark, redactDigits: scan.scanCategory == .identity)
-	}
-	
-	var folderButtonTitle: String {
-		if let name = ScanFolderStore.resolvedURL()?.lastPathComponent, !name.isEmpty {
-			return L10n.t("保存到「\(name)」", "Save to “\(name)”")
-		}
-		return L10n.t("先去设置选择文件夹", "Choose a folder in Settings first")
-	}
-	
-	var body: some View {
-		NavigationView {
-			ScrollView {
-				VStack(alignment: .leading, spacing: 18) {
-					picker(title: L10n.t("格式", "Format"), options: [("pdf", "PDF"), ("jpg", L10n.t("图片", "Images")), ("text", L10n.t("文本", "Text"))], selected: $kind)
-					if kind != "text" {
-						section(title: L10n.t("清晰度", "Quality")) {
-							ForEach(ScanExportQuality.allCases) { item in
-								chip(item.title, active: quality == item) { quality = item }
-							}
-						}
-						section(title: L10n.t("颜色", "Color")) {
-							ForEach(ScanExportFilter.allCases) { item in
-								chip(item.title, active: filter == item) { filter = item }
-							}
-						}
-					}
-					if kind == "pdf" {
-						section(title: L10n.t("纸张", "Paper")) {
-							ForEach(ScanExportPaper.allCases) { item in
-								chip(item.title, active: paper == item) { paper = item }
-							}
-						}
-					}
-					if kind == "text", scan.totalRecognizedItems == 0 {
-						Text(L10n.t("还没有识别文字。先回到详情点「开始识别」。", "No text yet. Recognize text on the scan first."))
-							.font(.system(size: 14))
-							.foregroundColor(ScanTheme.muted)
-					}
-					VStack(spacing: 10) {
-						exportButton(L10n.t("分享", "Share"), prominent: true) { share() }
-						if kind == "jpg" {
-							exportButton(L10n.t("保存到相册", "Save to Photos"), prominent: false) {
-								saveToPhotos()
-							}
-						}
-						if kind != "text" {
-							exportButton(L10n.t("打印", "Print"), prominent: false) {
-								let images = scan.exportImages(options: options)
-								guard !images.isEmpty else {
-									show(false, L10n.t("没有可导出的页面。", "There are no pages to export."))
-									return
-								}
-								ScanPrinter.print(images: images)
-							}
-						}
-						exportButton(folderButtonTitle, prominent: false) {
-							saveToFolder()
-						}
-					}
-					if let result {
-						HStack(spacing: 12) {
-							Image(systemName: result.succeeded ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
-								.font(.system(size: 24, weight: .semibold))
-								.foregroundColor(result.succeeded ? Color(red: 0.13, green: 0.62, blue: 0.35) : ScanTheme.gold)
-							Text(result.message)
-								.font(.system(size: 16, weight: .semibold))
-								.foregroundColor(ScanTheme.ink)
-								.fixedSize(horizontal: false, vertical: true)
-							Spacer(minLength: 0)
-						}
-						.padding(16)
-						.frame(maxWidth: .infinity, alignment: .leading)
-						.background(
-							(result.succeeded ? Color(red: 0.13, green: 0.62, blue: 0.35) : ScanTheme.gold).opacity(0.12),
-							in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-						)
-						.overlay(
-							RoundedRectangle(cornerRadius: 14, style: .continuous)
-								.stroke((result.succeeded ? Color(red: 0.13, green: 0.62, blue: 0.35) : ScanTheme.gold).opacity(0.45), lineWidth: 1)
-						)
-						.transition(.move(edge: .bottom).combined(with: .opacity))
-						.accessibilityElement(children: .combine)
-						.accessibilityAddTraits(.isStaticText)
-					}
-				}
-				.padding(20)
-			}
-			.background(ScanTheme.canvas.ignoresSafeArea())
-			.navigationTitle(L10n.t("导出", "Export"))
-			.navigationBarTitleDisplayMode(.inline)
-			.toolbar {
-				ToolbarItem(placement: .cancellationAction) {
-					Button(L10n.t("关闭", "Close")) { dismiss() }
-				}
-			}
-			.onAppear {
-				quality = ScanExportQuality(rawValue: settings.lastExportQuality) ?? .standard
-				filter = ScanExportFilter(rawValue: settings.lastExportFilter) ?? .color
-				kind = settings.lastExportKind
-			}
-		}
-	}
-	
-	func section(title: String, @ViewBuilder chips: () -> some View) -> some View {
-		VStack(alignment: .leading, spacing: 8) {
-			Text(title).font(.system(size: 13, weight: .semibold)).foregroundColor(ScanTheme.muted)
-			HStack(spacing: 8) { chips() }
-		}
-	}
-	
-	func picker(title: String, options: [(String, String)], selected: Binding<String>) -> some View {
-		section(title: title) {
-			ForEach(options, id: \.0) { item in
-				chip(item.1, active: selected.wrappedValue == item.0) { selected.wrappedValue = item.0 }
-			}
-		}
-	}
-	
-	func chip(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
-		Button(action: action) {
-			Text(title)
-				.font(.system(size: 14, weight: .semibold))
-				.foregroundColor(active ? ScanTheme.onCta : ScanTheme.ink)
-				.padding(.horizontal, 12)
-				.frame(minHeight: 36)
-				.background(active ? ScanTheme.cta : ScanTheme.well, in: Capsule())
-				.contentShape(Capsule())
-				.frame(minHeight: 44)
-		}
-		.buttonStyle(SettingsPressStyle())
-		.accessibilityAddTraits(active ? [.isSelected] : [])
-	}
-	
-	func exportButton(_ title: String, prominent: Bool, action: @escaping () -> Void) -> some View {
-		Button(action: action) {
-			Text(title)
-				.font(.system(size: 16, weight: .semibold))
-				.foregroundColor(prominent ? ScanTheme.onCta : ScanTheme.ink)
-				.frame(maxWidth: .infinity)
-				.frame(minHeight: 48)
-				.background(prominent ? ScanTheme.cta : ScanTheme.well, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-		}
-		.buttonStyle(SettingsPressStyle())
-	}
-	
-	func remember() {
-		settings.lastExportQuality = quality.rawValue
-		settings.lastExportFilter = filter.rawValue
-		settings.lastExportKind = kind
-	}
-	
-	func share() {
-		remember()
-		guard canExportText() else { return }
-		let items: [Any]
-		switch kind {
-		case "jpg":
-			do {
-				items = try scan.jpegFiles(options: options)
-			} catch {
-				show(false, L10n.t("图片导出失败，未生成完整文件。请检查页面和可用空间后重试。", "Image export failed. No complete set was created. Check the pages and available storage, then try again."))
-				return
-			}
-		case "text":
-			items = [scan.textDocument].compactMap { $0 }
-		default:
-			items = [scan.pdfDocumentFile(options: options)].compactMap { $0 }
-		}
-		guard !items.isEmpty else {
-			show(false, L10n.t("没有可导出的页面。", "There are no pages to export."))
-			return
-		}
-		let controller = UIActivityViewController(activityItems: items, applicationActivities: nil)
-		let jpegURLs = kind == "jpg" ? items.compactMap { $0 as? URL } : []
-		controller.completionWithItemsHandler = { _, _, _, _ in
-			Scan.removeJPEGFiles(jpegURLs)
-		}
-		if !SharePresenter.present(controller) {
-			Scan.removeJPEGFiles(jpegURLs)
-		}
-	}
-	
-	func show(_ succeeded: Bool, _ message: String) {
-		withAnimation(.easeOut(duration: 0.2)) {
-			result = ExportResult(succeeded: succeeded, message: message)
-		}
-	}
-	
-	func saveToPhotos() {
-		remember()
-		let images = scan.exportImages(options: options)
-		guard !images.isEmpty else {
-			show(false, L10n.t("没有可导出的页面。", "There are no pages to export."))
-			return
-		}
-		ScanPhotoLibrary.save(images) { ok in
-			if ok {
-				show(true, L10n.t("已保存 \(images.count) 张到相册", "Saved \(images.count) image(s) to Photos"))
-			} else {
-				show(false, L10n.t("没能保存到相册", "Couldn’t save to Photos"))
-			}
-		}
-	}
-	
-	func canExportText() -> Bool {
-		guard kind == "text" else { return true }
-		guard scan.totalRecognizedItems > 0 else {
-			show(false, L10n.t("还没有识别文字。先回到详情点「开始识别」。", "No text yet. Recognize text on the scan first."))
-			return false
-		}
-		return true
-	}
-	
-	func saveToFolder() {
-		remember()
-		guard canExportText() else { return }
-		let urls: [URL]
-		switch kind {
-		case "jpg":
-			do {
-				urls = try scan.jpegFiles(options: options)
-			} catch {
-				show(false, L10n.t("图片导出失败，未生成完整文件。请检查页面和可用空间后重试。", "Image export failed. No complete set was created. Check the pages and available storage, then try again."))
-				return
-			}
-		case "text":
-			urls = [scan.textDocument].compactMap { $0 }
-		default:
-			urls = [scan.pdfDocumentFile(options: options)].compactMap { $0 }
-		}
-		guard !urls.isEmpty else {
-			show(false, L10n.t("没有可导出的页面。", "There are no pages to export."))
-			return
-		}
-		defer { if kind == "jpg" { Scan.removeJPEGFiles(urls) } }
-		if let folder = ScanFolderStore.resolvedURL() {
-			if urls.allSatisfy({ ScanFolderStore.save($0) }) {
-				show(true, L10n.t("已保存到「\(folder.lastPathComponent)」", "Saved to “\(folder.lastPathComponent)”"))
-			} else {
-				show(false, L10n.t("没能写进这个文件夹，请在设置里重新选一次", "Couldn’t write to that folder. Pick it again in Settings."))
-			}
-		} else {
-			show(false, L10n.t("还没选定文件夹，去设置里选一个", "Choose a folder in Settings first."))
-		}
-	}
-}
-
-struct ReceiptConfirmSheet: View {
-	@Environment(\.dismiss) private var dismiss
-	@ObservedObject var scan: Scan
-	@State private var merchant = ""
-	@State private var amount = ""
-	
-	var body: some View {
-		NavigationView {
-			VStack(alignment: .leading, spacing: 16) {
-				Text(L10n.t("核对后用作文件名。不对就改一下。", "Confirm these details to name the file."))
-					.foregroundColor(ScanTheme.muted)
-				field(L10n.t("商家", "Merchant"), text: $merchant)
-				field(L10n.t("金额", "Amount"), text: $amount)
-				Button {
-					scan.merchant = merchant
-					scan.amountText = amount
-					scan.title = ReceiptParser.suggestedTitle(for: scan)
-					ScanSave.context(scan.managedObjectContext ?? PersistenceController.shared.container.viewContext)
-					dismiss()
-				} label: {
-					Text(L10n.t("用这个名字", "Use this name"))
-						.font(.system(size: 16, weight: .semibold))
-						.foregroundColor(ScanTheme.onCta)
-						.frame(maxWidth: .infinity)
-						.frame(minHeight: 48)
-						.background(ScanTheme.cta, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-				}
-				.buttonStyle(SettingsPressStyle())
-				Spacer()
-			}
-			.padding(20)
-			.background(ScanTheme.canvas.ignoresSafeArea())
-			.navigationTitle(L10n.t("收据", "Receipt"))
-			.navigationBarTitleDisplayMode(.inline)
-			.toolbar {
-				ToolbarItem(placement: .cancellationAction) {
-					Button(L10n.t("跳过", "Skip")) { dismiss() }
-				}
-			}
-			.onAppear {
-				merchant = scan.merchant ?? ""
-				amount = scan.amountText ?? ""
-			}
-		}
-	}
-	
-	func field(_ title: String, text: Binding<String>) -> some View {
-		VStack(alignment: .leading, spacing: 6) {
-			Text(title).font(.system(size: 13, weight: .semibold)).foregroundColor(ScanTheme.muted)
-			TextField(title, text: text)
-				.padding(12)
-				.background(ScanTheme.card, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-		}
 	}
 }
 
@@ -1025,6 +897,16 @@ struct ScanErrorAlert: ViewModifier {
 	
 	func body(content: Content) -> some View {
 		content.alert(item: $appState.userError) { error in
+			if case .saveFailed = error {
+				return Alert(
+					title: Text(error.title),
+					message: Text(error.message),
+					primaryButton: .default(Text(L10n.t("重试", "Retry"))) {
+						_ = ScanSave.context(PersistenceController.shared.container.viewContext)
+					},
+					secondaryButton: .cancel(Text(L10n.t("稍后", "Later")))
+				)
+			}
 			if error.showsSettings {
 				return Alert(
 					title: Text(error.title),

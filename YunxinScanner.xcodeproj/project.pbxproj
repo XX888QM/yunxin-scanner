@@ -15,6 +15,30 @@
 		A30E5C97288A2FF50099985F /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A30E5C96288A2FF50099985F /* Assets.xcassets */; };
 		A30E5C9B288A2FF50099985F /* Preview Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A30E5C9A288A2FF50099985F /* Preview Assets.xcassets */; };
 		A30E5CA5288A2FF50099985F /* scannerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A30E5CA4288A2FF50099985F /* scannerTests.swift */; };
+		C710000128A0000100CA0001 /* ScanDataTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C710000228A0000100CA0002 /* ScanDataTests.swift */; };
+		C710000428A0000100CA0004 /* ScanTestSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = C710000528A0000100CA0005 /* ScanTestSupport.swift */; };
+		C710000628A0000100CA0006 /* ScanOrganization.swift in Sources */ = {isa = PBXBuildFile; fileRef = C710000728A0000100CA0007 /* ScanOrganization.swift */; };
+		D710000128A0000100CA0001 /* ScanAccess.swift in Sources */ = {isa = PBXBuildFile; fileRef = D710000228A0000100CA0002 /* ScanAccess.swift */; };
+		D710000328A0000100CA0003 /* ScanAccessTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D710000428A0000100CA0004 /* ScanAccessTests.swift */; };
+		E710000128A0000100CA0001 /* ScanPageTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E710000228A0000100CA0002 /* ScanPageTests.swift */; };
+		F710000128A0000100CA0011 /* ScanExport.swift in Sources */ = {isa = PBXBuildFile; fileRef = F710000228A0000100CA0012 /* ScanExport.swift */; };
+		F710000328A0000100CA0013 /* ScanExportTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F710000428A0000100CA0014 /* ScanExportTests.swift */; };
+		F710000628A0000100CA0016 /* ScanWorkflowTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F710000728A0000100CA0017 /* ScanWorkflowTests.swift */; };
+		F710000D28A0000100CA001D /* ScanLibraryTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = F710000E28A0000100CA001E /* ScanLibraryTools.swift */; };
+		C910000128A0000100CA0001 /* ScanReceipts.swift in Sources */ = {isa = PBXBuildFile; fileRef = C910000228A0000100CA0002 /* ScanReceipts.swift */; };
+		C910000328A0000100CA0003 /* ScanReceiptsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C910000428A0000100CA0004 /* ScanReceiptsView.swift */; };
+		C910000528A0000100CA0005 /* ScanExportResultView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C910000628A0000100CA0006 /* ScanExportResultView.swift */; };
+		F810001128A0000100CA0021 /* ScanPackagesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F810001228A0000100CA0022 /* ScanPackagesView.swift */; };
+		F810001328A0000100CA0023 /* ScanPackageExportBuilder.swift in Sources */ = {isa = PBXBuildFile; fileRef = F810001428A0000100CA0024 /* ScanPackageExportBuilder.swift */; };
+		AB11000128A0000100CA0001 /* ScanTasks.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB11000228A0000100CA0002 /* ScanTasks.swift */; };
+		AB11000328A0000100CA0003 /* ScanSyncStatus.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB11000428A0000100CA0004 /* ScanSyncStatus.swift */; };
+		F710000F28A0000100CA001F /* ScanOrganizationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F710001028A0000100CA0020 /* ScanOrganizationTests.swift */; };
+		E710000328A0000100CA0003 /* ScanPageTypes.swift in Sources */ = {isa = PBXBuildFile; fileRef = E710000428A0000100CA0004 /* ScanPageTypes.swift */; };
+		E710000528A0000100CA0005 /* ScanPageEditing.swift in Sources */ = {isa = PBXBuildFile; fileRef = E710000628A0000100CA0006 /* ScanPageEditing.swift */; };
+		C810000128A0000100CA0001 /* ScanQuality.swift in Sources */ = {isa = PBXBuildFile; fileRef = C810000228A0000100CA0002 /* ScanQuality.swift */; };
+		C810000328A0000100CA0003 /* ScanPageEditor.swift in Sources */ = {isa = PBXBuildFile; fileRef = C810000428A0000100CA0004 /* ScanPageEditor.swift */; };
+		C810000528A0000100CA0005 /* Fixtures in Resources */ = {isa = PBXBuildFile; fileRef = C810000628A0000100CA0006 /* Fixtures */; };
+		F710000128A0000100CA0001 /* ScanPageTypes.swift in Sources */ = {isa = PBXBuildFile; fileRef = E710000428A0000100CA0004 /* ScanPageTypes.swift */; };
 		A30E5CAF288A2FF50099985F /* scannerUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A30E5CAE288A2FF50099985F /* scannerUITests.swift */; };
 		A30E5CB1288A2FF50099985F /* scannerUITestsLaunchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A30E5CB0288A2FF50099985F /* scannerUITestsLaunchTests.swift */; };
 		A30FC73D2892200900C75CFB /* DataExtensions.swift in Sources */ = {isa = PBXBuildFile; fileRef = A30FC73C2892200900C75CFB /* DataExtensions.swift */; };
@@ -44,6 +68,8 @@
 		A3DE6DD9289C303D00A7E740 /* HomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A3DE6DD8289C303D00A7E740 /* HomeView.swift */; };
 		B10A000228C00001000CA002 /* ScanKit.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10A000128C00001000CA001 /* ScanKit.swift */; };
 		B10A000428C00001000CA004 /* ScanWorkspace.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10A000328C00001000CA003 /* ScanWorkspace.swift */; };
+		F710000828A0000100CA0018 /* ScanExportView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F710000928A0000100CA0019 /* ScanExportView.swift */; };
+		F710000B28A0000100CA001B /* ScanIdentityExport.swift in Sources */ = {isa = PBXBuildFile; fileRef = F710000A28A0000100CA001A /* ScanIdentityExport.swift */; };
 		B10A000528C00001000CA005 /* ScanKit.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10A000128C00001000CA001 /* ScanKit.swift */; };
 		B10A001128C00001000CA011 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = B10A001028C00001000CA010 /* PrivacyInfo.xcprivacy */; };
 		B10A001228C00001000CA012 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = B10A001028C00001000CA010 /* PrivacyInfo.xcprivacy */; };
@@ -93,12 +119,36 @@
 		A30E5C8D288A2FF40099985F /* scannerApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = scannerApp.swift; sourceTree = "<group>"; };
 		A30E5C8F288A2FF40099985F /* Persistence.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Persistence.swift; sourceTree = "<group>"; };
 		A30E5C92288A2FF40099985F /* scanner.xcdatamodel */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcdatamodel; path = scanner.xcdatamodel; sourceTree = "<group>"; };
+		C710000828A0000100CA0008 /* scannerV2.xcdatamodel */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcdatamodel; path = scannerV2.xcdatamodel; sourceTree = "<group>"; };
 		A30E5C94288A2FF40099985F /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		A30E5C96288A2FF50099985F /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		A30E5C98288A2FF50099985F /* scanner.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = scanner.entitlements; sourceTree = "<group>"; };
 		A30E5C9A288A2FF50099985F /* Preview Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = "Preview Assets.xcassets"; sourceTree = "<group>"; };
 		A30E5CA0288A2FF50099985F /* scannerTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = scannerTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		A30E5CA4288A2FF50099985F /* scannerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = scannerTests.swift; sourceTree = "<group>"; };
+		C710000228A0000100CA0002 /* ScanDataTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanDataTests.swift; sourceTree = "<group>"; };
+		C710000528A0000100CA0005 /* ScanTestSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanTestSupport.swift; sourceTree = "<group>"; };
+		C710000728A0000100CA0007 /* ScanOrganization.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanOrganization.swift; sourceTree = "<group>"; };
+		D710000228A0000100CA0002 /* ScanAccess.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanAccess.swift; sourceTree = "<group>"; };
+		D710000428A0000100CA0004 /* ScanAccessTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanAccessTests.swift; sourceTree = "<group>"; };
+		E710000228A0000100CA0002 /* ScanPageTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanPageTests.swift; sourceTree = "<group>"; };
+		E710000428A0000100CA0004 /* ScanPageTypes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanPageTypes.swift; sourceTree = "<group>"; };
+		E710000628A0000100CA0006 /* ScanPageEditing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanPageEditing.swift; sourceTree = "<group>"; };
+		F710000228A0000100CA0012 /* ScanExport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanExport.swift; sourceTree = "<group>"; };
+		F710000428A0000100CA0014 /* ScanExportTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanExportTests.swift; sourceTree = "<group>"; };
+		F710000728A0000100CA0017 /* ScanWorkflowTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanWorkflowTests.swift; sourceTree = "<group>"; };
+		F710000E28A0000100CA001E /* ScanLibraryTools.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanLibraryTools.swift; sourceTree = "<group>"; };
+		C910000228A0000100CA0002 /* ScanReceipts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanReceipts.swift; sourceTree = "<group>"; };
+		C910000428A0000100CA0004 /* ScanReceiptsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanReceiptsView.swift; sourceTree = "<group>"; };
+		C910000628A0000100CA0006 /* ScanExportResultView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanExportResultView.swift; sourceTree = "<group>"; };
+		F810001228A0000100CA0022 /* ScanPackagesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanPackagesView.swift; sourceTree = "<group>"; };
+		F810001428A0000100CA0024 /* ScanPackageExportBuilder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanPackageExportBuilder.swift; sourceTree = "<group>"; };
+		AB11000228A0000100CA0002 /* ScanTasks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanTasks.swift; sourceTree = "<group>"; };
+		AB11000428A0000100CA0004 /* ScanSyncStatus.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanSyncStatus.swift; sourceTree = "<group>"; };
+		F710001028A0000100CA0020 /* ScanOrganizationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanOrganizationTests.swift; sourceTree = "<group>"; };
+		C810000228A0000100CA0002 /* ScanQuality.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanQuality.swift; sourceTree = "<group>"; };
+		C810000428A0000100CA0004 /* ScanPageEditor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanPageEditor.swift; sourceTree = "<group>"; };
+		C810000628A0000100CA0006 /* Fixtures */ = {isa = PBXFileReference; lastKnownFileType = folder; path = Fixtures; sourceTree = "<group>"; };
 		A30E5CAA288A2FF50099985F /* scannerUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = scannerUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		A30E5CAE288A2FF50099985F /* scannerUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = scannerUITests.swift; sourceTree = "<group>"; };
 		A30E5CB0288A2FF50099985F /* scannerUITestsLaunchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = scannerUITestsLaunchTests.swift; sourceTree = "<group>"; };
@@ -124,6 +174,8 @@
 		A3DE6DD8289C303D00A7E740 /* HomeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HomeView.swift; sourceTree = "<group>"; };
 		B10A000128C00001000CA001 /* ScanKit.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanKit.swift; sourceTree = "<group>"; };
 		B10A000328C00001000CA003 /* ScanWorkspace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanWorkspace.swift; sourceTree = "<group>"; };
+		F710000928A0000100CA0019 /* ScanExportView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanExportView.swift; sourceTree = "<group>"; };
+		F710000A28A0000100CA001A /* ScanIdentityExport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanIdentityExport.swift; sourceTree = "<group>"; };
 		B10A001028C00001000CA010 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -188,9 +240,17 @@
 			isa = PBXGroup;
 			children = (
 				A30E5C8D288A2FF40099985F /* scannerApp.swift */,
+				E710000628A0000100CA0006 /* ScanPageEditing.swift */,
+				C810000228A0000100CA0002 /* ScanQuality.swift */,
 				A30E5C94288A2FF40099985F /* ContentView.swift */,
 				A3B9F72F28AF007300EEDDFF /* AppIntents.swift */,
 				A30A91D4288DB6CA00D8228B /* AppState.swift */,
+				D710000228A0000100CA0002 /* ScanAccess.swift */,
+				F710000228A0000100CA0012 /* ScanExport.swift */,
+				F810001428A0000100CA0024 /* ScanPackageExportBuilder.swift */,
+				AB11000228A0000100CA0002 /* ScanTasks.swift */,
+				AB11000428A0000100CA0004 /* ScanSyncStatus.swift */,
+				C910000228A0000100CA0002 /* ScanReceipts.swift */,
 				B10A000128C00001000CA001 /* ScanKit.swift */,
 				A3B9F73128AF021000EEDDFF /* NavigationManager.swift */,
 				A30E5C96288A2FF50099985F /* Assets.xcassets */,
@@ -219,6 +279,14 @@
 			isa = PBXGroup;
 			children = (
 				A30E5CA4288A2FF50099985F /* scannerTests.swift */,
+				C710000228A0000100CA0002 /* ScanDataTests.swift */,
+				C710000528A0000100CA0005 /* ScanTestSupport.swift */,
+				D710000428A0000100CA0004 /* ScanAccessTests.swift */,
+				E710000228A0000100CA0002 /* ScanPageTests.swift */,
+				F710000428A0000100CA0014 /* ScanExportTests.swift */,
+				F710000728A0000100CA0017 /* ScanWorkflowTests.swift */,
+				F710001028A0000100CA0020 /* ScanOrganizationTests.swift */,
+				C810000628A0000100CA0006 /* Fixtures */,
 			);
 			path = scannerTests;
 			sourceTree = "<group>";
@@ -245,6 +313,8 @@
 			children = (
 				A30E5C8F288A2FF40099985F /* Persistence.swift */,
 				A30FC73C2892200900C75CFB /* DataExtensions.swift */,
+				C710000728A0000100CA0007 /* ScanOrganization.swift */,
+				E710000428A0000100CA0004 /* ScanPageTypes.swift */,
 				A30E5C91288A2FF40099985F /* scanner.xcdatamodeld */,
 			);
 			path = Data;
@@ -278,6 +348,13 @@
 				A3DE6DD8289C303D00A7E740 /* HomeView.swift */,
 				A325C2CF288F0F0200E83CF6 /* PageScan.swift */,
 				B10A000328C00001000CA003 /* ScanWorkspace.swift */,
+				F710000928A0000100CA0019 /* ScanExportView.swift */,
+				F710000A28A0000100CA001A /* ScanIdentityExport.swift */,
+				F710000E28A0000100CA001E /* ScanLibraryTools.swift */,
+				C910000428A0000100CA0004 /* ScanReceiptsView.swift */,
+				C910000628A0000100CA0006 /* ScanExportResultView.swift */,
+				F810001228A0000100CA0022 /* ScanPackagesView.swift */,
+				C810000428A0000100CA0004 /* ScanPageEditor.swift */,
 			);
 			path = Views;
 			sourceTree = "<group>";
@@ -442,6 +519,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				C810000528A0000100CA0005 /* Fixtures in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -483,9 +561,26 @@
 				A30FC73D2892200900C75CFB /* DataExtensions.swift in Sources */,
 				A325C2D2288F75C800E83CF6 /* ViewExtensions.swift in Sources */,
 				A30E5C90288A2FF40099985F /* Persistence.swift in Sources */,
+				C710000628A0000100CA0006 /* ScanOrganization.swift in Sources */,
 				A325C2D0288F0F0200E83CF6 /* PageScan.swift in Sources */,
 				B10A000228C00001000CA002 /* ScanKit.swift in Sources */,
 				B10A000428C00001000CA004 /* ScanWorkspace.swift in Sources */,
+				C810000128A0000100CA0001 /* ScanQuality.swift in Sources */,
+				C810000328A0000100CA0003 /* ScanPageEditor.swift in Sources */,
+				F710000828A0000100CA0018 /* ScanExportView.swift in Sources */,
+				F710000B28A0000100CA001B /* ScanIdentityExport.swift in Sources */,
+				D710000128A0000100CA0001 /* ScanAccess.swift in Sources */,
+				E710000328A0000100CA0003 /* ScanPageTypes.swift in Sources */,
+				F710000128A0000100CA0011 /* ScanExport.swift in Sources */,
+				E710000528A0000100CA0005 /* ScanPageEditing.swift in Sources */,
+				F710000D28A0000100CA001D /* ScanLibraryTools.swift in Sources */,
+				C910000128A0000100CA0001 /* ScanReceipts.swift in Sources */,
+				C910000328A0000100CA0003 /* ScanReceiptsView.swift in Sources */,
+				C910000528A0000100CA0005 /* ScanExportResultView.swift in Sources */,
+				F810001128A0000100CA0021 /* ScanPackagesView.swift in Sources */,
+				F810001328A0000100CA0023 /* ScanPackageExportBuilder.swift in Sources */,
+				AB11000128A0000100CA0001 /* ScanTasks.swift in Sources */,
+				AB11000328A0000100CA0003 /* ScanSyncStatus.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -494,6 +589,13 @@
 			buildActionMask = 2147483647;
 			files = (
 				A30E5CA5288A2FF50099985F /* scannerTests.swift in Sources */,
+				C710000128A0000100CA0001 /* ScanDataTests.swift in Sources */,
+				C710000428A0000100CA0004 /* ScanTestSupport.swift in Sources */,
+				D710000328A0000100CA0003 /* ScanAccessTests.swift in Sources */,
+				E710000128A0000100CA0001 /* ScanPageTests.swift in Sources */,
+				F710000328A0000100CA0013 /* ScanExportTests.swift in Sources */,
+				F710000628A0000100CA0016 /* ScanWorkflowTests.swift in Sources */,
+				F710000F28A0000100CA001F /* ScanOrganizationTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -511,6 +613,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				A3233D4528BC4BF80088268F /* WidgetView.swift in Sources */,
+				F710000128A0000100CA0001 /* ScanPageTypes.swift in Sources */,
 				A3233D4C28BC50960088268F /* DataExtensions.swift in Sources */,
 				A3233D3628BC49B60088268F /* ScannerWidget.swift in Sources */,
 				A3233D4D28BC94CB0088268F /* AppState.swift in Sources */,
@@ -672,7 +775,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = scanner/scanner.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 5;
+				CURRENT_PROJECT_VERSION = 6;
 				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_ASSET_PATHS = "\"scanner/Preview Content\"";
 				ENABLE_HARDENED_RUNTIME = YES;
@@ -692,7 +795,7 @@
 				LD_RUNPATH_SEARCH_PATHS = "@executable_path/Frameworks";
 				"LD_RUNPATH_SEARCH_PATHS[sdk=macosx*]" = "@executable_path/../Frameworks";
 				MACOSX_DEPLOYMENT_TARGET = 12.3;
-				MARKETING_VERSION = 1.0.1;
+				MARKETING_VERSION = 1.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.yunxin.scanner;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = auto;
@@ -712,7 +815,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = scanner/scanner.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 5;
+				CURRENT_PROJECT_VERSION = 6;
 				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_ASSET_PATHS = "\"scanner/Preview Content\"";
 				ENABLE_HARDENED_RUNTIME = YES;
@@ -732,7 +835,7 @@
 				LD_RUNPATH_SEARCH_PATHS = "@executable_path/Frameworks";
 				"LD_RUNPATH_SEARCH_PATHS[sdk=macosx*]" = "@executable_path/../Frameworks";
 				MACOSX_DEPLOYMENT_TARGET = 12.3;
-				MARKETING_VERSION = 1.0.1;
+				MARKETING_VERSION = 1.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.yunxin.scanner;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = auto;
@@ -750,12 +853,12 @@
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 5;
+				CURRENT_PROJECT_VERSION = 6;
 				DEAD_CODE_STRIPPING = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 				MACOSX_DEPLOYMENT_TARGET = 12.4;
-				MARKETING_VERSION = 1.0.1;
+				MARKETING_VERSION = 1.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.yunxin.scanner.tests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = auto;
@@ -772,12 +875,12 @@
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 5;
+				CURRENT_PROJECT_VERSION = 6;
 				DEAD_CODE_STRIPPING = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 				MACOSX_DEPLOYMENT_TARGET = 12.4;
-				MARKETING_VERSION = 1.0.1;
+				MARKETING_VERSION = 1.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.yunxin.scanner.tests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = auto;
@@ -793,12 +896,12 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 5;
+				CURRENT_PROJECT_VERSION = 6;
 				DEAD_CODE_STRIPPING = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 				MACOSX_DEPLOYMENT_TARGET = 12.4;
-				MARKETING_VERSION = 1.0.1;
+				MARKETING_VERSION = 1.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.yunxin.scanner.uitests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = auto;
@@ -814,12 +917,12 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 5;
+				CURRENT_PROJECT_VERSION = 6;
 				DEAD_CODE_STRIPPING = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 				MACOSX_DEPLOYMENT_TARGET = 12.4;
-				MARKETING_VERSION = 1.0.1;
+				MARKETING_VERSION = 1.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.yunxin.scanner.uitests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = auto;
@@ -838,7 +941,7 @@
 				ASSETCATALOG_COMPILER_WIDGET_BACKGROUND_COLOR_NAME = WidgetBackground;
 				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 5;
+				CURRENT_PROJECT_VERSION = 6;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = ScannerWidget/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = "云鑫全能扫描";
@@ -849,7 +952,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 1.0.1;
+				MARKETING_VERSION = 1.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.yunxin.scanner.widget;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
@@ -868,7 +971,7 @@
 				ASSETCATALOG_COMPILER_WIDGET_BACKGROUND_COLOR_NAME = WidgetBackground;
 				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 5;
+				CURRENT_PROJECT_VERSION = 6;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = ScannerWidget/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = "云鑫全能扫描";
@@ -879,7 +982,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 1.0.1;
+				MARKETING_VERSION = 1.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.yunxin.scanner.widget;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
@@ -947,8 +1050,9 @@
 			isa = XCVersionGroup;
 			children = (
 				A30E5C92288A2FF40099985F /* scanner.xcdatamodel */,
+				C710000828A0000100CA0008 /* scannerV2.xcdatamodel */,
 			);
-			currentVersion = A30E5C92288A2FF40099985F /* scanner.xcdatamodel */;
+			currentVersion = C710000828A0000100CA0008 /* scannerV2.xcdatamodel */;
 			path = scanner.xcdatamodeld;
 			sourceTree = "<group>";
 			versionGroupType = wrapper.xcdatamodel;

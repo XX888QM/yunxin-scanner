@@ -7,8 +7,38 @@
 
 import Foundation
 import CoreData
+import CoreText
 import UIKit
 import PDFKit
+
+/// Draws one OCR line as searchable but invisible PDF text while keeping its
+/// line advance inside the OCR box. Scaling the context (rather than only the
+/// text matrix) also scales Core Text's glyph advances consistently.
+enum ScanPDFInvisibleText {
+	static func draw(_ text: String, in rect: CGRect, context: CGContext) {
+		guard !text.isEmpty,
+			rect.minX.isFinite, rect.minY.isFinite, rect.width.isFinite, rect.height.isFinite,
+			rect.width > 0, rect.height > 0 else { return }
+		let line = CTLineCreateWithAttributedString(
+			NSAttributedString(string: text, attributes: [.font: UIFont.systemFont(ofSize: max(rect.height * 0.8, 1))])
+		)
+		var ascent: CGFloat = 0
+		var descent: CGFloat = 0
+		let naturalWidth = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, nil))
+		let naturalHeight = ascent + descent
+		guard naturalWidth.isFinite, naturalWidth > 0,
+			ascent.isFinite, descent.isFinite, naturalHeight.isFinite, naturalHeight > 0 else { return }
+
+		context.saveGState()
+		context.setTextDrawingMode(.invisible)
+		context.translateBy(x: rect.minX, y: rect.minY)
+		context.scaleBy(x: rect.width / naturalWidth, y: rect.height / naturalHeight)
+		context.textMatrix = .identity
+		context.textPosition = CGPoint(x: 0, y: descent)
+		CTLineDraw(line, context)
+		context.restoreGState()
+	}
+}
 
 extension Scan {
 	
@@ -60,8 +90,8 @@ extension Scan {
 		// 加锁后不能把识别文字当搜索入口，否则等于没锁。
 		guard !locked else { return nil }
 		for (index, capture) in capturesArray.enumerated() {
-			for item in capture.recognizedItemsArray {
-				if let text = item.transcript, text.localizedCaseInsensitiveContains(needle) {
+			for item in capture.currentOCRItems {
+				if let text = item.effectiveText, text.localizedCaseInsensitiveContains(needle) {
 					let snippet = text.trimmingCharacters(in: .whitespacesAndNewlines)
 					return L10n.t("第 \(index + 1) 页 · \(snippet)", "Page \(index + 1) · \(snippet)")
 				}
@@ -71,10 +101,16 @@ extension Scan {
 	}
 	
 	public var capturesArray: [ScanCapture] {
-	  let set = captures as? Set<ScanCapture> ?? []
-	  return set.sorted {
-		$0.order < $1.order
-	  }
+		activeCaptures
+	}
+
+	var activeCaptures: [ScanCapture] {
+		(captures as? Set<ScanCapture> ?? [])
+			.filter { $0.deletedAt == nil }
+			.sorted {
+				if $0.order != $1.order { return $0.order < $1.order }
+				return ($0.id?.uuidString ?? "") < ($1.id?.uuidString ?? "")
+			}
 	}
 	
 	public var reversedCaptures: [ScanCapture] {
@@ -85,7 +121,7 @@ extension Scan {
 	public var totalRecognizedItems: Int {
 		var result = 0
 		for capture in capturesArray {
-			result += capture.recognizedItems?.count ?? 0
+			result += capture.currentOCRItems.count
 		}
 		return result
 	}
@@ -167,22 +203,33 @@ extension Scan {
 	/// 这样 PDF 内容流里有真正的文本，预览、文件、Mac 上都能搜到；
 	/// 早先用透明 freeText 注解的写法既搜不到，写盘时透明色还会退化成黑色印在图上。
 	func pdfData(options: ScanExportOptions) -> Data? {
-		let pages: [(image: UIImage, lines: [ScanRecognizedItem], textBounds: CGRect)] = capturesArray.compactMap { capture in
+		let redactDigits = options.redactDigits || scanCategory == .identity
+		let captures = capturesArray
+		guard !captures.isEmpty else { return nil }
+		var pages: [(image: UIImage, lines: [ScanRecognizedItem], textBounds: CGRect)] = []
+		for capture in captures {
 			guard let source = capture.image else { return nil }
-			let items = capture.recognizedItemsArray
+			let items = capture.currentOCRItems
+			let redactions = redactDigits ? ScanImageFX.redactionRects(for: items) : []
+			// 同时剔除遮挡区内重复、拆分的 OCR 框，不能只移除命中长号码的那一条。
+			let searchableItems = items.filter { item in
+				let bounds = item.displayBounds
+				return !redactions.contains { $0.intersects(bounds) }
+			}
 			let prepared = ScanImageFX.apply(
 				source,
 				filter: options.filter,
 				maxWidth: options.quality.maxWidth,
 				quality: options.quality.jpegQuality,
 				watermark: options.watermark ?? watermarkText,
-				redactDigits: options.redactDigits || scanCategory == .identity,
+				redactDigits: redactDigits,
 				boxes: items
 			)
 			if options.paper == .a4 {
-				return (prepared.fittedOnA4(), items, ScanA4.contentRect(for: prepared.size))
+				pages.append((prepared.fittedOnA4(), searchableItems, ScanA4.contentRect(for: prepared.size)))
+			} else {
+				pages.append((prepared, searchableItems, CGRect(origin: .zero, size: prepared.size)))
 			}
-			return (prepared, items, CGRect(origin: .zero, size: prepared.size))
 		}
 		guard !pages.isEmpty else { return nil }
 		
@@ -199,33 +246,22 @@ extension Scan {
 	}
 	
 	private func drawInvisibleText(_ items: [ScanRecognizedItem], in bounds: CGRect, context: CGContext, canvasHeight: CGFloat) {
-		let usable = items.filter { $0.boxWidth > 0 && $0.boxHeight > 0 && !($0.transcript ?? "").isEmpty }
+		let usable = items.filter { $0.boxWidth > 0 && $0.boxHeight > 0 && !($0.effectiveText ?? "").isEmpty }
 		guard !usable.isEmpty else { return }
 		
 		context.saveGState()
 		// Vision 的 boundingBox 是左下原点，PDF 也是；UIKit 上下文是左上原点，先翻回去。
 		context.translateBy(x: 0, y: canvasHeight)
 		context.scaleBy(x: 1, y: -1)
-		context.setTextDrawingMode(.invisible)
-		
 		for item in usable {
-			guard let text = item.transcript else { continue }
+			guard let text = item.effectiveText else { continue }
 			let rect = CGRect(
-				x: bounds.minX + item.boxX * bounds.width,
-				y: bounds.minY + item.boxY * bounds.height,
-				width: item.boxWidth * bounds.width,
-				height: item.boxHeight * bounds.height
+				x: bounds.minX + item.displayBounds.minX * bounds.width,
+				y: bounds.minY + item.displayBounds.minY * bounds.height,
+				width: item.displayBounds.width * bounds.width,
+				height: item.displayBounds.height * bounds.height
 			)
-			let font = UIFont.systemFont(ofSize: max(rect.height * 0.8, 1))
-			let line = CTLineCreateWithAttributedString(
-				NSAttributedString(string: text, attributes: [.font: font])
-			)
-			// 横向压缩到与识别框同宽，PDF 阅读器高亮时框才对得上。
-			let natural = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
-			let scale = natural > 0 ? rect.width / natural : 1
-			context.textMatrix = CGAffineTransform(scaleX: scale, y: 1)
-			context.textPosition = CGPoint(x: rect.minX, y: rect.minY)
-			CTLineDraw(line, context)
+			ScanPDFInvisibleText.draw(text, in: rect, context: context)
 		}
 		
 		context.restoreGState()
@@ -289,7 +325,7 @@ extension Scan {
 					quality: options.quality.jpegQuality,
 					watermark: options.watermark ?? watermarkText,
 					redactDigits: options.redactDigits || scanCategory == .identity,
-					boxes: capture.recognizedItemsArray
+					boxes: capture.currentOCRItems
 				)
 				let name = "\((title ?? "scan").sanitized().whitespaceCondensed())-\(index + 1).jpg"
 				let url = folder.appendingPathComponent(name)
@@ -328,7 +364,7 @@ extension Scan {
 				quality: options.quality.jpegQuality,
 				watermark: options.watermark ?? watermarkText,
 				redactDigits: options.redactDigits || scanCategory == .identity,
-				boxes: capture.recognizedItemsArray
+				boxes: capture.currentOCRItems
 			)
 		}
 	}
@@ -336,9 +372,9 @@ extension Scan {
 	/// 证件类导出时能不能真的遮住号码。识别没跑完或没识别到号码时，界面要如实告诉用户。
 	var canRedactSensitiveNumbers: Bool {
 		capturesArray.contains { capture in
-			capture.recognizedItemsArray.contains {
-				guard let text = $0.transcript else { return false }
-				return ScanImageFX.looksLikeSensitiveNumber(text) && $0.boxWidth > 0
+			capture.currentOCRItems.contains { item in
+				let texts = [item.transcript, item.correctedText].compactMap { $0 }
+				return texts.contains(where: ScanImageFX.looksLikeSensitiveNumber) && item.boxWidth > 0
 			}
 		}
 	}
@@ -367,8 +403,8 @@ extension Scan {
 		
 		// Add all pages to the document
 		for capture in capturesArray {
-			for item in capture.recognizedItemsArray {
-				str += (item.transcript ?? "") + "\n"
+			for item in capture.currentOCRItems {
+				str += (item.effectiveText ?? "") + "\n"
 			}
 		}
 
@@ -393,29 +429,30 @@ extension Scan {
 extension ScanCapture {
 	
 	public var recognizedItemsArray: [ScanRecognizedItem] {
-	  let set = recognizedItems as? Set<ScanRecognizedItem> ?? []
-	  return set.sorted {
-		if $0.order != $1.order { return $0.order < $1.order }
-		return ($0.timestamp ?? .distantPast) < ($1.timestamp ?? .distantPast)
-	  }
+		(recognizedItems as? Set<ScanRecognizedItem> ?? []).sorted {
+			if $0.order != $1.order { return $0.order < $1.order }
+			return ($0.id?.uuidString ?? "") < ($1.id?.uuidString ?? "")
+		}
 	}
 	
 	public var image: UIImage? {
-		if let data = imageData {
-			if let image = UIImage(data: data) {
-				return image
-			}
-		}
-		return nil
+		rotatedImage(from: imageData)
 	}
-	
+
 	public var thumbnail: UIImage? {
-		if let data = thumbnailData {
-			if let image = UIImage(data: data) {
-				return image
-			}
+		rotatedImage(from: thumbnailData)
+	}
+
+	private func rotatedImage(from data: Data?) -> UIImage? {
+		guard let data, let image = UIImage(data: data), let cgImage = image.cgImage else { return nil }
+		let orientation: UIImage.Orientation
+		switch ((Int(rotationQuarterTurns) % 4) + 4) % 4 {
+		case 1: orientation = .right
+		case 2: orientation = .down
+		case 3: orientation = .left
+		default: orientation = .up
 		}
-		return nil
+		return UIImage(cgImage: cgImage, scale: image.scale, orientation: orientation)
 	}
 	
 	public func createImage(fullSizedImage: UIImage) {
@@ -434,8 +471,8 @@ extension ScanCapture {
 	
 	public var textPreview: String {
 		var result = ""
-		for item in recognizedItemsArray {
-			if let text = item.transcript {
+		for item in currentOCRItems {
+			if let text = item.effectiveText {
 				result = result.trimmingCharacters(in: .whitespaces) + " " + text.replacingOccurrences(of: "\n", with: " ")
 				if result.count > 200 {
 					return result
@@ -450,8 +487,8 @@ extension ScanCapture {
 		if text == "" {
 			return true
 		}
-		for item in recognizedItemsArray {
-			if let transcript = item.transcript {
+		for item in currentOCRItems {
+			if let transcript = item.effectiveText {
 				if transcript.localizedCaseInsensitiveContains(text) {
 					return true
 				}
@@ -462,8 +499,8 @@ extension ScanCapture {
 	
 	public var titleSuggestion: String {
 		var title = parent?.title ?? "扫描文本"
-		if let firstItem = recognizedItemsArray.first {
-			title = firstItem.transcript?.sanitized().whitespaceCondensed() ?? title
+		if let firstItem = currentOCRItems.first {
+			title = firstItem.effectiveText?.sanitized().whitespaceCondensed() ?? title
 		}
 		return title
 	}
@@ -472,8 +509,8 @@ extension ScanCapture {
 		var str = ""
 		
 		// Add all page text
-		for item in recognizedItemsArray {
-			if let text = item.transcript {
+		for item in currentOCRItems {
+			if let text = item.effectiveText {
 				str = str + text + "\n"
 			}
 		}
@@ -597,6 +634,42 @@ extension ScanRecognizedItem {
 	}
 	
 	
+}
+
+extension ScanCapture {
+	var currentOCRItems: [ScanRecognizedItem] {
+		guard ocrRevision == imageRevision else { return [] }
+		return recognizedItemsArray
+	}
+}
+
+extension ScanRecognizedItem {
+	var effectiveText: String? {
+		guard !isSuppressed else { return nil }
+		return correctedText ?? transcript
+	}
+
+	var displayBounds: CGRect {
+		ScanPageGeometry.rotated(CGRect(x: boxX, y: boxY, width: boxWidth, height: boxHeight), clockwiseQuarterTurns: parent?.rotationQuarterTurns ?? 0)
+	}
+}
+
+extension ScanPackage {
+	var itemsArray: [ScanPackageItem] {
+		(items as? Set<ScanPackageItem> ?? []).sorted {
+			if $0.order != $1.order { return $0.order < $1.order }
+			return ($0.id?.uuidString ?? "") < ($1.id?.uuidString ?? "")
+		}
+	}
+}
+
+extension ScanPackageItem {
+	var sourcesArray: [ScanPackageSource] {
+		(sources as? Set<ScanPackageSource> ?? []).sorted {
+			if $0.order != $1.order { return $0.order < $1.order }
+			return ($0.id?.uuidString ?? "") < ($1.id?.uuidString ?? "")
+		}
+	}
 }
 
 struct CreateOperation<Object: NSManagedObject>: Identifiable {

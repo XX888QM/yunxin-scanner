@@ -53,15 +53,157 @@ enum AppLanguage: String, CaseIterable, Identifiable {
 	}
 }
 
+#if DEBUG && targetEnvironment(simulator) && !WIDGET
+enum ScannerUITestFixture: String {
+	case empty, export, exportVariants, exportCancellation, pages, identity, search, packages, receipts, taskRecovery, ocrRecovery, ocrRevisionRace, ocrCancellation, quality, libraryTools
+}
+
+final class ScannerOCRRevisionRaceGate: ObservableObject {
+	static let shared = ScannerOCRRevisionRaceGate()
+	@Published private(set) var isWaiting = false
+	private let condition = NSCondition()
+	private var released = false
+
+	private init() {}
+
+	var isEnabled: Bool {
+		if case .test(let run) = ScannerUITestLaunch.configuration { return run.fixture == .ocrRevisionRace }
+		return false
+	}
+
+	func waitForRelease() -> Bool {
+		guard isEnabled else { return true }
+		condition.lock()
+		released = false
+		condition.unlock()
+		DispatchQueue.main.async { self.isWaiting = true }
+		condition.lock()
+		let deadline = Date().addingTimeInterval(30)
+		while !released && condition.wait(until: deadline) { }
+		let didRelease = released
+		condition.unlock()
+		DispatchQueue.main.async { self.isWaiting = false }
+		return didRelease
+	}
+
+	func release() {
+		condition.lock()
+		released = true
+		condition.signal()
+		condition.unlock()
+	}
+}
+
+struct ScannerUITestRun: Equatable {
+	let id: UUID
+	let fixture: ScannerUITestFixture
+
+	var rootURL: URL {
+		FileManager.default.temporaryDirectory
+			.appendingPathComponent("com.yunxin.scanner.ui-test-runs", isDirectory: true)
+			.appendingPathComponent(id.uuidString, isDirectory: true)
+	}
+
+	var storeURL: URL { rootURL.appendingPathComponent("Scanner.sqlite") }
+	var taskRootURL: URL { rootURL.appendingPathComponent("ImportTasks", isDirectory: true) }
+	var defaultsSuiteName: String { "com.yunxin.scanner.uitest.\(id.uuidString)" }
+}
+
+enum ScannerUITestLaunch {
+	enum Configuration: Equatable {
+		case standard
+		case test(ScannerUITestRun)
+		case invalid
+	}
+
+	static let configuration = parse(
+		ProcessInfo.processInfo.arguments,
+		xcodeSessionIdentifier: ProcessInfo.processInfo.environment["XCTestSessionIdentifier"]
+	)
+
+	static func parse(_ arguments: [String], xcodeSessionIdentifier: String? = nil) -> Configuration {
+		guard arguments.contains(where: { $0.hasPrefix("--scanner-ui-test") }) else { return .standard }
+		var runValue: String?
+		var usesXcodeSession = false
+		var fixtureValue: String?
+		var index = 0
+		while index < arguments.count {
+			switch arguments[index] {
+			case "--scanner-ui-test-run":
+				guard runValue == nil, !usesXcodeSession, arguments.indices.contains(index + 1),
+					!arguments[index + 1].hasPrefix("--scanner-ui-test") else { return .invalid }
+				runValue = arguments[index + 1]
+				index += 2
+			case "--scanner-ui-test-session":
+				guard !usesXcodeSession, runValue == nil else { return .invalid }
+				usesXcodeSession = true
+				index += 1
+			case "--scanner-ui-test-fixture":
+				guard fixtureValue == nil, arguments.indices.contains(index + 1),
+					!arguments[index + 1].hasPrefix("--scanner-ui-test") else { return .invalid }
+				fixtureValue = arguments[index + 1]
+				index += 2
+			default:
+				guard !arguments[index].hasPrefix("--scanner-ui-test") else { return .invalid }
+				index += 1
+			}
+		}
+		guard let fixtureValue, let fixture = ScannerUITestFixture(rawValue: fixtureValue) else { return .invalid }
+		let id: UUID
+		if usesXcodeSession {
+			guard let xcodeSessionIdentifier, let sessionID = UUID(uuidString: xcodeSessionIdentifier) else { return .invalid }
+			id = sessionID
+		} else {
+			guard let runValue, let runID = UUID(uuidString: runValue) else { return .invalid }
+			id = runID
+		}
+		return .test(ScannerUITestRun(id: id, fixture: fixture))
+	}
+}
+#endif
+
+enum ScannerSettingsDefaults {
+	static var store: UserDefaults {
+		#if DEBUG && targetEnvironment(simulator) && !WIDGET
+		store(for: ScannerUITestLaunch.configuration)
+		#else
+		.standard
+		#endif
+	}
+
+	#if DEBUG && targetEnvironment(simulator) && !WIDGET
+	static func store(for configuration: ScannerUITestLaunch.Configuration) -> UserDefaults {
+		switch configuration {
+		case .standard:
+			return .standard
+		case .test(let run):
+			return suite(named: run.defaultsSuiteName)
+		case .invalid:
+			return suite(named: "com.yunxin.scanner.invalid-uitest-arguments")
+		}
+	}
+
+	private static func suite(named name: String) -> UserDefaults {
+		guard let defaults = UserDefaults(suiteName: name) else {
+			preconditionFailure("Could not create isolated scanner settings suite")
+		}
+		return defaults
+	}
+	#endif
+}
+
 final class SettingsStore: ObservableObject {
 	static let shared = SettingsStore()
 	
-	@AppStorage("appLanguage") var languageRaw: String = AppLanguage.system.rawValue
-	@AppStorage("privacyAccepted") var privacyAccepted: Bool = false
-	@AppStorage("faceIDLockApp") var faceIDLockApp: Bool = false
-	@AppStorage("lastExportQuality") var lastExportQuality: String = ScanExportQuality.standard.rawValue
-	@AppStorage("lastExportFilter") var lastExportFilter: String = ScanExportFilter.color.rawValue
-	@AppStorage("lastExportKind") var lastExportKind: String = "pdf"
+	@AppStorage("appLanguage", store: ScannerSettingsDefaults.store) var languageRaw: String = AppLanguage.system.rawValue
+	@AppStorage("privacyAccepted", store: ScannerSettingsDefaults.store) var privacyAccepted: Bool = false
+	@AppStorage("faceIDLockApp", store: ScannerSettingsDefaults.store) var faceIDLockApp: Bool = false
+	@AppStorage("lastExportQuality", store: ScannerSettingsDefaults.store) var lastExportQuality: String = ScanExportQuality.standard.rawValue
+	@AppStorage("lastExportFilter", store: ScannerSettingsDefaults.store) var lastExportFilter: String = ScanExportFilter.color.rawValue
+	@AppStorage("lastExportKind", store: ScannerSettingsDefaults.store) var lastExportKind: String = "pdf"
+	@AppStorage("lastExportPaper", store: ScannerSettingsDefaults.store) var lastExportPaper: String = ScanExportPaper.original.rawValue
+	@AppStorage("lastExportTargetBytes", store: ScannerSettingsDefaults.store) var lastExportTargetBytes = 0
+	@AppStorage("scanExportPresetsJSON", store: ScannerSettingsDefaults.store) var scanExportPresetsJSON = "[]"
 	
 	var language: AppLanguage {
 		get { AppLanguage(rawValue: languageRaw) ?? .system }
@@ -109,7 +251,7 @@ class AppState: ObservableObject {
 	
 	@Published var viewState = ViewState.Home
 	
-	@AppStorage("lastReviewPrompt") private var lastReviewPromptStamp: Double = Date().addingTimeInterval(-365 * 24 * 60 * 60).timeIntervalSince1970
+	@AppStorage("lastReviewPrompt", store: ScannerSettingsDefaults.store) private var lastReviewPromptStamp: Double = Date().addingTimeInterval(-365 * 24 * 60 * 60).timeIntervalSince1970
 	
 	private var lastReviewPrompt: Date {
 		get { Date(timeIntervalSince1970: lastReviewPromptStamp) }
@@ -117,12 +259,21 @@ class AppState: ObservableObject {
 	}
 
 	@Published var openScan: Scan?
+	#if !WIDGET
+	@Published var pendingExportTask: ScanTaskCheckpoint?
+	@Published var pendingOCRConfirmationPageID: UUID?
+	@Published var pendingOCRConfirmationTaskID: UUID?
+	#endif
 	@Published var userError: ScanUserError?
 	@Published var pendingCategory: ScanCategory = .office
-	@Published var libraryUnlocked: Bool = !UserDefaults.standard.bool(forKey: "faceIDLockApp")
+	@Published var libraryUnlocked: Bool = !ScannerSettingsDefaults.store.bool(forKey: "faceIDLockApp")
+
+	@MainActor func lockLibrary() {
+		libraryUnlocked = false
+	}
 	
 	
-	@AppStorage("completedScanCount") private var completedScanCount: Int = 0
+	@AppStorage("completedScanCount", store: ScannerSettingsDefaults.store) private var completedScanCount: Int = 0
 	
 	/// 攒够一定使用量、且距上次询问超过 120 天才提示评分，避免连扫几份就被反复打断。
 	func requestReviewIfNecessary() {

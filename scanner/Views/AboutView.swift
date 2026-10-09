@@ -11,6 +11,7 @@ import UniformTypeIdentifiers
 struct SettingsView: View {
 	@Environment(\.dismiss) private var dismiss
 	@ObservedObject private var settings = SettingsStore.shared
+	@ObservedObject private var syncStatus = ScanSyncStatus.shared
 	@State private var showFolderPicker = false
 	
 	var body: some View {
@@ -34,6 +35,7 @@ struct SettingsView: View {
 						)
 					}
 					.accessibilityHint(L10n.t("更改应用显示语言", "Change the app display language"))
+					.accessibilityIdentifier("settings.language.open")
 					Toggle(isOn: $settings.faceIDLockApp) {
 						settingsRow(title: L10n.t("打开 App 时验证", "Unlock the app"), systemImage: ScanAuth.unlockSystemImage)
 					}
@@ -70,6 +72,47 @@ struct SettingsView: View {
 					sectionTitle(L10n.t("通用", "General"))
 				} footer: {
 					Text(L10n.t("选定后，「保存到常用文件夹」会直接放进这里。", "After you pick a folder, Save to folder uses it every time."))
+				}
+
+				Section {
+					settingsRow(title: L10n.t("本机资料库", "Local library"), systemImage: "internaldrive", value: syncStatus.localStoreText)
+					Text(syncStatus.lastLocalSaveText)
+						.font(.system(size: 13))
+						.foregroundColor(syncStatus.lastLocalSaveFailed ? ScanTheme.gold : ScanTheme.muted)
+						.fixedSize(horizontal: false, vertical: true)
+					Text(syncStatus.statusText)
+						.font(.system(size: 13))
+						.foregroundColor(ScanTheme.muted)
+						.fixedSize(horizontal: false, vertical: true)
+					Text(syncStatus.latestSetupText)
+						.font(.system(size: 13))
+						.foregroundColor(ScanTheme.muted)
+						.fixedSize(horizontal: false, vertical: true)
+					Text(syncStatus.latestImportText)
+						.font(.system(size: 13))
+						.foregroundColor(ScanTheme.muted)
+						.fixedSize(horizontal: false, vertical: true)
+					Text(syncStatus.latestExportText)
+						.font(.system(size: 13))
+						.foregroundColor(ScanTheme.muted)
+						.fixedSize(horizontal: false, vertical: true)
+					if let accountError = syncStatus.accountError {
+						Text(accountError)
+							.font(.system(size: 13))
+							.foregroundColor(ScanTheme.gold)
+							.fixedSize(horizontal: false, vertical: true)
+					}
+					Button {
+						Task { await syncStatus.refreshAccountStatus() }
+					} label: {
+						Label(L10n.t("重新检查状态", "Check again"), systemImage: "arrow.clockwise")
+							.font(.system(size: 15, weight: .medium))
+					}
+					.foregroundColor(ScanTheme.ink)
+				} header: {
+					sectionTitle(L10n.t("保存与同步", "Storage & Sync"))
+				} footer: {
+					Text(L10n.t("同步结果仅显示本次观察期间收到的 CloudKit 事件；一次导出完成不代表所有设备已同步。", "Sync results cover CloudKit events observed during this session. One completed export does not mean every device is synced."))
 				}
 				
 				Section {
@@ -118,6 +161,7 @@ struct SettingsView: View {
 				ToolbarItem(placement: .confirmationAction) {
 					Button(L10n.t("完成", "Done")) { dismiss() }
 						.foregroundColor(ScanTheme.ink)
+						.accessibilityIdentifier("settings.close")
 				}
 			}
 			.fileImporter(isPresented: $showFolderPicker, allowedContentTypes: [.folder], allowsMultipleSelection: false) { result in
@@ -206,6 +250,7 @@ struct LanguageSettingsView: View {
 					}
 					.buttonStyle(SettingsPressStyle())
 					.accessibilityAddTraits(settings.language == language ? [.isSelected] : [])
+					.accessibilityIdentifier("settings.language.\(language.rawValue)")
 				}
 			}
 			.padding(20)

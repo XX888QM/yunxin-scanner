@@ -1,0 +1,365 @@
+import CoreData
+import Foundation
+
+struct ScanReceiptDraft {
+	var merchant: String
+	var date: Date?
+	var amount: Decimal?
+	var currency: String
+	var reimbursed: Bool
+	var openedState: ScanReceiptConfirmationBaseline? = nil
+}
+
+struct ScanReceiptConfirmationBaseline {
+	let id: UUID
+	let locked: Bool
+	let wasConfirmed: Bool
+	let merchant: String?
+	let amountText: String?
+	let date: Date?
+	let currency: String?
+	let confirmedAt: Date?
+	let reimbursement: String?
+}
+
+struct ScanReceiptBusinessSnapshot: Equatable {
+	struct Page: Equatable { let id: UUID; let order: Int32; let revision: Int64 }
+	struct Receipt: Equatable {
+		let id: UUID
+		let merchant: String?
+		let amountText: String?
+		let date: Date?
+		let currency: String?
+		let confirmedAt: Date?
+		let reimbursement: String?
+		let title: String?
+		let categoryRaw: String?
+		let watermark: String?
+		let pages: [Page]
+	}
+	let orderedIDs: [UUID]
+	let receipts: [Receipt]
+}
+
+@MainActor
+final class ScanReceipts {
+	private let access: ScanAccessSession
+	init() { access = .shared }
+	init(access: ScanAccessSession) { self.access = access }
+
+	func confirmationBaseline(for scan: Scan) throws -> ScanReceiptConfirmationBaseline {
+		guard let id = scan.id, scan.scanCategory == .receipt, !scan.isDeleted, scan.deletedAt == nil else { throw ScanExportError.unavailablePage }
+		return ScanReceiptConfirmationBaseline(id: id, locked: scan.locked, wasConfirmed: scan.receiptConfirmedAt != nil, merchant: scan.merchant, amountText: scan.amountText, date: scan.receiptDate, currency: scan.receiptCurrency, confirmedAt: scan.receiptConfirmedAt, reimbursement: scan.reimbursementRaw)
+	}
+
+	func confirm(_ draft: ScanReceiptDraft, for scan: Scan, grant: ScanAccessGrant) throws {
+		try confirm(draft, for: scan, baseline: draft.openedState ?? confirmationBaseline(for: scan), grant: grant)
+	}
+
+	func confirm(_ draft: ScanReceiptDraft, for scan: Scan, baseline: ScanReceiptConfirmationBaseline, grant: ScanAccessGrant) throws {
+		try access.validate(grant, scans: [scan])
+		guard !scan.objectID.isTemporaryID, let scanID = scan.id, scanID == baseline.id,
+			let coordinator = scan.managedObjectContext?.persistentStoreCoordinator else { throw ScanExportError.unavailablePage }
+		let amountText = try Self.amountText(draft.amount)
+		let merchant = draft.merchant.trimmingCharacters(in: .whitespacesAndNewlines)
+		let currency = draft.currency.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+		let reimbursement = draft.reimbursed ? "reimbursed" : "pending"
+		let objectID = scan.objectID
+		let contexts = scan.managedObjectContext.map { [$0] } ?? []
+		try ScanPageTransaction.perform(coordinator: coordinator, mergingInto: contexts) { context in
+			guard let local = try? context.existingObject(with: objectID) as? Scan,
+				local.id == scanID, !local.isDeleted, local.deletedAt == nil, local.locked == baseline.locked,
+				local.scanCategory == .receipt else { throw ScanExportError.stale }
+			if baseline.wasConfirmed {
+				guard local.receiptConfirmedAt == baseline.confirmedAt, local.merchant == baseline.merchant,
+					local.amountText == baseline.amountText, local.receiptDate == baseline.date,
+					local.receiptCurrency == baseline.currency, local.reimbursementRaw == baseline.reimbursement else { throw ScanExportError.stale }
+			} else {
+				guard local.receiptConfirmedAt == nil else { throw ScanExportError.stale }
+			}
+			local.merchant = merchant.isEmpty ? nil : merchant
+			local.amountText = amountText
+			local.receiptDate = draft.date
+			local.receiptCurrency = currency.isEmpty ? nil : currency
+			local.reimbursementRaw = reimbursement
+			local.receiptConfirmedAt = Date()
+			local.lastUpdate = Date()
+			local.title = ReceiptParser.suggestedTitle(for: local)
+		}
+	}
+
+	func setReimbursed(_ reimbursed: Bool, for scan: Scan, grant: ScanAccessGrant) throws {
+		try access.validate(grant, scans: [scan])
+		guard scan.scanCategory == .receipt, !scan.objectID.isTemporaryID,
+			scan.receiptConfirmedAt != nil,
+			let coordinator = scan.managedObjectContext?.persistentStoreCoordinator else { throw ScanExportError.invalidRequest }
+		guard let expectedID = scan.id else { throw ScanExportError.unavailablePage }
+		let objectID = scan.objectID
+		let expectedLocked = scan.locked
+		let contexts = scan.managedObjectContext.map { [$0] } ?? []
+		try ScanPageTransaction.perform(coordinator: coordinator, mergingInto: contexts) { context in
+			guard let local = try? context.existingObject(with: objectID) as? Scan,
+				local.id == expectedID, !local.isDeleted, local.deletedAt == nil, local.locked == expectedLocked,
+				local.receiptConfirmedAt != nil, local.scanCategory == .receipt else { throw ScanExportError.stale }
+			local.reimbursementRaw = reimbursed ? "reimbursed" : "pending"
+			local.lastUpdate = Date()
+		}
+	}
+
+	func totals(scans: [Scan], month: Date, calendar: Calendar, grant: ScanAccessGrant) throws -> [String: Decimal] {
+		try validate(scans, grant: grant)
+		var result: [String: Decimal] = [:]
+		for scan in Self.monthItems(scans: scans, month: month, calendar: calendar) where scan.receiptConfirmedAt != nil {
+			guard let currency = Self.trimmed(scan.receiptCurrency), !currency.isEmpty,
+				let amount = Self.decimal(from: scan.amountText) else { continue }
+			result[currency.uppercased(), default: .zero] += amount
+		}
+		return result
+	}
+
+	func unknownDateItems(scans: [Scan], month: Date, calendar: Calendar, grant: ScanAccessGrant) throws -> [Scan] {
+		try validate(scans, grant: grant)
+		return Self.sorted(scans.filter { $0.scanCategory == .receipt && $0.receiptDate == nil })
+	}
+
+	func csv(scans: [Scan], month: Date, calendar: Calendar, grant: ScanAccessGrant) throws -> Data {
+		try csv(scans: scans, month: month, calendar: calendar, grant: grant, selectedIDs: nil)
+	}
+
+	private func csv(scans: [Scan], month: Date, calendar: Calendar, grant: ScanAccessGrant, selectedIDs: Set<UUID>?) throws -> Data {
+		try validate(scans, grant: grant)
+		let rows = Self.monthItems(scans: scans, month: month, calendar: calendar).filter {
+			$0.receiptConfirmedAt != nil && (selectedIDs == nil || $0.id.map { selectedIDs!.contains($0) } == true)
+		}
+		var lines = [["商户", "日期", "金额", "币种", "报销状态", "对应票据 PDF"]]
+		for (index, scan) in rows.enumerated() {
+			let pdfName = scan.capturesArray.contains(where: { $0.deletedAt == nil }) ? Self.pdfMemberName(index + 1) : ""
+			lines.append([
+				Self.csvCell(scan.merchant ?? ""),
+				scan.receiptDate.map { Self.dateString($0, calendar: calendar) } ?? "",
+				Self.csvCell(Self.decimal(from: scan.amountText).map { NSDecimalNumber(decimal: $0).stringValue } ?? ""),
+				Self.csvCell(Self.trimmed(scan.receiptCurrency)?.uppercased() ?? ""),
+				(scan.reimbursementRaw == "reimbursed") ? "已报销" : "待报销",
+				pdfName
+			])
+		}
+		let text = lines.map { $0.map(Self.csvField).joined(separator: ",") }.joined(separator: "\r\n") + "\r\n"
+		guard let data = text.data(using: .utf8) else { throw ScanExportError.invalidRequest }
+		return data
+	}
+
+	func prepareExport(scans: [Scan], month: Date, calendar: Calendar, grant: ScanAccessGrant, context: NSManagedObjectContext, service: ScanExportService, selectedIDs: Set<UUID>? = nil, progress: @escaping (Int, Int) -> Void = { _, _ in }) async throws -> ScanExportBatch {
+		let snapshot = try businessSnapshot(scans: scans, grant: grant)
+		let validateMetadata = Self.validator(for: snapshot, in: context)
+		let csvData = try csv(scans: scans, month: month, calendar: calendar, grant: grant, selectedIDs: selectedIDs)
+		let monthly = Self.monthItems(scans: scans, month: month, calendar: calendar)
+		let included = monthly.filter { scan in
+			scan.receiptConfirmedAt != nil && (selectedIDs == nil || scan.id.map { selectedIDs!.contains($0) } == true)
+		}
+		let unknownDates = scans.filter { $0.scanCategory == .receipt && $0.receiptDate == nil }
+		let summary = Self.exportSummary(included: included, allMonthly: monthly, unknownDates: unknownDates)
+		let allPages = snapshot.receipts.flatMap { receipt in
+			receipt.pages.map { ScanPageReference(scanID: receipt.id, pageID: $0.id) }
+		}
+		let sourceIDs = snapshot.orderedIDs
+		let monthName = Self.monthName(month, calendar: calendar)
+		let csvMemberName = "\(monthName)-receipts.csv"
+		let csvArtifact = try service.prepareCSV(data: csvData, displayName: "\(monthName)-receipts", scanIDs: sourceIDs, pages: allPages, grant: grant, context: context, validateMetadata: validateMetadata)
+		var generated = [csvArtifact]
+		var constituentPDFs: [ScanExportArtifact] = []
+		var parts: [(artifact: ScanExportArtifact, names: [String])] = [(csvArtifact, [csvMemberName])]
+		var manifest = [csvMemberName]
+		let renderable = included.filter { !$0.capturesArray.isEmpty }
+		let total = renderable.count
+		do {
+			for (index, scan) in included.enumerated() {
+				try validateMetadata()
+				let pages = try ScanPageIdentityValidation.activeReferences(for: scan)
+				guard !pages.isEmpty else { continue }
+				let request = ScanExportRequest(pages: pages, kind: .pdf, options: ScanExportOptions(), targetBytes: nil, redactions: [], displayName: Self.pdfMemberName(index + 1).replacingOccurrences(of: ".pdf", with: ""))
+				let artifact = try await service.prepare(request, grant: grant, context: context, validateMetadata: validateMetadata) { done, _ in progress(done, max(total, 1)) }
+				generated.append(artifact)
+				constituentPDFs.append(artifact)
+				try validateMetadata()
+				try service.validate(artifact, grant: grant, context: context)
+				let name = Self.pdfMemberName(index + 1)
+				parts.append((artifact, [name])); manifest.append(name)
+			}
+			guard !manifest.isEmpty else { throw ScanExportError.invalidRequest }
+			if parts.count > 1 {
+				try validateMetadata()
+				let archive = try await service.prepareArchive(parts: parts, displayName: "\(monthName)-收据", grant: grant, context: context, validateMetadata: validateMetadata)
+				generated.append(archive)
+				return ScanExportBatch(artifacts: [csvArtifact, archive], constituentPDFs: constituentPDFs, manifest: manifest, summary: summary)
+			}
+			return ScanExportBatch(artifacts: [csvArtifact], constituentPDFs: constituentPDFs, manifest: manifest, summary: summary)
+		} catch {
+			service.releaseGroup(generated)
+			throw error
+		}
+	}
+
+	func monthlyItems(scans: [Scan], month: Date, calendar: Calendar, grant: ScanAccessGrant) throws -> [Scan] {
+		try validate(scans, grant: grant)
+		return Self.monthItems(scans: scans, month: month, calendar: calendar)
+	}
+
+	func businessSnapshot(scans: [Scan], grant: ScanAccessGrant) throws -> ScanReceiptBusinessSnapshot {
+		try validate(scans, grant: grant)
+		let ids = scans.compactMap(\.id)
+		guard ids.count == scans.count, Set(ids).count == ids.count else { throw ScanExportError.invalidRequest }
+		let receipts = try zip(ids, scans).map { pair -> ScanReceiptBusinessSnapshot.Receipt in
+			let (id, scan) = pair
+			let references: [ScanPageReference]
+			do { references = try ScanPageIdentityValidation.activeReferences(for: scan) }
+			catch { throw ScanExportError.stale }
+			let pages = zip(scan.capturesArray, references).map { pair in
+				ScanReceiptBusinessSnapshot.Page(id: pair.1.pageID, order: pair.0.order, revision: Int64(pair.0.contentRevision))
+			}
+			return ScanReceiptBusinessSnapshot.Receipt(id: id, merchant: scan.merchant, amountText: scan.amountText, date: scan.receiptDate, currency: scan.receiptCurrency, confirmedAt: scan.receiptConfirmedAt, reimbursement: scan.reimbursementRaw, title: scan.title, categoryRaw: scan.categoryRaw, watermark: scan.watermarkText, pages: pages)
+		}
+		return ScanReceiptBusinessSnapshot(orderedIDs: ids, receipts: receipts)
+	}
+
+	static func validator(for snapshot: ScanReceiptBusinessSnapshot, in context: NSManagedObjectContext) -> @MainActor () throws -> Void {
+		{ try Self.validate(snapshot, in: context) }
+	}
+
+	static func validate(_ snapshot: ScanReceiptBusinessSnapshot, in context: NSManagedObjectContext) throws {
+		guard snapshot.orderedIDs == snapshot.receipts.map(\.id), Set(snapshot.orderedIDs).count == snapshot.orderedIDs.count else { throw ScanExportError.stale }
+		let current = try snapshot.orderedIDs.map { id -> ScanReceiptBusinessSnapshot.Receipt in
+			let scan: Scan
+			do { scan = try ScanPageIdentityValidation.uniqueScan(with: id, in: context) }
+			catch { throw ScanExportError.stale }
+			guard scan.deletedAt == nil else { throw ScanExportError.stale }
+			let references: [ScanPageReference]
+			do { references = try ScanPageIdentityValidation.activeReferences(for: scan) }
+			catch { throw ScanExportError.stale }
+			let pages = zip(scan.capturesArray, references).map { pair in
+				ScanReceiptBusinessSnapshot.Page(id: pair.1.pageID, order: pair.0.order, revision: Int64(pair.0.contentRevision))
+			}
+			return ScanReceiptBusinessSnapshot.Receipt(id: id, merchant: scan.merchant, amountText: scan.amountText, date: scan.receiptDate, currency: scan.receiptCurrency, confirmedAt: scan.receiptConfirmedAt, reimbursement: scan.reimbursementRaw, title: scan.title, categoryRaw: scan.categoryRaw, watermark: scan.watermarkText, pages: pages)
+		}
+		guard current == snapshot.receipts else { throw ScanExportError.stale }
+	}
+
+	private func validate(_ scans: [Scan], grant: ScanAccessGrant) throws {
+		guard !scans.isEmpty, scans.allSatisfy({ $0.scanCategory == .receipt }) else { throw ScanExportError.invalidRequest }
+		try access.validate(grant, scans: scans)
+		for scan in scans {
+			do { _ = try ScanPageIdentityValidation.activeReferences(for: scan) }
+			catch { throw ScanExportError.stale }
+		}
+	}
+
+	static func decimal(from value: String?) -> Decimal? {
+		guard let value = trimmed(value), !value.isEmpty,
+			value.range(of: #"\A[+-]?(?:\d+(?:\.\d+)?|\.\d+)\z"#, options: .regularExpression) != nil,
+			withinDecimalRange(value),
+			let decimal = Decimal(string: value, locale: Locale(identifier: "en_US_POSIX")),
+			!NSDecimalNumber(decimal: decimal).isEqual(to: NSDecimalNumber.notANumber) else { return nil }
+		return decimal
+	}
+
+	private static func withinDecimalRange(_ value: String) -> Bool {
+		let unsigned = value.first == "-" || value.first == "+" ? String(value.dropFirst()) : value
+		let parts = unsigned.split(separator: ".", omittingEmptySubsequences: false)
+		let integer = String(parts.first ?? "")
+		let fraction = parts.count > 1 ? String(parts[1]) : ""
+		let significantDigits = integer + fraction
+		guard let firstNonZero = significantDigits.firstIndex(where: { $0 != "0" }) else { return true }
+		let coefficient = String(significantDigits[firstNonZero...])
+		let coefficientText = String(coefficient.reversed().drop(while: { $0 == "0" }).reversed())
+		guard coefficientText.count <= 38 else { return false }
+		let integerSignificant = integer.drop(while: { $0 == "0" }).count
+		let exponent = integerSignificant > 0 ? integerSignificant - 1 : -(fraction.prefix(while: { $0 == "0" }).count + 1)
+		return exponent <= 127 && (-128...127).contains(exponent - coefficientText.count + 1)
+	}
+
+	static func monthItems(scans: [Scan], month: Date, calendar: Calendar) -> [Scan] {
+		return sorted(scans.filter { scan in
+			guard scan.scanCategory == .receipt, let date = scan.receiptDate else { return false }
+			return isInMonth(date, month: month, calendar: calendar)
+		})
+	}
+
+	static func isInMonth(_ date: Date, month: Date, calendar: Calendar) -> Bool {
+		guard let interval = calendar.dateInterval(of: .month, for: month) else { return false }
+		return date >= interval.start && date < interval.end
+	}
+
+	static func sorted(_ scans: [Scan]) -> [Scan] {
+		scans.sorted {
+			let lhsDate = $0.receiptDate ?? .distantPast
+			let rhsDate = $1.receiptDate ?? .distantPast
+			if lhsDate != rhsDate { return lhsDate < rhsDate }
+			return ($0.id?.uuidString ?? "") < ($1.id?.uuidString ?? "")
+		}
+	}
+
+	private static func pageOrder(_ lhs: ScanCapture, _ rhs: ScanCapture) -> Bool {
+		lhs.order == rhs.order ? (lhs.id?.uuidString ?? "") < (rhs.id?.uuidString ?? "") : lhs.order < rhs.order
+	}
+
+	private static func monthName(_ month: Date, calendar: Calendar) -> String {
+		let components = calendar.dateComponents([.year, .month], from: month)
+		return String(format: "%04d-%02d", components.year ?? 0, components.month ?? 0)
+	}
+
+	static func pdfMemberName(_ index: Int) -> String { String(format: "%03d-receipt.pdf", index) }
+
+	private static func displayMerchant(_ scan: Scan) -> String {
+		let merchant = scan.merchant?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+		return merchant.isEmpty ? L10n.t("未填写商户", "Merchant not entered") : merchant
+	}
+
+	private static func exportSummary(included: [Scan], allMonthly: [Scan], unknownDates: [Scan]) -> String {
+		let includedIDs = Set(included.compactMap(\.id))
+		let includedLines = included.enumerated().map { index, scan in
+			let label = displayMerchant(scan)
+			var missing: [String] = []
+			if scan.merchant?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false { missing.append(L10n.t("商户", "merchant")) }
+			if decimal(from: scan.amountText) == nil { missing.append(L10n.t("金额", "amount")) }
+			if trimmed(scan.receiptCurrency)?.isEmpty != false { missing.append(L10n.t("币种", "currency")) }
+			if scan.capturesArray.allSatisfy({ $0.deletedAt != nil }) { missing.append(L10n.t("扫描页", "scan page")) }
+			let detail = missing.isEmpty ? L10n.t("字段完整", "fields complete") : L10n.t("缺少：\(missing.joined(separator: "、"))", "Missing: \(missing.joined(separator: ", "))")
+			let filename = scan.capturesArray.contains(where: { $0.deletedAt == nil }) ? pdfMemberName(index + 1) : ""
+			return "• \(filename.isEmpty ? label : "\(filename) · \(label)") — \(detail)"
+		}
+		let excludedLines = allMonthly.filter { scan in scan.id.map { !includedIDs.contains($0) } ?? true }.map { scan in
+			let label = displayMerchant(scan)
+			let reason = scan.receiptConfirmedAt == nil ? L10n.t("待确认", "not confirmed") : L10n.t("本次未选", "not selected")
+			return "• \(label) — \(reason)"
+		} + unknownDates.map { "• \(displayMerchant($0)) — \(L10n.t("日期未知，未归入本月", "unknown date; excluded from this month"))" }
+		return ([L10n.t("包含：", "Included:" )] + (includedLines.isEmpty ? [L10n.t("• 无", "• None")] : includedLines)
+			+ [L10n.t("排除：", "Excluded:")] + (excludedLines.isEmpty ? [L10n.t("• 无", "• None")] : excludedLines)).joined(separator: "\n")
+	}
+
+	static func amountText(_ amount: Decimal?) throws -> String? {
+		guard let amount else { return nil }
+		let number = NSDecimalNumber(decimal: amount)
+		guard number.compare(NSDecimalNumber.notANumber) != .orderedSame else { throw ScanExportError.invalidRequest }
+		return number.stringValue
+	}
+
+	static func csvField(_ value: String) -> String {
+		let escaped = value.replacingOccurrences(of: "\"", with: "\"\"")
+		guard escaped.contains(",") || escaped.contains("\"") || escaped.contains("\n") || escaped.contains("\r") else { return escaped }
+		return "\"\(escaped)\""
+	}
+
+	static func csvCell(_ value: String) -> String {
+		let firstMeaningful = value.unicodeScalars.first { !CharacterSet.whitespacesAndNewlines.union(.controlCharacters).contains($0) }
+		guard let scalar = firstMeaningful, "=+-@".unicodeScalars.contains(scalar) else { return value }
+		return "'" + value
+	}
+
+	static func dateString(_ date: Date, calendar: Calendar) -> String {
+		let components = calendar.dateComponents([.year, .month, .day], from: date)
+		return String(format: "%04d-%02d-%02d", components.year ?? 0, components.month ?? 0, components.day ?? 0)
+	}
+
+	private static func trimmed(_ value: String?) -> String? {
+		value?.trimmingCharacters(in: .whitespacesAndNewlines)
+	}
+}

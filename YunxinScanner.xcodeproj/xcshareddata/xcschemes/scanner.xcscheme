@@ -26,7 +26,7 @@
             buildForProfiling = "NO"
             buildForArchiving = "NO"
             buildForAnalyzing = "NO">
-            <BuildableReference
+         <BuildableReference
                BuildableIdentifier = "primary"
                BlueprintIdentifier = "A30E5C9F288A2FF50099985F"
                BuildableName = "scannerTests.xctest"
@@ -54,7 +54,15 @@
       buildConfiguration = "Debug"
       selectedDebuggerIdentifier = "Xcode.DebuggerFoundation.Debugger.LLDB"
       selectedLauncherIdentifier = "Xcode.DebuggerFoundation.Launcher.LLDB"
-      shouldUseLaunchSchemeArgsEnv = "YES">
+      shouldUseLaunchSchemeArgsEnv = "NO">
+      <CommandLineArguments>
+         <CommandLineArgument argument="--scanner-ui-test-session" isEnabled="YES">
+         </CommandLineArgument>
+         <CommandLineArgument argument="--scanner-ui-test-fixture" isEnabled="YES">
+         </CommandLineArgument>
+         <CommandLineArgument argument="empty" isEnabled="YES">
+         </CommandLineArgument>
+      </CommandLineArguments>
       <Testables>
          <TestableReference
             skipped = "NO">
@@ -63,6 +71,16 @@
                BlueprintIdentifier = "A30E5C9F288A2FF50099985F"
                BuildableName = "scannerTests.xctest"
                BlueprintName = "scannerTests"
+               ReferencedContainer = "container:YunxinScanner.xcodeproj">
+            </BuildableReference>
+         </TestableReference>
+         <TestableReference
+            skipped = "NO">
+            <BuildableReference
+               BuildableIdentifier = "primary"
+               BlueprintIdentifier = "A30E5CA9288A2FF50099985F"
+               BuildableName = "scannerUITests.xctest"
+               BlueprintName = "scannerUITests"
                ReferencedContainer = "container:YunxinScanner.xcodeproj">
             </BuildableReference>
          </TestableReference>

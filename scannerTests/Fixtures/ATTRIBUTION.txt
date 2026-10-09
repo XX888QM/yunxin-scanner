@@ -1,0 +1,5 @@
+SmartDoc 2015 Challenge 1 sample dataset, datasheet001 video frames at PTS 0, 2, and 4 seconds (AVI frames 1, 45, and 89).
+Source: https://zenodo.org/records/1230218
+License: Creative Commons Attribution 4.0 International (CC BY 4.0), https://creativecommons.org/licenses/by/4.0/
+Citation: Jean-Christophe Burie, Joseph Chazalon, Mickaël Coustaty, Sébastien Eskenazi, Muhammad Muzzamil Luqman, Maroua Mehri, Nibal Nayef, Jean-Marc Ogier, Sophea Prum, and Marçal Rusinol, “ICDAR2015 Competition on Smartphone Document Capture and OCR (SmartDoc),” 13th International Conference on Document Analysis and Recognition (ICDAR), 2015. https://doi.org/10.1109/ICDAR.2015.7333943
+Extraction: FFmpeg extracted the listed frames from datasheet001.avi. Only these three frames were visually reviewed for use as a relative sharpness comparison. Their frame-by-frame correspondence to the XML source video is unverified; the XML annotations are not treated as ground truth.

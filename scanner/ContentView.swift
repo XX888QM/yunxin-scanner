@@ -13,6 +13,7 @@ struct ContentView: View {
 	@StateObject var loading = AppState.shared
 	@ObservedObject private var settings = SettingsStore.shared
 	@ObservedObject private var navigationManager = NavigationManager.shared
+	@ObservedObject private var cameraScanner = CameraScanViewModel.shared
 	
 	var body: some View {
 		Group {
@@ -28,6 +29,7 @@ struct ContentView: View {
 		}
 		.modifier(ScanErrorAlert())
 		.onChange(of: scenePhase) { phase in
+			cameraScanner.sceneDidChange(phase)
 			if phase == .active {
 				requestUnlock(automatic: true)
 			}
@@ -59,6 +61,25 @@ struct ContentView: View {
 		}
 		.navigationViewStyle(.stack)
 		.accentColor(ScanTheme.ink)
+		.overlay {
+			if let progress = cameraScanner.taskProgress {
+				VStack(spacing: 12) {
+					if progress.total > 0 {
+						ProgressView(value: Double(progress.handled), total: Double(progress.total))
+					} else { ProgressView() }
+					Text(progress.label).font(.system(size: 15, weight: .semibold))
+					Text(L10n.t("第 \(min(progress.handled + 1, progress.total))/\(progress.total) 页 · 已保留 \(progress.saved) 页", "Page \(min(progress.handled + 1, progress.total)) of \(progress.total) · \(progress.saved) saved"))
+						.font(.system(size: 13)).foregroundColor(ScanTheme.muted)
+					Button(L10n.t("取消并保留已保存页面", "Cancel and keep saved pages"), role: .cancel) { cameraScanner.cancelImportTask() }
+						.font(.system(size: 14, weight: .semibold))
+				}
+				.padding(24)
+				.frame(maxWidth: 320)
+				.background(ScanTheme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+				.overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(ScanTheme.line, lineWidth: 1))
+				.shadow(color: .black.opacity(0.12), radius: 18, y: 8)
+			}
+		}
 		.onChange(of: navigationManager.scanRequestID) { _ in
 			loading.openScan = nil
 			loading.pendingCategory = .office
@@ -76,13 +97,13 @@ struct ContentView: View {
 	
 	func requestUnlock(automatic: Bool) {
 		guard settings.privacyAccepted, settings.faceIDLockApp, !loading.libraryUnlocked else { return }
-		ScanAuth.unlock(
-			reason: L10n.t("解锁云鑫全能扫描", "Unlock Yunxin Scanner"),
-			automatic: automatic
-		) { ok in
-			if ok {
-				loading.libraryUnlocked = true
-			}
+		let accessSession = ScanAccessSession.shared
+		if scenePhase == .active { accessSession.sceneDidChange(.active) }
+		Task {
+			try? await accessSession.authorizeLibrary(
+				reason: L10n.t("解锁云鑫全能扫描", "Unlock Yunxin Scanner"),
+				automatic: automatic
+			)
 		}
 	}
 	
@@ -259,6 +280,10 @@ struct PrivacyConsentView: View {
 							.background(ScanTheme.cta, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
 					}
 					.buttonStyle(SettingsPressStyle())
+					.accessibilityIdentifier("library.consent.agree")
+					#if DEBUG && targetEnvironment(simulator) && !WIDGET
+					.accessibilityValue(PersistenceController.shared.uiTestIsolationDiagnostics ?? "")
+					#endif
 					
 					Button(L10n.t("暂不同意", "Not Now")) { showDeclined = true }
 						.font(.system(size: 15))

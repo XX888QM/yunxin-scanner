@@ -29,10 +29,10 @@ struct PageScan: View {
 			}
 		}
 		.onAppear {
-			CameraScanViewModel.shared.present(.create(AppState.shared.pendingCategory))
+			CameraScanViewModel.shared.present(.create(AppState.shared.pendingCategory, packageOperation: nil, onSaved: nil, onCancelled: nil))
 		}
 		.onChange(of: navigationManager.scanRequestID) { _ in
-			CameraScanViewModel.shared.present(.create(AppState.shared.pendingCategory))
+			CameraScanViewModel.shared.present(.create(AppState.shared.pendingCategory, packageOperation: nil, onSaved: nil, onCancelled: nil))
 		}
 	}
 }

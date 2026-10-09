@@ -6,6 +6,7 @@
 import AVFoundation
 import CoreData
 import CoreImage
+import CryptoKit
 import Foundation
 import LocalAuthentication
 import PDFKit
@@ -55,7 +56,7 @@ enum ScanCategory: String, CaseIterable, Identifiable {
 	}
 }
 
-enum ScanExportQuality: String, CaseIterable, Identifiable {
+enum ScanExportQuality: String, CaseIterable, Identifiable, Codable, Sendable {
 	case compact
 	case standard
 	case sharp
@@ -87,7 +88,7 @@ enum ScanExportQuality: String, CaseIterable, Identifiable {
 	}
 }
 
-enum ScanExportFilter: String, CaseIterable, Identifiable {
+enum ScanExportFilter: String, CaseIterable, Identifiable, Codable, Sendable {
 	case color
 	case gray
 	case mono
@@ -103,7 +104,7 @@ enum ScanExportFilter: String, CaseIterable, Identifiable {
 	}
 }
 
-enum ScanExportPaper: String, CaseIterable, Identifiable {
+enum ScanExportPaper: String, CaseIterable, Identifiable, Codable, Sendable {
 	case original
 	case a4
 	
@@ -117,7 +118,7 @@ enum ScanExportPaper: String, CaseIterable, Identifiable {
 	}
 }
 
-struct ScanExportOptions {
+struct ScanExportOptions: Codable, Equatable, Sendable {
 	var quality: ScanExportQuality = .standard
 	var filter: ScanExportFilter = .color
 	var paper: ScanExportPaper = .original
@@ -131,6 +132,8 @@ enum ScanUserError: Identifiable {
 	case cameraFailed(String)
 	case saveFailed
 	case importFailed
+	case importPaused(Int)
+	case taskRecoveryFailed(String)
 	case emptyResult
 	case unlockFailed
 	case photosDenied
@@ -145,6 +148,8 @@ enum ScanUserError: Identifiable {
 		case .cameraFailed: return L10n.t("扫描失败", "Scan failed")
 		case .saveFailed: return L10n.t("保存失败", "Couldn’t save")
 		case .importFailed: return L10n.t("导入失败", "Import failed")
+		case .importPaused: return L10n.t("导入已暂停", "Import paused")
+		case .taskRecoveryFailed: return L10n.t("无法恢复任务", "Couldn’t recover task")
 		case .emptyResult: return L10n.t("没有可用的页面", "No pages to save")
 		case .unlockFailed: return L10n.t("未能解锁", "Couldn’t unlock")
 		case .photosDenied: return L10n.t("需要相册权限", "Photos access needed")
@@ -166,6 +171,9 @@ enum ScanUserError: Identifiable {
 			return L10n.t("文件没能写进资料库，请再试一次。", "The scan couldn’t be saved. Try again.")
 		case .importFailed:
 			return L10n.t("选中的照片或 PDF 无法打开。", "The selected photo or PDF couldn’t be opened.")
+		case .importPaused(let saved):
+			return L10n.t("导入已暂停，已保存 \(saved) 页；重新打开扫描入口后可继续。", "Import paused with \(saved) pages saved. Reopen the scan entry to continue.")
+		case .taskRecoveryFailed(let reason): return reason
 		case .emptyResult:
 			return L10n.t("这次没有生成页面。", "Nothing was captured this time.")
 		case .unlockFailed:
@@ -179,8 +187,8 @@ enum ScanUserError: Identifiable {
 			)
 		case .partialImport(let count):
 			return L10n.t(
-				"有 \(count) 张没能导入，可能还没从 iCloud 下载完，或格式不支持。其余已经导入。",
-				"\(count) item(s) couldn’t be imported — they may still be downloading from iCloud or use an unsupported format. The rest were imported."
+				"有 \(count) 项来源或页面未能导入，可能尚未下载完成、无法读取或超过页数限制。其余内容已导入。",
+				"\(count) source(s) or page(s) were not imported because they may still be downloading, unreadable, or over the page limit. The rest were imported."
 			)
 		}
 	}
@@ -212,11 +220,49 @@ enum ScanDateFormat {
 }
 
 enum ScanSave {
+	enum SaveError: Error { case notDurableStore }
+	enum Outcome { case saved, unchanged }
+	static let didPersistNotification = Notification.Name("ScanSave.didPersist")
+	static let didFailNotification = Notification.Name("ScanSave.didFail")
+	static let coordinatorUserInfoKey = "coordinator"
+
+	static func persist(_ context: NSManagedObjectContext) throws -> Outcome {
+		var result: Result<Outcome, Error>!
+		context.performAndWait {
+			do {
+				result = .success(try persistOnCurrentQueue(context))
+			} catch {
+				result = .failure(error)
+			}
+		}
+		return try result.get()
+	}
+
+	static func requireDurable(_ context: NSManagedObjectContext) throws {
+		guard PersistenceController.canDurablySave(context) else {
+			if let coordinator = context.persistentStoreCoordinator { NotificationCenter.default.post(name: didFailNotification, object: coordinator) }
+			throw SaveError.notDurableStore
+		}
+	}
+
+	static func persistOnCurrentQueue(_ context: NSManagedObjectContext) throws -> Outcome {
+		try requireDurable(context)
+		guard context.hasChanges else { return .unchanged }
+		do { try context.save() }
+		catch {
+			if let coordinator = context.persistentStoreCoordinator { NotificationCenter.default.post(name: didFailNotification, object: coordinator) }
+			throw error
+		}
+		if let coordinator = context.persistentStoreCoordinator {
+			NotificationCenter.default.post(name: didPersistNotification, object: coordinator, userInfo: [coordinatorUserInfoKey: ObjectIdentifier(coordinator)])
+		}
+		return .saved
+	}
+
 	@discardableResult
 	static func context(_ context: NSManagedObjectContext) -> Bool {
-		guard context.hasChanges else { return true }
 		do {
-			try context.save()
+			_ = try persist(context)
 			return true
 		} catch {
 			print("ScanSave failed: \(error)")
@@ -232,8 +278,10 @@ enum ScanLockGate {
 	private static var authenticating = false
 	private static var didAutoPromptThisLock = false
 	private static var ignoreSceneLockUntil: Date?
+	private static var lockGeneration = 0
 	
 	static var isAuthenticating: Bool { authenticating }
+	static var generation: Int { lockGeneration }
 	
 	static var shouldIgnoreSceneLock: Bool {
 		if authenticating { return true }
@@ -251,16 +299,23 @@ enum ScanLockGate {
 	}
 	
 	static func finishUnlock(success: Bool) {
+		_ = finishUnlock(success: success, expectedGeneration: lockGeneration)
+	}
+
+	static func finishUnlock(success: Bool, expectedGeneration: Int) -> Bool {
 		authenticating = false
+		guard expectedGeneration == lockGeneration else { return false }
 		if success {
 			// 验证框收起时 App 仍会短暂 inactive，这段时间不能重新上锁。
 			ignoreSceneLockUntil = Date().addingTimeInterval(1.2)
 		}
+		return true
 	}
 	
 	/// 用户真正离开 App 后调用，下次回前台才能再自动弹一次。
 	static func markLocked() {
 		didAutoPromptThisLock = false
+		lockGeneration += 1
 	}
 	
 	#if DEBUG
@@ -296,17 +351,21 @@ enum ScanAuth {
 		#if WIDGET
 		completion(false)
 		#else
-		guard ScanLockGate.beginUnlock(automatic: automatic) else { return }
+		guard ScanLockGate.beginUnlock(automatic: automatic) else {
+			DispatchQueue.main.async { completion(false) }
+			return
+		}
+		let requestGeneration = ScanLockGate.generation
 		let context = LAContext()
 		guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: nil) else {
-			ScanLockGate.finishUnlock(success: false)
+		_ = ScanLockGate.finishUnlock(success: false, expectedGeneration: requestGeneration)
 			DispatchQueue.main.async { completion(false) }
 			return
 		}
 		context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { success, _ in
 			DispatchQueue.main.async {
-				ScanLockGate.finishUnlock(success: success)
-				completion(success)
+				let accepted = ScanLockGate.finishUnlock(success: success, expectedGeneration: requestGeneration)
+				completion(success && accepted)
 			}
 		}
 		#endif
@@ -352,10 +411,67 @@ enum ScanAuth {
 	}
 }
 
+struct ScanOCRPageProgress: Equatable {
+	var processed: Int
+	var committed: Int
+	let total: Int
+}
+
 final class OcrQueue: ObservableObject {
 	static let shared = OcrQueue()
-	
+	private let container: NSPersistentContainer
+	#if !WIDGET
+	private let taskStore: ScanTaskStore
+	#endif
+
+	#if !WIDGET
+	init(container: NSPersistentContainer = PersistenceController.shared.container, taskStore: ScanTaskStore = ScanTaskStore()) {
+		self.container = container
+		self.taskStore = taskStore
+	}
+	#else
+	init(container: NSPersistentContainer = PersistenceController.shared.container) { self.container = container }
+	#endif
+
 	@Published var progress: [NSManagedObjectID: Double] = [:]
+	@Published private(set) var pageProgress: [NSManagedObjectID: ScanOCRPageProgress] = [:]
+	#if !WIDGET
+	private struct Snapshot {
+		let imageData: Data
+		let imageRevision: Int32
+		let contentRevision: Int32
+	}
+	private struct RunToken: Equatable {
+		let id: UUID
+		let sessionID: UUID
+		let taskIDs: Set<UUID>
+	}
+	private struct QueueRequest {
+		let pageIDs: [NSManagedObjectID]
+		let completedPageIDs: Set<NSManagedObjectID>
+		let setTitle: Bool
+		let access: OCRAccessSnapshot
+		let confirmedContentRevisions: [NSManagedObjectID: Int32]
+		let taskIDs: [UUID]
+
+		init(pageIDs: [NSManagedObjectID], completedPageIDs: Set<NSManagedObjectID> = [], setTitle: Bool, access: OCRAccessSnapshot, confirmedContentRevisions: [NSManagedObjectID: Int32] = [:], taskIDs: [UUID] = []) {
+			self.pageIDs = pageIDs
+			self.completedPageIDs = completedPageIDs.subtracting(confirmedContentRevisions.keys)
+			self.setTitle = setTitle
+			self.access = access
+			self.confirmedContentRevisions = confirmedContentRevisions
+			self.taskIDs = taskIDs
+		}
+	}
+	private let tokenLock = NSLock()
+	private var tokens: [NSManagedObjectID: RunToken] = [:]
+	private var pendingRuns: [NSManagedObjectID: QueueRequest] = [:]
+	#if DEBUG
+	var recognizeForTesting: ((Data) throws -> [ScanOCRValue])?
+	var runDidFinishForTesting: (() -> Void)?
+	var afterPageCommitBeforeCheckpointForTesting: (() -> Void)?
+	#endif
+	#endif
 	
 	func isRunning(_ scan: Scan) -> Bool {
 		progress[scan.objectID] != nil
@@ -365,116 +481,388 @@ final class OcrQueue: ObservableObject {
 		progress[scan.objectID] ?? 0
 	}
 	
-	func enqueue(_ scan: Scan, setTitleFromFirstPage: Bool = false) {
-		let objectID = scan.objectID
-		let run: () -> Void = {
-			guard self.progress[objectID] == nil else { return }
-			self.progress[objectID] = 0.02
-			let background = PersistenceController.shared.container.newBackgroundContext()
-			background.mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
-			background.perform {
-				guard let local = try? background.existingObject(with: objectID) as? Scan else {
-					DispatchQueue.main.async { self.progress[objectID] = nil }
-					return
-				}
-				let pages = local.capturesArray
-				let total = max(pages.count, 1)
-				for (index, capture) in pages.enumerated() {
-					autoreleasepool {
-						if capture.recognizedItemsArray.isEmpty {
-							Self.recognize(capture: capture, setScanTitle: setTitleFromFirstPage && index == 0)
-						}
-						// 每页存一次，中途被系统回收也不会把已识别的几十页全丢掉。
-						ScanSave.context(background)
-						// 放掉这一页的大图，几十页时否则会把 imageData 全堆在内存里。
-						background.refresh(capture, mergeChanges: false)
-					}
-					DispatchQueue.main.async {
-						self.progress[objectID] = Double(index + 1) / Double(total)
-					}
-				}
-				if local.scanCategory == .receipt {
-					ReceiptParser.apply(to: local)
-				}
-				ScanSave.context(background)
-				DispatchQueue.main.async {
-					self.progress[objectID] = nil
-					NotificationCenter.default.post(name: .scanOcrDidFinish, object: objectID)
-				}
-			}
-		}
-		if Thread.isMainThread {
-			run()
-		} else {
-			DispatchQueue.main.async(execute: run)
-		}
+	#if !WIDGET
+	@MainActor func enqueue(_ scan: Scan, setTitleFromFirstPage: Bool = false, access: ScanAccessSession? = nil, grant: ScanAccessGrant? = nil) {
+		guard let snapshot = try? (access ?? .shared).ocrAccess(for: scan, grant: grant) else { return }
+		let pages = scan.capturesArray
+		let pageIDs = pages.map(\.objectID)
+		guard let taskID = Self.createOCRCheckpoint(for: scan, pages: pages, store: taskStore) else { AppState.shared.presentError(.saveFailed); return }
+		start(QueueRequest(pageIDs: pageIDs, setTitle: setTitleFromFirstPage, access: snapshot, taskIDs: [taskID]))
 	}
-	
-	func enqueue(capture: ScanCapture) {
-		guard let scan = capture.parent else { return }
-		let captureID = capture.objectID
-		let scanID = scan.objectID
-		DispatchQueue.main.async { self.progress[scanID] = 0.15 }
-		let background = PersistenceController.shared.container.newBackgroundContext()
-		background.mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
-		background.perform {
-			if let local = try? background.existingObject(with: captureID) as? ScanCapture {
-				Self.clearItems(on: local)
-				Self.recognize(capture: local, setScanTitle: false)
-				if let parent = local.parent, parent.scanCategory == .receipt {
-					ReceiptParser.apply(to: parent)
-				}
-				ScanSave.context(background)
+
+	@MainActor func resume(_ checkpoint: ScanTaskCheckpoint, for scan: Scan, access: ScanAccessSession, grant: ScanAccessGrant) -> Bool {
+		guard checkpoint.kind == .ocr, checkpoint.requiresFreshOCRConfirmation != true, checkpoint.destinationScanID == scan.id,
+			let snapshot = try? access.ocrAccess(for: scan, grant: grant) else { return false }
+		var checkpoint = checkpoint
+		if let pending = checkpoint.pendingOCRCommit {
+			guard let page = scan.capturesArray.first(where: { $0.id == pending.pageID }),
+				page.imageRevision == pending.expectedImageRevision else { return false }
+			if page.contentRevision == pending.expectedContentRevision {
+				// The intent was durable but the database transaction did not commit; safely retry OCR.
+			} else {
+				guard pending.expectedContentRevision < Int32.max,
+					page.contentRevision == pending.expectedContentRevision + 1,
+					page.ocrRevision == pending.expectedImageRevision,
+					Self.ocrDigest(page.currentOCRItems.map { ScanOCRValue(order: $0.order, text: $0.transcript ?? "", originalText: $0.transcript ?? "", box: CGRect(x: $0.boxX, y: $0.boxY, width: $0.boxWidth, height: $0.boxHeight)) }) == pending.resultDigest else { return false }
+				checkpoint.completedPageIDs.insert(pending.pageID)
+				checkpoint.expectedContentRevisions[pending.pageID] = page.contentRevision
+				checkpoint.expectedImageRevisions?[pending.pageID] = page.imageRevision
 			}
-			DispatchQueue.main.async {
+			checkpoint.pendingOCRCommit = nil
+		}
+		let references = checkpoint.orderedPageReferences
+		guard !references.isEmpty, references.allSatisfy({ $0.scanID == scan.id }),
+			checkpoint.completedPageIDs.isSubset(of: Set(references.map(\.pageID))) else { return false }
+		var pageIDs: [NSManagedObjectID] = []
+		var completedPageIDs = Set<NSManagedObjectID>()
+		for reference in references {
+			guard let page = scan.capturesArray.first(where: { $0.id == reference.pageID }),
+				page.contentRevision == checkpoint.expectedContentRevisions[reference.pageID] else { return false }
+			pageIDs.append(page.objectID)
+			if checkpoint.completedPageIDs.contains(reference.pageID) { completedPageIDs.insert(page.objectID) }
+		}
+		var resumed = checkpoint
+		resumed.state = .running
+		do { try taskStore.save(resumed) }
+		catch { AppState.shared.presentError(.saveFailed); return false }
+		start(QueueRequest(pageIDs: pageIDs, completedPageIDs: completedPageIDs, setTitle: false, access: snapshot, taskIDs: [checkpoint.id]))
+		return true
+	}
+
+	@MainActor func enqueue(capture: ScanCapture, access: ScanAccessSession? = nil, grant: ScanAccessGrant? = nil) {
+		guard let scan = capture.parent else { return }
+		guard let snapshot = try? (access ?? .shared).ocrAccess(for: scan, grant: grant) else { return }
+		guard let taskID = Self.createOCRCheckpoint(for: scan, pages: [capture], store: taskStore) else { AppState.shared.presentError(.saveFailed); return }
+		start(QueueRequest(pageIDs: [capture.objectID], setTitle: false, access: snapshot, taskIDs: [taskID]))
+	}
+
+	@MainActor func enqueueConfirmedReRecognition(
+		capture: ScanCapture,
+		confirmedContentRevision: Int32,
+		access: ScanAccessSession,
+		grant: ScanAccessGrant
+	) -> Bool {
+		guard let scan = capture.parent,
+		      capture.contentRevision == confirmedContentRevision,
+		      let snapshot = try? access.ocrAccess(for: scan, grant: grant) else { return false }
+		guard let taskID = Self.createReRecognitionCheckpoint(for: scan, page: capture, store: taskStore) else { AppState.shared.presentError(.saveFailed); return false }
+		start(QueueRequest(pageIDs: [capture.objectID], setTitle: false, access: snapshot, confirmedContentRevisions: [capture.objectID: confirmedContentRevision], taskIDs: [taskID]))
+		return true
+	}
+
+	@MainActor func cancel(scanID: NSManagedObjectID) {
+		tokenLock.lock(); let token = tokens[scanID]; tokens[scanID] = nil; tokenLock.unlock()
+		for taskID in token?.taskIDs ?? [] { try? taskStore.update(taskID) { $0.state = .paused } }
+		if let pending = pendingRuns.removeValue(forKey: scanID) {
+			for taskID in pending.taskIDs { try? taskStore.update(taskID) { $0.state = .paused } }
+		}
+		progress[scanID] = nil
+		pageProgress[scanID] = nil
+	}
+
+	@MainActor func cancel(sessionID: UUID) {
+		tokenLock.lock()
+		let matching = tokens.filter { $0.value.sessionID == sessionID }
+		let ids = matching.map(\.key)
+		for id in ids { tokens[id] = nil }
+		tokenLock.unlock()
+		for token in matching.values { for taskID in token.taskIDs { try? taskStore.update(taskID) { $0.state = .paused } } }
+		for (id, request) in pendingRuns where request.access.sessionID == sessionID {
+			pendingRuns[id] = nil
+			progress[id] = nil
+			for taskID in request.taskIDs { try? taskStore.update(taskID) { $0.state = .paused } }
+		}
+		for id in ids { progress[id] = nil }
+	}
+
+	@MainActor func resume(_ scan: Scan, access: ScanAccessSession? = nil, grant: ScanAccessGrant? = nil) {
+		cancel(scanID: scan.objectID)
+		enqueue(scan, access: access, grant: grant)
+	}
+
+	@MainActor private func start(_ request: QueueRequest) {
+		let scanID = request.access.scanObjectID
+		let run: () -> Void = {
+			guard self.progress[scanID] == nil else {
+				if let existing = self.pendingRuns[scanID] {
+					let pageIDs = existing.pageIDs + request.pageIDs.filter { !existing.pageIDs.contains($0) }
+					var confirmed = existing.confirmedContentRevisions
+					for pageID in request.pageIDs {
+						confirmed[pageID] = request.confirmedContentRevisions[pageID]
+					}
+					let taskIDs = Array(Set(existing.taskIDs + request.taskIDs))
+					self.pendingRuns[scanID] = QueueRequest(pageIDs: pageIDs, completedPageIDs: existing.completedPageIDs.union(request.completedPageIDs), setTitle: existing.setTitle || request.setTitle, access: request.access, confirmedContentRevisions: confirmed, taskIDs: taskIDs)
+				} else {
+					self.pendingRuns[scanID] = request
+				}
+				return
+		}
+		let token = RunToken(id: UUID(), sessionID: request.access.sessionID, taskIDs: Set(request.taskIDs))
+			self.tokenLock.lock(); self.tokens[scanID] = token; self.tokenLock.unlock()
+			let initialCount = request.completedPageIDs.count
+			let initialProgress = ScanOCRPageProgress(processed: initialCount, committed: initialCount, total: request.pageIDs.count)
+			self.progress[scanID] = request.pageIDs.isEmpty ? 0 : Double(initialCount) / Double(request.pageIDs.count)
+			self.pageProgress[scanID] = initialProgress
+			let background = self.container.newBackgroundContext()
+			background.perform {
+				#if DEBUG
+				defer { self.runDidFinishForTesting?() }
+				#endif
+				let total = max(request.pageIDs.count, 1)
+				var processed = initialCount
+				var committed = initialCount
+				do {
+					for (index, pageID) in request.pageIDs.enumerated() {
+						guard self.isCurrent(token, for: scanID) else { return }
+						if request.completedPageIDs.contains(pageID) { continue }
+						processed += 1
+						let confirmedRevision = request.confirmedContentRevisions[pageID]
+						guard let snapshot = try Self.snapshot(pageID, in: background, confirmedContentRevision: confirmedRevision) else {
+							let progressSnapshot = ScanOCRPageProgress(processed: processed, committed: committed, total: request.pageIDs.count)
+							DispatchQueue.main.async {
+								guard self.isCurrent(token, for: scanID) else { return }
+								self.pageProgress[scanID] = progressSnapshot
+								self.progress[scanID] = Double(progressSnapshot.processed) / Double(total)
+							}
+							continue
+						}
+						#if DEBUG && targetEnvironment(simulator) && !WIDGET
+						guard ScannerOCRRevisionRaceGate.shared.waitForRelease() else {
+							throw NSError(domain: "com.yunxin.scanner.ui-test-fixture", code: 4, userInfo: [NSLocalizedDescriptionKey: "OCR revision race fixture timed out before release"])
+						}
+						#endif
+						let values = try self.recognizeForRun(snapshot.imageData)
+						guard self.isCurrent(token, for: scanID) else { return }
+						let processedSnapshot = ScanOCRPageProgress(processed: processed, committed: committed, total: request.pageIDs.count)
+						DispatchQueue.main.async {
+							guard self.isCurrent(token, for: scanID) else { return }
+							self.pageProgress[scanID] = processedSnapshot
+							self.progress[scanID] = Double(processedSnapshot.processed) / Double(total)
+						}
+						let pageUUID = try Self.pageUUID(pageID, in: background)
+						let digest = Self.ocrDigest(values)
+						for taskID in request.taskIDs {
+							try self.taskStore.update(taskID) { task in
+								guard task.orderedPageReferences.contains(where: { $0.pageID == pageUUID }) else { return }
+								guard task.expectedContentRevisions[pageUUID] == snapshot.contentRevision,
+									(task.expectedImageRevisions ?? [:])[pageUUID] == snapshot.imageRevision else { return }
+								task.pendingOCRCommit = ScanOCRCommitIntent(pageID: pageUUID, expectedContentRevision: snapshot.contentRevision, expectedImageRevision: snapshot.imageRevision, resultDigest: digest)
+							}
+						}
+						do {
+							try Self.commit(
+								values,
+								to: pageID,
+								expectedImageRevision: snapshot.imageRevision,
+								expectedContentRevision: snapshot.contentRevision,
+								coordinator: background.persistentStoreCoordinator!,
+								mergingInto: [background, self.container.viewContext],
+								setTitleFromFirstPage: request.setTitle && index == 0,
+								access: request.access,
+								allowSameImageCorrectionReplacement: confirmedRevision != nil,
+								confirmedContentRevision: confirmedRevision,
+								save: { try self.saveIfCurrent($0, scanID: scanID, token: token) }
+							)
+							guard let capture = try? background.existingObject(with: pageID) as? ScanCapture,
+								capture.id == pageUUID,
+								capture.contentRevision == snapshot.contentRevision + 1,
+								capture.imageRevision == snapshot.imageRevision else { throw ScanTaskError.editedPage }
+							committed += 1
+							let committedSnapshot = ScanOCRPageProgress(processed: processed, committed: committed, total: request.pageIDs.count)
+							DispatchQueue.main.async {
+								guard self.isCurrent(token, for: scanID) else { return }
+								self.pageProgress[scanID] = committedSnapshot
+								self.progress[scanID] = Double(committedSnapshot.processed) / Double(total)
+							}
+							#if DEBUG
+							self.afterPageCommitBeforeCheckpointForTesting?()
+							#endif
+							for taskID in request.taskIDs {
+								try self.taskStore.update(taskID) { task in
+									guard task.pendingOCRCommit?.pageID == pageUUID,
+									task.pendingOCRCommit?.resultDigest == digest else { return }
+									task.completedPageIDs.insert(pageUUID)
+									task.expectedContentRevisions[pageUUID] = capture.contentRevision
+									task.expectedImageRevisions?[pageUUID] = capture.imageRevision
+									task.pendingOCRCommit = nil
+								}
+							}
+						} catch ScanPageEditError.stale {
+							if confirmedRevision != nil { throw ScanPageEditError.stale }
+							continue
+						}
+					}
+					let finalProgress = ScanOCRPageProgress(processed: processed, committed: committed, total: request.pageIDs.count)
+					self.finish(scanID: scanID, token: token, error: nil, pageProgress: finalProgress)
+				} catch {
+					let finalProgress = ScanOCRPageProgress(processed: processed, committed: committed, total: request.pageIDs.count)
+					self.finish(scanID: scanID, token: token, error: error, pageProgress: finalProgress)
+				}
+			}
+		}
+		run()
+	}
+
+	private func recognizeForRun(_ data: Data) throws -> [ScanOCRValue] {
+		#if DEBUG
+		if let recognizeForTesting { return try recognizeForTesting(data) }
+		#endif
+		return try Self.recognize(imageData: data)
+	}
+
+	private static func pageUUID(_ pageID: NSManagedObjectID, in context: NSManagedObjectContext) throws -> UUID {
+		guard let page = try context.existingObject(with: pageID) as? ScanCapture, let id = page.id else { throw ScanTaskError.editedPage }
+		return id
+	}
+
+	private static func ocrDigest(_ values: [ScanOCRValue]) -> String {
+		let canonical = values.sorted { $0.order < $1.order }.map { value in
+			"\(value.order)|\(value.text)|\(value.originalText)|\(value.box.origin.x)|\(value.box.origin.y)|\(value.box.width)|\(value.box.height)"
+		}.joined(separator: "\n")
+		return SHA256.hash(data: Data(canonical.utf8)).map { String(format: "%02x", $0) }.joined()
+	}
+
+	private func isCurrent(_ token: RunToken, for scanID: NSManagedObjectID) -> Bool {
+		tokenLock.lock(); defer { tokenLock.unlock() }
+		return tokens[scanID] == token
+	}
+
+	private func saveIfCurrent(_ context: NSManagedObjectContext, scanID: NSManagedObjectID, token: RunToken) throws {
+		tokenLock.lock(); defer { tokenLock.unlock() }
+		guard tokens[scanID] == token else { throw CancellationError() }
+		_ = try ScanSave.persistOnCurrentQueue(context)
+	}
+
+	private func finish(scanID: NSManagedObjectID, token: RunToken, error: Error?, pageProgress finalProgress: ScanOCRPageProgress) {
+		DispatchQueue.main.async {
+			guard self.isCurrent(token, for: scanID) else { return }
+			for taskID in token.taskIDs {
+				if error == nil { try? self.taskStore.remove(id: taskID) }
+				else { try? self.taskStore.update(taskID) { $0.state = error is CancellationError ? .paused : .failed } }
+			}
+			self.tokenLock.lock(); self.tokens[scanID] = nil; self.tokenLock.unlock()
+			if let pending = self.pendingRuns.removeValue(forKey: scanID) {
 				self.progress[scanID] = nil
+				self.pageProgress[scanID] = nil
+				self.start(pending)
+				return
+			}
+			self.progress[scanID] = nil
+			self.pageProgress[scanID] = finalProgress
+			if let error, !(error is CancellationError) {
+				AppState.shared.presentError(.cameraFailed(error.localizedDescription))
+			} else if error == nil {
 				NotificationCenter.default.post(name: .scanOcrDidFinish, object: scanID)
 			}
 		}
 	}
-	
-	private static func clearItems(on capture: ScanCapture) {
-		guard let context = capture.managedObjectContext else { return }
-		for item in capture.recognizedItemsArray {
-			context.delete(item)
-		}
+
+	@MainActor private static func createOCRCheckpoint(for scan: Scan, pages: [ScanCapture], store: ScanTaskStore) -> UUID? {
+		guard let scanID = scan.id, !pages.isEmpty,
+			let context = scan.managedObjectContext, PersistenceController.canDurablySave(context) else { return nil }
+		var checkpoint = ScanTaskCheckpoint(kind: .ocr, destinationScanID: scanID)
+		checkpoint.state = .running
+		checkpoint.orderedPageReferences = pages.compactMap { page in page.id.map { ScanPageReference(scanID: scanID, pageID: $0) } }
+		guard checkpoint.orderedPageReferences.count == pages.count else { return nil }
+		checkpoint.expectedContentRevisions = Dictionary(uniqueKeysWithValues: pages.compactMap { page in page.id.map { ($0, page.contentRevision) } })
+		checkpoint.expectedImageRevisions = Dictionary(uniqueKeysWithValues: pages.compactMap { page in page.id.map { ($0, page.imageRevision) } })
+		do { try store.save(checkpoint); return checkpoint.id }
+		catch { return nil }
 	}
-	
-	static func recognize(capture: ScanCapture, setScanTitle: Bool) {
-		guard let image = capture.image, let cgImage = image.cgImage else { return }
+
+	@MainActor private static func createReRecognitionCheckpoint(for scan: Scan, page: ScanCapture, store: ScanTaskStore) -> UUID? {
+		guard let scanID = scan.id, let pageID = page.id, let context = scan.managedObjectContext,
+			PersistenceController.canDurablySave(context) else { return nil }
+		var checkpoint = ScanTaskCheckpoint(kind: .ocr, destinationScanID: scanID)
+		checkpoint.orderedPageReferences = [ScanPageReference(scanID: scanID, pageID: pageID)]
+		checkpoint.expectedContentRevisions[pageID] = page.contentRevision
+		checkpoint.expectedImageRevisions = [pageID: page.imageRevision]
+		checkpoint.requiresFreshOCRConfirmation = true
+		checkpoint.state = .running
+		do { try store.save(checkpoint); return checkpoint.id }
+		catch { return nil }
+	}
+
+	private static func snapshot(_ pageID: NSManagedObjectID, in context: NSManagedObjectContext, confirmedContentRevision: Int32? = nil) throws -> Snapshot? {
+		guard let page = try? context.existingObject(with: pageID) as? ScanCapture,
+		      page.deletedAt == nil, let parent = page.parent, parent.deletedAt == nil else { return nil }
+		if let confirmedContentRevision {
+			guard page.contentRevision == confirmedContentRevision else { throw ScanPageEditError.stale }
+		} else if page.ocrRevision == page.imageRevision {
+			return nil
+		}
+		guard let imageData = page.imageData else { throw ScanPageEditError.invalidInput }
+		return Snapshot(imageData: imageData, imageRevision: page.imageRevision, contentRevision: page.contentRevision)
+	}
+
+	static func recognize(imageData: Data) throws -> [ScanOCRValue] {
+		guard let image = UIImage(data: imageData), let cgImage = image.cgImage else { throw ScanPageEditError.invalidInput }
 		let request = VNRecognizeTextRequest()
 		request.recognitionLevel = .accurate
 		request.usesLanguageCorrection = true
 		request.automaticallyDetectsLanguage = true
-		if #available(iOS 16.0, *) {
-			request.revision = VNRecognizeTextRequestRevision3
-		}
-		let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-		try? handler.perform([request])
-		let observations = request.results ?? []
-		guard let context = capture.managedObjectContext else { return }
-		for (index, observation) in observations.enumerated() {
-			guard let text = observation.topCandidates(1).first?.string, !text.isEmpty else { continue }
-			let item = ScanRecognizedItem(context: context)
-			item.id = UUID()
-			item.timestamp = Date()
-			item.order = Int32(index)
-			item.transcript = text
-			// 记下这行字在页面上的位置（左下原点、0~1 归一化），
-			// 导出可搜索 PDF 和证件涂黑都要靠它。
-			let box = observation.boundingBox
-			item.boxX = box.origin.x
-			item.boxY = box.origin.y
-			item.boxWidth = box.width
-			item.boxHeight = box.height
-			capture.addToRecognizedItems(item)
-		}
-		if setScanTitle, let scan = capture.parent {
-			if let title = capture.recognizedItemsArray.first?.transcript?.whitespaceCondensed().truncate(to: 50), !title.isEmpty {
-				scan.title = title
-			}
+		if #available(iOS 16.0, *) { request.revision = VNRecognizeTextRequestRevision3 }
+		try VNImageRequestHandler(cgImage: cgImage, options: [:]).perform([request])
+		return (request.results ?? []).enumerated().compactMap { index, observation in
+			guard let text = observation.topCandidates(1).first?.string, !text.isEmpty else { return nil }
+			return ScanOCRValue(order: Int32(index), text: text, box: observation.boundingBox)
 		}
 	}
+	#else
+	func enqueue(_ scan: Scan, setTitleFromFirstPage: Bool = false) {}
+	func enqueue(capture: ScanCapture) {}
+	func cancel(scanID: NSManagedObjectID) {}
+	func resume(_ scan: Scan) {}
+	#endif
+
+	#if !WIDGET
+	static func commit(
+		_ values: [ScanOCRValue],
+		to pageID: NSManagedObjectID,
+		expectedImageRevision: Int32,
+		expectedContentRevision: Int32,
+		coordinator: NSPersistentStoreCoordinator,
+		mergingInto contexts: [NSManagedObjectContext],
+		setTitleFromFirstPage: Bool = false,
+		access: OCRAccessSnapshot,
+		allowSameImageCorrectionReplacement: Bool = false,
+		confirmedContentRevision: Int32? = nil,
+		save: @escaping (NSManagedObjectContext) throws -> Void
+	) throws {
+		do {
+		try ScanPageTransaction.perform(coordinator: coordinator, mergingInto: contexts, save: save) { context in
+			guard !allowSameImageCorrectionReplacement || confirmedContentRevision == expectedContentRevision else { throw ScanPageEditError.stale }
+			guard let page = try? context.existingObject(with: pageID) as? ScanCapture,
+			      page.deletedAt == nil, let scan = page.parent, scan.deletedAt == nil,
+			      scan.objectID == access.scanObjectID, scan.id == access.scanID, scan.locked == access.locked,
+			      page.imageRevision == expectedImageRevision,
+			      page.contentRevision == expectedContentRevision,
+			      confirmedContentRevision == nil || page.contentRevision == confirmedContentRevision,
+			      page.contentRevision < Int32.max else { throw ScanPageEditError.stale }
+			guard allowSameImageCorrectionReplacement || page.ocrRevision != expectedImageRevision || !page.recognizedItemsArray.contains(where: { $0.correctedText != nil || $0.isSuppressed }) else {
+				throw ScanPageEditError.stale
+			}
+			for oldItem in page.recognizedItemsArray { context.delete(oldItem) }
+			for value in values {
+				let item = try ScanPageTransaction.insert(ScanRecognizedItem.self, into: context)
+				item.id = UUID(); item.timestamp = Date(); item.order = value.order; item.transcript = value.text
+				item.boxX = value.box.minX; item.boxY = value.box.minY; item.boxWidth = value.box.width; item.boxHeight = value.box.height
+				page.addToRecognizedItems(item)
+			}
+			page.ocrRevision = expectedImageRevision
+			page.contentRevision += 1
+			if setTitleFromFirstPage, let text = values.first?.text.whitespaceCondensed().truncate(to: 50), !text.isEmpty,
+			   (scan.title == nil || scan.title?.hasPrefix(L10n.t("扫描于 ", "Scanned ")) == true) {
+				scan.title = text
+			}
+			if scan.scanCategory == .receipt { ReceiptParser.apply(to: scan) }
+			scan.lastUpdate = Date()
+		}
+		} catch let error as NSError where error.code == NSManagedObjectMergeError || error.code == NSPersistentStoreSaveConflictsError {
+			throw ScanPageEditError.stale
+		}
+	}
+	#endif
 }
 
 extension Notification.Name {
@@ -482,17 +870,29 @@ extension Notification.Name {
 }
 
 enum ReceiptParser {
-	static func apply(to scan: Scan) {
-		let lines = scan.capturesArray.flatMap { $0.recognizedItemsArray.compactMap(\.transcript) }
+	struct Suggestions {
+		let merchant: String?
+		let amountText: String?
+		let date: Date?
+	}
+
+	static func suggestions(for scan: Scan) -> Suggestions {
+		let lines = scan.capturesArray.flatMap { $0.currentOCRItems.compactMap(\.effectiveText) }
 		let joined = lines.joined(separator: "\n")
-		if let amount = firstAmount(in: joined) {
+		return Suggestions(merchant: firstMerchant(in: lines), amountText: firstAmount(in: joined), date: firstDate(in: joined))
+	}
+
+	static func apply(to scan: Scan) {
+		let suggestions = suggestions(for: scan)
+		guard scan.receiptConfirmedAt == nil else { return }
+		if let amount = suggestions.amountText {
 			scan.amountText = amount
 		}
-		if let date = firstDate(in: joined) {
+		if let date = suggestions.date {
 			scan.receiptDate = date
 		}
 		if scan.merchant == nil || scan.merchant?.isEmpty == true {
-			scan.merchant = firstMerchant(in: lines)
+			scan.merchant = suggestions.merchant
 		}
 	}
 	
@@ -564,7 +964,7 @@ enum ReceiptParser {
 }
 
 enum ScanImport {
-	static func images(_ images: [UIImage], category: ScanCategory = .office) -> Scan? {
+	@MainActor static func images(_ images: [UIImage], category: ScanCategory = .office) -> Scan? {
 		guard !images.isEmpty else {
 			AppState.shared.presentError(.emptyResult)
 			return nil
@@ -581,7 +981,7 @@ enum ScanImport {
 		return scan
 	}
 	
-	static func pdf(at url: URL) -> Scan? {
+	@MainActor static func pdf(at url: URL) -> Scan? {
 		guard url.startAccessingSecurityScopedResource() else {
 			return images(pdfImages(at: url))
 		}
@@ -601,17 +1001,42 @@ enum ScanImport {
 		scan.lastUpdate = Date()
 	}
 	
-	static func replace(_ capture: ScanCapture, with image: UIImage) {
-		capture.createImage(fullSizedImage: image)
-		capture.createThumbnail(fullSizedImage: image)
-		capture.timestamp = Date()
-		if let context = capture.managedObjectContext {
-			for item in capture.recognizedItemsArray {
-				context.delete(item)
-			}
+	#if !WIDGET
+	@MainActor
+	static func replace(
+		_ capture: ScanCapture,
+		with image: UIImage,
+		grant: ScanAccessGrant,
+		access: ScanAccessSession,
+		expectedContentRevision: Int32? = nil
+	) throws {
+		guard let scan = capture.parent,
+			  let sourceContext = capture.managedObjectContext,
+			  !capture.objectID.isTemporaryID,
+			  let coordinator = sourceContext.persistentStoreCoordinator,
+			  let fullData = image.resizeToWidth(min(2400, image.size.width)).jpegData(compressionQuality: 0.75),
+			  let thumbnailData = image.resizeToWidth(min(360, image.size.width)).jpegData(compressionQuality: 0.75) else {
+			throw ScanPageEditError.invalidInput
 		}
-		capture.parent?.lastUpdate = Date()
+		try access.validate(grant, scans: [scan])
+		try ScanPageTransaction.validateNoPendingPageEdits([capture])
+		try ScanPageTransaction.perform(coordinator: coordinator, mergingInto: [sourceContext]) { context in
+			guard let page = try? context.existingObject(with: capture.objectID) as? ScanCapture,
+			      page.deletedAt == nil,
+			      let localScan = page.parent,
+			      localScan.deletedAt == nil else { throw ScanPageEditError.missingPage }
+			guard page.contentRevision == (expectedContentRevision ?? capture.contentRevision) else { throw ScanPageEditError.stale }
+			guard page.imageRevision < Int32.max, page.contentRevision < Int32.max else { throw ScanPageEditError.overflow }
+			page.imageData = fullData
+			page.thumbnailData = thumbnailData
+			page.timestamp = Date()
+			page.rotationQuarterTurns = 0
+			page.imageRevision += 1
+			page.contentRevision += 1
+			localScan.lastUpdate = Date()
+		}
 	}
+	#endif
 	
 	static let pdfPageLimit = 40
 	
@@ -634,6 +1059,7 @@ enum ScanImport {
 	static func files(
 		_ urls: [URL],
 		in context: NSManagedObjectContext,
+		category: ScanCategory = .office,
 		maxPDFPages: Int = pdfPageLimit
 	) -> (scanID: NSManagedObjectID?, importedPages: Int, droppedItems: Int) {
 		var scanID: NSManagedObjectID?
@@ -642,7 +1068,7 @@ enum ScanImport {
 		context.performAndWait {
 			let scan = Scan(context: context)
 			scan.createDefaults()
-			scan.scanCategory = .office
+			scan.scanCategory = category
 			for url in urls {
 				if url.pathExtension.lowercased() == "pdf" {
 					guard let document = PDFDocument(url: url) else {
@@ -678,13 +1104,21 @@ enum ScanImport {
 		return (scanID, importedPages, droppedItems)
 	}
 
-	private static func image(from page: PDFPage) -> UIImage? {
+	static func image(from page: PDFPage) -> UIImage? {
 		let bounds = page.bounds(for: .mediaBox)
-		guard bounds.width > 1, bounds.height > 1 else { return nil }
+		guard bounds.origin.x.isFinite, bounds.origin.y.isFinite,
+			bounds.width.isFinite, bounds.height.isFinite,
+			bounds.width > 1, bounds.height > 1 else { return nil }
 		let maxSide: CGFloat = 2400
 		let scale = min(maxSide / max(bounds.width, bounds.height), 3)
 		let size = CGSize(width: bounds.width * scale, height: bounds.height * scale)
-		let renderer = UIGraphicsImageRenderer(size: size)
+		guard scale.isFinite, scale > 0, size.width.isFinite, size.height.isFinite,
+			size.width > 0, size.height > 0,
+			ceil(size.width) <= maxSide, ceil(size.height) <= maxSide else { return nil }
+		let format = UIGraphicsImageRendererFormat()
+		format.scale = 1
+		format.opaque = true
+		let renderer = UIGraphicsImageRenderer(size: size, format: format)
 		return renderer.image { ctx in
 			UIColor.white.set()
 			ctx.fill(CGRect(origin: .zero, size: size))
@@ -697,14 +1131,14 @@ enum ScanImport {
 
 enum ScanFolderStore {
 	static func bookmarkData() -> Data? {
-		UserDefaults.standard.data(forKey: "exportFolderBookmark")
+		ScannerSettingsDefaults.store.data(forKey: "exportFolderBookmark")
 	}
 	
 	static func saveBookmark(from url: URL) {
 		let accessed = url.startAccessingSecurityScopedResource()
 		defer { if accessed { url.stopAccessingSecurityScopedResource() } }
 		if let data = try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
-			UserDefaults.standard.set(data, forKey: "exportFolderBookmark")
+			ScannerSettingsDefaults.store.set(data, forKey: "exportFolderBookmark")
 		}
 	}
 	
@@ -718,18 +1152,28 @@ enum ScanFolderStore {
 			let accessed = url.startAccessingSecurityScopedResource()
 			defer { if accessed { url.stopAccessingSecurityScopedResource() } }
 			if let fresh = try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
-				UserDefaults.standard.set(fresh, forKey: "exportFolderBookmark")
+				ScannerSettingsDefaults.store.set(fresh, forKey: "exportFolderBookmark")
 			}
 		}
 		return url
 	}
 	
-	static func save(_ fileURL: URL) -> Bool {
+	static func existingDestinations(for files: [URL]) -> [URL]? {
+		guard let folder = resolvedURL(), folder.startAccessingSecurityScopedResource() else { return nil }
+		defer { folder.stopAccessingSecurityScopedResource() }
+		return files.compactMap { file in
+			let destination = folder.appendingPathComponent(file.lastPathComponent)
+			return FileManager.default.fileExists(atPath: destination.path) ? destination : nil
+		}
+	}
+
+	static func save(_ fileURL: URL, replacingExisting: Bool = false) -> Bool {
 		guard let folder = resolvedURL() else { return false }
 		guard folder.startAccessingSecurityScopedResource() else { return false }
 		defer { folder.stopAccessingSecurityScopedResource() }
 		let destination = folder.appendingPathComponent(fileURL.lastPathComponent)
 		do {
+			if FileManager.default.fileExists(atPath: destination.path), !replacingExisting { return false }
 			try replaceCopy(fileURL, at: destination)
 			return true
 		} catch {
@@ -738,11 +1182,12 @@ enum ScanFolderStore {
 		}
 	}
 
-	static func replaceCopy(_ source: URL, at destination: URL, fileManager: FileManager = .default) throws {
+	static func replaceCopy(_ source: URL, at destination: URL, fileManager: FileManager = .default, copy: ((URL, URL) throws -> Void)? = nil) throws {
 		let staging = destination.deletingLastPathComponent()
 			.appendingPathComponent(".\(UUID().uuidString)-\(destination.lastPathComponent).tmp")
 		do {
-			try fileManager.copyItem(at: source, to: staging)
+			if let copy { try copy(source, staging) }
+			else { try fileManager.copyItem(at: source, to: staging) }
 			if fileManager.fileExists(atPath: destination.path) {
 				_ = try fileManager.replaceItemAt(destination, withItemAt: staging)
 			} else {
@@ -756,18 +1201,23 @@ enum ScanFolderStore {
 }
 
 enum ScanPhotoLibrary {
-	static func save(_ images: [UIImage], completion: @escaping (Bool) -> Void) {
+	static func save(_ fileURLs: [URL], canCommit: @escaping () -> Bool, completion: @escaping (Bool) -> Void) {
 		#if WIDGET
 		completion(false)
 		#else
-		guard !images.isEmpty else {
+		guard !fileURLs.isEmpty else {
 			completion(false)
 			return
 		}
 		let write = {
+			guard PHPhotoLibrary.authorizationStatus(for: .addOnly) == .authorized || PHPhotoLibrary.authorizationStatus(for: .addOnly) == .limited,
+				canCommit(), fileURLs.allSatisfy({ FileManager.default.fileExists(atPath: $0.path) }) else {
+				completion(false)
+				return
+			}
 			PHPhotoLibrary.shared().performChanges({
-				for image in images {
-					PHAssetChangeRequest.creationRequestForAsset(from: image)
+				for url in fileURLs {
+					PHAssetCreationRequest.forAsset().addResource(with: .photo, fileURL: url, options: nil)
 				}
 			}) { ok, _ in
 				DispatchQueue.main.async { completion(ok) }
@@ -795,132 +1245,364 @@ enum ScanPhotoLibrary {
 	}
 }
 
+#if !WIDGET
 enum ScanCameraIntent {
-	case create(ScanCategory)
-	case append(Scan)
-	case replace(ScanCapture)
+	case create(ScanCategory, packageOperation: ScanPackageImportOperation?, onSaved: ((NSManagedObjectID) -> Void)?, onCancelled: (() -> Void)?)
+	case append(Scan, ScanAccessGrant)
+	case replace(ScanCapture, ScanAccessGrant)
+	case resumeImport(taskID: UUID, selectionIndex: Int)
 }
 
+struct ScanCameraTaskProgress {
+	var label: String
+	var handled: Int
+	var total: Int
+	var saved: Int
+}
+
+@MainActor
 final class CameraScanViewModel: NSObject, ObservableObject, VNDocumentCameraViewControllerDelegate {
 	static let shared = CameraScanViewModel()
+	@Published private(set) var taskProgress: ScanCameraTaskProgress?
 	
-	private var intent: ScanCameraIntent = .create(.office)
+	private var intent: ScanCameraIntent = .create(.office, packageOperation: nil, onSaved: nil, onCancelled: nil)
 	private var isPresenting = false
+	private var presentationToken = UUID()
+	private var displayedControllerID: ObjectIdentifier?
+	private var importTask: Task<Void, Never>?
+
+	func cancelImportTask() { importTask?.cancel() }
+
+	func sceneDidChange(_ phase: ScenePhase) {
+		if phase == .background { importTask?.cancel() }
+	}
 	
-	func present(_ intent: ScanCameraIntent) {
-		guard !isPresenting else { return }
+	@discardableResult
+	func present(_ intent: ScanCameraIntent) -> Bool {
+		guard !isPresenting else { return false }
 		isPresenting = true
+		let token = UUID()
+		presentationToken = token
 		self.intent = intent
 		#if !WIDGET
 		switch AVCaptureDevice.authorizationStatus(for: .video) {
 		case .denied, .restricted:
 			isPresenting = false
 			AppState.shared.presentError(.cameraDenied)
-			AppState.shared.finishScanning(open: nil)
+			finishCreateNavigation(for: intent)
 		case .notDetermined:
 			AVCaptureDevice.requestAccess(for: .video) { granted in
 				DispatchQueue.main.async {
+					guard self.presentationToken == token, self.isPresenting else { return }
 					if granted {
-						self.showCamera()
+						self.showCamera(token: token)
 					} else {
 						self.isPresenting = false
 						AppState.shared.presentError(.cameraDenied)
-						AppState.shared.finishScanning(open: nil)
+						self.finishCreateNavigation(for: intent)
 					}
 				}
 			}
 		default:
-			showCamera()
+			showCamera(token: token)
 		}
 		#endif
+		return true
 	}
 	
 	func cancelPresentation() {
+		let cancelledIntent = intent
 		isPresenting = false
-		AppState.shared.finishScanning(open: nil)
+		presentationToken = UUID()
+		finishCreateNavigation(for: cancelledIntent)
 	}
-	
-	private func showCamera() {
+
+	private func finishCreateNavigation(for intent: ScanCameraIntent) {
+		if case .create(_, _, let onSaved, let onCancelled) = intent {
+			if onSaved == nil { AppState.shared.finishScanning(open: nil) }
+			else { onCancelled?() }
+		}
+	}
+
+	private func showCamera(token: UUID) {
 		#if !WIDGET
+		guard isPresenting, presentationToken == token else { return }
 		let controller = VNDocumentCameraViewController()
 		controller.delegate = self
-		if SharePresenter.present(controller) { return }
+		if SharePresenter.present(controller) {
+			displayedControllerID = ObjectIdentifier(controller)
+			return
+		}
 		DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
-			if SharePresenter.present(controller) { return }
+			guard self.isPresenting, self.presentationToken == token else { return }
+			if SharePresenter.present(controller) {
+				self.displayedControllerID = ObjectIdentifier(controller)
+				return
+			}
 			self.isPresenting = false
 			AppState.shared.presentError(.cameraFailed(L10n.t("没能打开相机，请再试一次。", "The camera couldn’t open. Try again.")))
-			AppState.shared.finishScanning(open: nil)
+			self.finishCreateNavigation(for: self.intent)
 		}
 		#endif
 	}
 	
 	func documentCameraViewControllerDidCancel(_ controller: VNDocumentCameraViewController) {
+		guard displayedControllerID == ObjectIdentifier(controller) else { return }
+		let cancelledIntent = intent
+		let token = presentationToken
 		controller.dismiss(animated: true) {
+			guard self.presentationToken == token, self.displayedControllerID == ObjectIdentifier(controller) else { return }
+			self.displayedControllerID = nil
 			self.isPresenting = false
-			if case .create = self.intent {
-				AppState.shared.finishScanning(open: nil)
-			}
+			self.finishCreateNavigation(for: cancelledIntent)
 		}
 	}
 	
 	func documentCameraViewController(_ controller: VNDocumentCameraViewController, didFailWithError error: Error) {
+		guard displayedControllerID == ObjectIdentifier(controller) else { return }
+		let failedIntent = intent
+		let token = presentationToken
 		controller.dismiss(animated: true) {
+			guard self.presentationToken == token, self.displayedControllerID == ObjectIdentifier(controller) else { return }
+			self.displayedControllerID = nil
 			self.isPresenting = false
 			AppState.shared.presentError(.cameraFailed(error.localizedDescription))
-			if case .create = self.intent {
-				AppState.shared.finishScanning(open: nil)
-			}
+			self.finishCreateNavigation(for: failedIntent)
 		}
 	}
 	
 	func documentCameraViewController(_ controller: VNDocumentCameraViewController, didFinishWith scan: VNDocumentCameraScan) {
+		guard displayedControllerID == ObjectIdentifier(controller) else { return }
+		let completedIntent = intent
+		let token = presentationToken
 		let context = PersistenceController.shared.container.viewContext
-		var opened: Scan?
-		switch intent {
-		case .create(let category):
-			let object = Scan(context: context)
-			object.createDefaults()
-			object.scanCategory = category
-			for index in 0..<scan.pageCount {
-				ScanImport.append(scan.imageOfPage(at: index), to: object, order: Int32(index))
+		switch completedIntent {
+		case .create(let category, let packageOperation, _, _):
+			guard scan.pageCount > 0 else {
+				finishCameraScan(controller, token: token, intent: completedIntent, opened: nil, error: nil, missingPages: 0)
+				return
 			}
-			opened = object
-			if ScanSave.context(context) {
-				OcrQueue.shared.enqueue(object, setTitleFromFirstPage: true)
-			} else {
-				opened = nil
+			startCameraImport(scan, controller: controller, token: token, intent: completedIntent, category: category, destination: nil, grant: nil, packageOperation: packageOperation, context: context)
+			return
+		case .append(let existing, let grant):
+			do {
+				try ScanAccessSession.shared.validate(grant, scans: [existing])
+				guard scan.pageCount > 0 else {
+					finishCameraScan(controller, token: token, intent: completedIntent, opened: existing, error: nil, missingPages: 0)
+					return
+				}
+				startCameraImport(scan, controller: controller, token: token, intent: completedIntent, category: existing.scanCategory, destination: existing.id, grant: grant, packageOperation: nil, context: context)
+				return
+			} catch {
+				finishCameraScan(controller, token: token, intent: completedIntent, opened: nil, error: error, missingPages: 0)
+				return
 			}
-		case .append(let existing):
-			let start = Int32(existing.capturesArray.count)
-			for index in 0..<scan.pageCount {
-				ScanImport.append(scan.imageOfPage(at: index), to: existing, order: start + Int32(index))
-			}
-			opened = existing
-			if ScanSave.context(context) {
-				OcrQueue.shared.enqueue(existing)
-			}
-		case .replace(let capture):
+		case .replace(let capture, let grant):
+			var opened: Scan?
+			var failure: Error?
 			if scan.pageCount > 0 {
-				ScanImport.replace(capture, with: scan.imageOfPage(at: 0))
-				if ScanSave.context(context) {
-					OcrQueue.shared.enqueue(capture: capture)
+				do {
+					try ScanImport.replace(capture, with: scan.imageOfPage(at: 0), grant: grant, access: ScanAccessSession.shared, expectedContentRevision: capture.contentRevision)
+					OcrQueue.shared.enqueue(capture: capture, grant: grant)
+					opened = capture.parent
+				} catch {
+					failure = error
 				}
 			}
-			opened = capture.parent
-		}
-		controller.dismiss(animated: true) {
-			self.isPresenting = false
-			if case .create = self.intent {
-				AppState.shared.finishScanning(open: opened)
-			} else if AppState.shared.openScan != nil, let opened {
-				// 详情页是 push 出来的时候不要动 openScan，
-				// 否则根视图会再叠一层同一份文档，用户得按两次返回。
-				AppState.shared.openScan = opened
+			finishCameraScan(controller, token: token, intent: completedIntent, opened: opened, error: failure, missingPages: 0)
+			return
+		case .resumeImport(let taskID, let selectionIndex):
+			guard scan.pageCount > 0 else {
+				finishCameraScan(controller, token: token, intent: completedIntent, opened: nil, error: ScanTaskError.unsupportedSource, missingPages: 1)
+				return
 			}
-			AppState.shared.requestReviewIfNecessary()
+			startCameraMissingImport(scan, controller: controller, token: token, intent: completedIntent, taskID: taskID, selectionIndex: selectionIndex, context: context)
+			return
 		}
 	}
+
+	private func startCameraImport(
+		_ cameraScan: VNDocumentCameraScan,
+		controller: VNDocumentCameraViewController,
+		token: UUID,
+		intent: ScanCameraIntent,
+		category: ScanCategory,
+		destination: UUID?,
+		grant: ScanAccessGrant?,
+		packageOperation: ScanPackageImportOperation?,
+		context: NSManagedObjectContext
+	) {
+		let store = ScanTaskStore()
+		let packageItemID = packageOperation.flatMap { operation in
+			(try? context.existingObject(with: operation.targetItemID) as? ScanPackageItem)?.id
+		}
+		var checkpoint: ScanTaskCheckpoint
+		do {
+			checkpoint = try store.createImport(category: category, operationID: packageOperation?.id, packageItemID: packageItemID, existingDestinationID: destination, requestedSourceCount: cameraScan.pageCount)
+			checkpoint.acquisitionKind = "camera"
+			try store.save(checkpoint)
+		} catch {
+			finishCameraScan(controller, token: token, intent: intent, opened: nil, error: error, missingPages: cameraScan.pageCount)
+			return
+		}
+		let taskID = checkpoint.id
+		taskProgress = ScanCameraTaskProgress(label: L10n.t("正在保留相机页面", "Saving camera pages"), handled: 0, total: cameraScan.pageCount, saved: 0)
+		controller.dismiss(animated: true) {
+			Task { @MainActor in
+				guard self.presentationToken == token, self.displayedControllerID == ObjectIdentifier(controller) else { return }
+				self.displayedControllerID = nil
+				self.importTask = Task {
+			var staged = 0
+			var missing = 0
+			for index in 0..<cameraScan.pageCount {
+				guard self.presentationToken == token, !Task.isCancelled else { missing += cameraScan.pageCount - index; break }
+				self.taskProgress = ScanCameraTaskProgress(label: L10n.t("正在保留相机页面", "Saving camera pages"), handled: index, total: cameraScan.pageCount, saved: 0)
+				let image = cameraScan.imageOfPage(at: index)
+				do {
+					_ = try await Task.detached(priority: .utility) {
+						try store.stageImage(image, for: taskID, selectionIndex: index)
+					}.value
+					staged += 1
+				} catch { missing += 1 }
+				self.taskProgress = ScanCameraTaskProgress(label: L10n.t("已保留相机页面", "Camera pages saved"), handled: index + 1, total: cameraScan.pageCount, saved: staged)
+			}
+			do { _ = try store.finishAcquisition(taskID) }
+			catch {
+				self.finishCameraScan(controller, token: token, intent: intent, opened: nil, error: error, missingPages: missing, savedPages: 0, alreadyDismissed: true)
+				return
+			}
+			if Task.isCancelled {
+				self.finishCameraScan(controller, token: token, intent: intent, opened: nil, error: CancellationError(), missingPages: missing, savedPages: 0, alreadyDismissed: true)
+				return
+			}
+			guard staged > 0 else {
+				try? store.update(taskID) { $0.state = .failed }
+				self.finishCameraScan(controller, token: token, intent: intent, opened: nil, error: ScanTaskError.unsupportedSource, missingPages: missing, alreadyDismissed: true)
+				return
+			}
+			do {
+				let result = try await ScanImport.runTask(id: taskID, store: store, context: context, access: .shared, initialGrant: grant) { handled, total, saved in
+					self.taskProgress = ScanCameraTaskProgress(label: L10n.t("正在导入相机页面", "Importing camera pages"), handled: handled, total: total ?? cameraScan.pageCount, saved: saved)
+				}
+				guard let scanID = result.scanID else { throw ScanTaskError.missingDestination }
+				let request = NSFetchRequest<Scan>(entityName: "Scan")
+				request.predicate = NSPredicate(format: "id == %@", scanID as NSUUID)
+				request.fetchLimit = 1
+				guard let opened = try context.fetch(request).first else { throw ScanTaskError.missingDestination }
+				let create = { if case .create = intent { return true }; return false }()
+				OcrQueue.shared.enqueue(opened, setTitleFromFirstPage: create, grant: grant)
+				let missingTotal = result.droppedPages + result.droppedSources + result.skippedOverLimit + result.missingAcquisitionCount
+				self.finishCameraScan(controller, token: token, intent: intent, opened: opened, error: nil, missingPages: missingTotal, alreadyDismissed: true)
+			} catch {
+				try? store.update(taskID) { $0.state = error is CancellationError ? .paused : .failed }
+				let saved = (try? store.checkpoint(id: taskID).orderedPageReferences.count) ?? 0
+				self.finishCameraScan(controller, token: token, intent: intent, opened: nil, error: error, missingPages: missing, savedPages: saved, alreadyDismissed: true)
+			}
+				}
+			}
+		}
+	}
+
+	private func startCameraMissingImport(
+		_ cameraScan: VNDocumentCameraScan,
+		controller: VNDocumentCameraViewController,
+		token: UUID,
+		intent: ScanCameraIntent,
+		taskID: UUID,
+		selectionIndex: Int,
+		context: NSManagedObjectContext
+	) {
+		let store = ScanTaskStore()
+		taskProgress = ScanCameraTaskProgress(label: L10n.t("正在保留补拍页面", "Saving recaptured page"), handled: 0, total: 1, saved: 0)
+		controller.dismiss(animated: true) {
+			Task { @MainActor in
+				guard self.presentationToken == token, self.displayedControllerID == ObjectIdentifier(controller) else { return }
+				self.displayedControllerID = nil
+				self.importTask = Task {
+					let extras = max(0, cameraScan.pageCount - 1)
+					do {
+						let image = cameraScan.imageOfPage(at: 0)
+						_ = try await Task.detached(priority: .utility) {
+							try store.stageRecoveredImage(image, for: taskID, selectionIndex: selectionIndex)
+						}.value
+						guard !Task.isCancelled else { throw CancellationError() }
+						self.taskProgress = ScanCameraTaskProgress(label: L10n.t("正在继续导入", "Continuing import"), handled: 0, total: 1, saved: 0)
+						let result = try await ScanImport.runTask(id: taskID, store: store, context: context, access: .shared) { handled, total, saved in
+							self.taskProgress = ScanCameraTaskProgress(label: L10n.t("正在继续导入", "Continuing import"), handled: handled, total: total ?? 1, saved: saved)
+						}
+						guard let scanID = result.scanID else { throw ScanTaskError.missingDestination }
+						let request = NSFetchRequest<Scan>(entityName: "Scan")
+						request.predicate = NSPredicate(format: "id == %@", scanID as NSUUID)
+						request.fetchLimit = 1
+						guard let opened = try context.fetch(request).first else { throw ScanTaskError.missingDestination }
+						OcrQueue.shared.enqueue(opened, setTitleFromFirstPage: false, grant: nil)
+						self.finishCameraScan(controller, token: token, intent: intent, opened: opened, error: nil, missingPages: extras, alreadyDismissed: true)
+					} catch {
+						try? store.update(taskID) { $0.state = self.isPausedImportError(error) ? .paused : .failed }
+						let checkpoint = try? store.checkpoint(id: taskID)
+						let saved = checkpoint?.orderedPageReferences.count ?? 0
+						let missing = max(extras, checkpoint?.missingSelectionIndices?.count ?? 0)
+						self.finishCameraScan(controller, token: token, intent: intent, opened: nil, error: error, missingPages: missing, savedPages: saved, alreadyDismissed: true)
+					}
+				}
+			}
+		}
+	}
+
+	private func finishCameraScan(
+		_ controller: VNDocumentCameraViewController,
+		token: UUID,
+		intent completedIntent: ScanCameraIntent,
+		opened: Scan?,
+		error: Error?,
+		missingPages: Int,
+		savedPages: Int = 0,
+		alreadyDismissed: Bool = false
+	) {
+		guard self.presentationToken == token else { return }
+		if alreadyDismissed {
+			guard displayedControllerID == nil else { return }
+			completeCameraScan(intent: completedIntent, opened: opened, error: error, missingPages: missingPages, savedPages: savedPages)
+			return
+		}
+		guard displayedControllerID == ObjectIdentifier(controller) else { return }
+		controller.dismiss(animated: true) {
+			guard self.presentationToken == token, self.displayedControllerID == ObjectIdentifier(controller) else { return }
+			self.displayedControllerID = nil
+			self.completeCameraScan(intent: completedIntent, opened: opened, error: error, missingPages: missingPages, savedPages: savedPages)
+		}
+	}
+
+	private func completeCameraScan(intent completedIntent: ScanCameraIntent, opened: Scan?, error: Error?, missingPages: Int, savedPages: Int) {
+		isPresenting = false
+		importTask = nil
+		taskProgress = nil
+		if case .create(_, _, let onSaved, let onCancelled) = completedIntent {
+			if let onSaved {
+				if let opened, !opened.objectID.isTemporaryID { onSaved(opened.objectID) }
+				else { onCancelled?() }
+			} else {
+				AppState.shared.finishScanning(open: opened)
+			}
+		} else if AppState.shared.openScan != nil, let opened {
+			// 详情页是 push 出来的时候不要动 openScan，
+			// 否则根视图会再叠一层同一份文档，用户得按两次返回。
+			AppState.shared.openScan = opened
+		}
+		if isPausedImportError(error) { AppState.shared.presentError(.importPaused(savedPages)) }
+		else if let error { AppState.shared.presentError(.cameraFailed(error.localizedDescription)) }
+		if missingPages > 0 { AppState.shared.presentError(.partialImport(missingPages)) }
+		AppState.shared.requestReviewIfNecessary()
+	}
+
+	private func isPausedImportError(_ error: Error?) -> Bool {
+		if error is CancellationError { return true }
+		guard let taskError = error as? ScanTaskError else { return false }
+		if case .acquisitionIncomplete = taskError { return true }
+		return false
+	}
 }
+#endif
 
 enum ScanImageFX {
 	static func apply(_ image: UIImage, filter: ScanExportFilter, maxWidth: CGFloat, quality: CGFloat, watermark: String?, redactDigits: Bool, boxes: [ScanRecognizedItem]) -> UIImage {
@@ -935,6 +1617,18 @@ enum ScanImageFX {
 		if let data = output.jpegData(compressionQuality: quality), let compressed = UIImage(data: data) {
 			return compressed
 		}
+		return output
+	}
+
+	static func applyExport(_ image: UIImage, filter: ScanExportFilter, maxWidth: CGFloat, quality: CGFloat, watermark: String?, redactionRects: [CGRect]) -> UIImage {
+		var output = image.resizeToWidth(min(image.size.width, maxWidth))
+		output = redact(output, rects: redactionRects)
+		output = colorize(output, filter: filter)
+		if let watermark, !watermark.isEmpty { output = stamp(output, text: watermark) }
+		if let pixels = output.cgImage?.width, CGFloat(pixels) > maxWidth {
+			output = output.resizeToWidth(maxWidth)
+		}
+		if let data = output.jpegData(compressionQuality: quality), let compressed = UIImage(data: data) { return compressed }
 		return output
 	}
 	
@@ -962,9 +1656,9 @@ enum ScanImageFX {
 	private static func stamp(_ image: UIImage, text: String) -> UIImage {
 		let content = text.trimmingCharacters(in: .whitespacesAndNewlines)
 		guard !content.isEmpty else { return image }
-		
+
 		let size = image.size
-		let renderer = UIGraphicsImageRenderer(size: size)
+		let renderer = pixelRenderer(size: size)
 		return renderer.image { ctx in
 			image.draw(in: CGRect(origin: .zero, size: size))
 			
@@ -1007,61 +1701,87 @@ enum ScanImageFX {
 		return digits >= 12 && Double(digits) / Double(compact.count) >= 0.9
 	}
 	
+	/// Vision 的归一化坐标（左下原点），图片遮挡与 PDF 文字过滤必须使用同一区域。
+	static func redactionRects(for items: [ScanRecognizedItem]) -> [CGRect] {
+		items.compactMap { item in
+			let texts = [item.transcript, item.correctedText].compactMap { $0 }
+			guard texts.contains(where: looksLikeSensitiveNumber), item.boxWidth > 0, item.boxHeight > 0 else { return nil }
+			let bounds = item.displayBounds
+			let padded = bounds.insetBy(dx: -bounds.width * 0.04, dy: -bounds.height * 0.18)
+			let clipped = padded.intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
+			return clipped.isNull || clipped.isEmpty ? nil : clipped
+		}
+	}
+
 	/// 按识别到的真实位置涂黑，而不是在固定高度画一条黑条。
 	/// 没有位置信息时宁可不画，也不能让用户以为已经遮住了。
 	private static func redact(_ image: UIImage, items: [ScanRecognizedItem]) -> UIImage {
-		let targets = items.filter { item in
-			guard let text = item.transcript, looksLikeSensitiveNumber(text) else { return false }
-			return item.boxWidth > 0 && item.boxHeight > 0
-		}
-		guard !targets.isEmpty else { return image }
+		redact(image, rects: redactionRects(for: items))
+	}
+
+	private static func redact(_ image: UIImage, rects redactions: [CGRect]) -> UIImage {
+		guard !redactions.isEmpty else { return image }
 		let size = image.size
-		let renderer = UIGraphicsImageRenderer(size: size)
+		let renderer = pixelRenderer(size: size)
 		return renderer.image { ctx in
 			image.draw(in: CGRect(origin: .zero, size: size))
 			UIColor.black.setFill()
-			for item in targets {
-				// Vision 是左下原点，绘制上下文是左上原点，翻一下；四周留一点余量。
-				let padX = item.boxWidth * size.width * 0.04
-				let padY = item.boxHeight * size.height * 0.18
+			for bounds in redactions {
+				// Vision 是左下原点，绘制上下文是左上原点。
 				let rect = CGRect(
-					x: item.boxX * size.width - padX,
-					y: (1 - item.boxY - item.boxHeight) * size.height - padY,
-					width: item.boxWidth * size.width + padX * 2,
-					height: item.boxHeight * size.height + padY * 2
+					x: bounds.minX * size.width,
+					y: (1 - bounds.maxY) * size.height,
+					width: bounds.width * size.width,
+					height: bounds.height * size.height
 				)
-				ctx.fill(rect.intersection(CGRect(origin: .zero, size: size)))
+				ctx.fill(rect)
 			}
 		}
 	}
+
+	private static func pixelRenderer(size: CGSize) -> UIGraphicsImageRenderer {
+		let format = UIGraphicsImageRendererFormat()
+		format.scale = 1
+		return UIGraphicsImageRenderer(size: size, format: format)
+	}
 	
-	static func composeIdentity(front: UIImage, back: UIImage) -> UIImage {
-		let width = max(front.size.width, back.size.width)
+	static func identityLayout(front: CGSize, back: CGSize) -> (size: CGSize, frontRect: CGRect, backRect: CGRect) {
+		let width = max(front.width, back.width)
 		let gap: CGFloat = 24
-		let height = front.size.height + back.size.height + gap
-		let size = CGSize(width: width, height: height)
-		let renderer = UIGraphicsImageRenderer(size: size)
+		let size = CGSize(width: width, height: front.height + back.height + gap)
+		return (size, CGRect(x: (width - front.width) / 2, y: 0, width: front.width, height: front.height), CGRect(x: (width - back.width) / 2, y: front.height + gap, width: back.width, height: back.height))
+	}
+
+	static func composeIdentity(front: UIImage, back: UIImage) -> UIImage {
+		let placement = identityLayout(front: front.size, back: back.size)
+		let size = placement.size
+		let format = UIGraphicsImageRendererFormat(); format.scale = 1
+		let renderer = UIGraphicsImageRenderer(size: size, format: format)
 		let composed = renderer.image { _ in
 			UIColor.white.setFill()
 			UIRectFill(CGRect(origin: .zero, size: size))
-			front.draw(in: CGRect(x: (width - front.size.width) / 2, y: 0, width: front.size.width, height: front.size.height))
-			back.draw(in: CGRect(x: (width - back.size.width) / 2, y: front.size.height + gap, width: back.size.width, height: back.size.height))
+			front.draw(in: placement.frontRect)
+			back.draw(in: placement.backRect)
 		}
-		// 只拼接正反面。水印和涂黑都留到导出，避免合成后再导出叠两层水印。
-		return apply(composed, filter: .color, maxWidth: 2400, quality: 0.8, watermark: nil, redactDigits: false, boxes: [])
+		return composed
 	}
 }
 
 enum ScanPrinter {
-	static func print(images: [UIImage]) {
+	static func print(urls: [URL], completion: @escaping (Bool) -> Void) {
 		#if !WIDGET
+		guard !urls.isEmpty else { completion(false); return }
 		let controller = UIPrintInteractionController.shared
 		let info = UIPrintInfo.printInfo()
 		info.outputType = .general
 		info.jobName = AppBrand.displayName
 		controller.printInfo = info
-		controller.printingItems = images
-		controller.present(animated: true)
+		controller.printingItems = urls
+		if !controller.present(animated: true, completionHandler: { _, completed, error in
+			completion(completed && error == nil)
+		}) {
+			completion(false)
+		}
 		#endif
 	}
 }

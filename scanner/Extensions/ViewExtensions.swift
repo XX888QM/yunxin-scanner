@@ -93,12 +93,29 @@ enum SharePresenter {
 	/// 切后台或上锁前，关掉直接挂在 window 上的分享 / 预览 / 相机层，避免锁屏门禁被绕过。
 	static func dismissModals() {
 		#if !WIDGET
-		guard let root = UIApplication.shared.connectedScenes
+		let roots = UIApplication.shared.connectedScenes
 			.compactMap({ $0 as? UIWindowScene })
-			.first(where: { $0.activationState == .foregroundActive })?
-			.windows.first(where: \.isKeyWindow)?.rootViewController else { return }
-		root.presentedViewController?.dismiss(animated: false)
+			.sorted {
+				(dismissalPriority(for: $0.activationState) ?? .max)
+					< (dismissalPriority(for: $1.activationState) ?? .max)
+			}
+			.compactMap { scene -> UIViewController? in
+				guard dismissalPriority(for: scene.activationState) != nil else { return nil }
+				return scene.keyWindow?.rootViewController ?? scene.windows.first?.rootViewController
+			}
+		for root in roots {
+			root.presentedViewController?.dismiss(animated: false)
+		}
 		#endif
+	}
+
+	static func dismissalPriority(for phase: UIScene.ActivationState) -> Int? {
+		switch phase {
+		case .foregroundActive: return 0
+		case .foregroundInactive: return 1
+		case .background: return 2
+		default: return nil
+		}
 	}
 	
 	#if !WIDGET
@@ -197,11 +214,27 @@ extension UIImage {
 	
 	func fittedOnA4() -> UIImage {
 		let page = ScanA4.size
-		let renderer = UIGraphicsImageRenderer(size: page)
+		let format = UIGraphicsImageRendererFormat()
+		format.scale = 1
+		let renderer = UIGraphicsImageRenderer(size: page, format: format)
 		return renderer.image { _ in
 			UIColor.white.setFill()
 			UIRectFill(CGRect(origin: .zero, size: page))
 			self.draw(in: ScanA4.drawRect(for: size))
+		}
+	}
+
+	func fittedOnA4(pixelWidth: Int) -> UIImage? {
+		guard pixelWidth > 0, cgImage != nil else { return nil }
+		let page = ScanA4.size
+		let pixelHeight = Int((CGFloat(pixelWidth) * page.height / page.width).rounded())
+		guard pixelHeight > 0 else { return nil }
+		let format = UIGraphicsImageRendererFormat(); format.scale = 1
+		let renderer = UIGraphicsImageRenderer(size: CGSize(width: pixelWidth, height: pixelHeight), format: format)
+		return renderer.image { context in
+			context.cgContext.scaleBy(x: CGFloat(pixelWidth) / page.width, y: CGFloat(pixelHeight) / page.height)
+			UIColor.white.setFill(); UIRectFill(CGRect(origin: .zero, size: page))
+			draw(in: ScanA4.drawRect(for: size))
 		}
 	}
 	
@@ -377,4 +410,3 @@ struct DataTagModifier: ViewModifier {
 		
 	}
 }
-

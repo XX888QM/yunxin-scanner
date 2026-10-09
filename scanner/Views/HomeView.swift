@@ -10,7 +10,9 @@ import UniformTypeIdentifiers
 
 struct HomeView: View {
 	@Environment(\.managedObjectContext) private var viewContext
+	@Environment(\.scenePhase) private var scenePhase
 	@ObservedObject private var appState = AppState.shared
+	@ObservedObject private var accessSession = ScanAccessSession.shared
 	
 	@FetchRequest(
 		sortDescriptors: [NSSortDescriptor(keyPath: \Scan.timestamp, ascending: false)],
@@ -28,6 +30,35 @@ struct HomeView: View {
 	@State private var pendingDelete: Scan?
 	@State private var undoScan: Scan?
 	@State private var isImporting = false
+	@State private var showingLibraryTools = false
+	@State private var selectedFolderID: UUID?
+	@State private var selectedTags: [String] = []
+	@State private var startDate: Date?
+	@State private var endDate: Date?
+	@State private var accessGrants: [UUID: ScanAccessGrant] = [:]
+	@State private var packageImportState = ScanPackageImportState()
+	@State private var photoPickerOperation: ScanPackageImportOperation?
+	@State private var packagePhotoPickerPresented = false
+	@State private var filePickerOperation: ScanPackageImportOperation?
+	@State private var packageImportMessage: String?
+	@State private var taskStore = ScanTaskStore()
+	@State private var importTaskHandle: Task<Void, Never>?
+	@State private var pendingImportTasks: [ScanTaskCheckpoint] = []
+	@State private var selectedPendingImportTaskID: UUID?
+	@State private var importProgressHandled = 0
+	@State private var importProgressTotal: Int?
+	@State private var importProgressLabel = ""
+	@State private var recoverySelection = ScanRecoverySelectionState()
+	@State private var partialImportTask: ScanTaskCheckpoint?
+	private var isPackageImportBusy: Bool { isImporting || packageImportState.active != nil }
+	private var pendingImportChoices: [ScanTaskCheckpoint] { pendingImportTasks.filter { $0.kind == .importFiles } }
+	private var selectedPendingImportTask: ScanTaskCheckpoint? {
+		pendingImportChoices.first(where: { $0.id == selectedPendingImportTaskID }) ?? pendingImportChoices.first
+	}
+	private var selectedPendingImportIndex: Int? {
+		guard let id = selectedPendingImportTask?.id else { return nil }
+		return pendingImportChoices.firstIndex(where: { $0.id == id })
+	}
 	
 	enum LibraryFilter: String, CaseIterable, Identifiable {
 		case all, fave, receipt, note, textbook, office, identity
@@ -46,21 +77,31 @@ struct HomeView: View {
 	}
 	
 	private var visibleScans: [Scan] {
-		scans.filter { scan in
+		let category: ScanCategory? = {
 			switch filter {
-			case .all: break
-			case .fave: if !scan.fave { return false }
-			case .receipt: if scan.scanCategory != .receipt { return false }
-			case .note: if scan.scanCategory != .note { return false }
-			case .textbook: if scan.scanCategory != .textbook { return false }
-			case .office: if scan.scanCategory != .office { return false }
-			case .identity: if scan.scanCategory != .identity { return false }
+			case .all, .fave: return nil
+			case .receipt: return .receipt
+			case .note: return .note
+			case .textbook: return .textbook
+			case .office: return .office
+			case .identity: return .identity
 			}
-			return searchText.isEmpty || scan.containsText(searchText)
-		}
+		}()
+		let libraryFilter = ScanLibraryFilter(query: searchText, category: category, startDate: startDate, endDate: endDate, folderID: selectedFolderID, tags: selectedTags)
+		return ScanLibraryTools.sorted(scans.filter {
+			(filter != .fave || $0.fave)
+				&& libraryFilter.matches($0, canReadProtectedMetadata: ScanLibraryTools.canReadProtectedMetadata($0, access: accessSession, grant: $0.id.flatMap { accessGrants[$0] }))
+		})
+	}
+
+	private var hasLibraryFilter: Bool {
+		filter != .all || !searchText.isEmpty || selectedFolderID != nil || !selectedTags.isEmpty || startDate != nil || endDate != nil
 	}
 	
 	var body: some View {
+		let presentedPhotoOperation = photoPickerOperation
+		let presentedFileOperation = filePickerOperation
+		let presentedRecoverySelection = recoverySelection.active
 		ZStack {
 			ScanTheme.canvas.ignoresSafeArea()
 			
@@ -96,23 +137,55 @@ struct HomeView: View {
 				bottomBar
 					.padding(.horizontal, 20)
 					.padding(.bottom, 12)
-					.disabled(isImporting)
+					.disabled(isPackageImportBusy)
 			}
 			
 			if isImporting {
 				VStack(spacing: 12) {
-					ProgressView()
-					Text(L10n.t("正在导入…", "Importing…"))
+					if let total = importProgressTotal, total > 0 {
+						ProgressView(value: Double(importProgressHandled), total: Double(total))
+					} else {
+						ProgressView()
+					}
+				Text(importProgressLabel.isEmpty ? L10n.t("正在导入…", "Importing…") : importProgressLabel)
 						.font(.system(size: 15, weight: .medium))
 						.foregroundColor(ScanTheme.ink)
+						.accessibilityIdentifier("library.task.progress")
+						Button(L10n.t("取消", "Cancel"), role: .cancel) {
+							importTaskHandle?.cancel()
+						}
+						.font(.system(size: 14, weight: .semibold))
+						.foregroundColor(ScanTheme.muted)
+						.accessibilityIdentifier("library.task.cancel")
 				}
 				.padding(24)
 				.background(ScanTheme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
 				.overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(ScanTheme.line, lineWidth: 1))
-				.accessibilityLabel(L10n.t("正在导入", "Importing"))
 			}
 		}
 		.toolbar {
+			ToolbarItem(placement: .navigationBarTrailing) {
+				NavigationLink {
+					ScanPackagesView(
+						importMessage: $packageImportMessage,
+						packagePhotoPickerPresented: $packagePhotoPickerPresented,
+						isImportBusy: isPackageImportBusy,
+						onPickPhotos: beginPackagePhotos,
+						onPackagePhotosSelected: { items in importPhotos(items, packageOperation: presentedPhotoOperation) },
+						onPackagePhotosCancelled: {
+							if !isImporting, let operation = presentedPhotoOperation { _ = finishPackageImport(operation) }
+						},
+						onPickFiles: beginPackageFiles,
+						onStartCamera: beginPackageCamera
+					)
+				} label: {
+					Image(systemName: "folder.badge.plus")
+						.font(.system(size: 17, weight: .medium))
+						.foregroundColor(ScanTheme.ink)
+						.frame(minWidth: 44, minHeight: 44)
+				}
+				.accessibilityLabel(L10n.t("办事材料包", "Document packages"))
+			}
 			ToolbarItem(placement: .navigationBarTrailing) {
 				Button { showingSettings = true } label: {
 					Image(systemName: "gearshape")
@@ -121,16 +194,29 @@ struct HomeView: View {
 						.frame(minWidth: 44, minHeight: 44)
 				}
 				.accessibilityLabel(L10n.t("设置", "Settings"))
+				.accessibilityIdentifier("settings.open")
 			}
 		}
 		.sheet(isPresented: $showingSettings) { SettingsView() }
 		.sheet(isPresented: $showLiveText) { LiveTextScanView() }
-		.photosPicker(isPresented: $showPhotoPicker, selection: $photoItems, maxSelectionCount: 20, matching: .images)
-		.fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.pdf, .image], allowsMultipleSelection: true) { result in
-			importFiles(result)
+		.sheet(isPresented: $showingLibraryTools) {
+			ScanLibraryToolsView(selectedFolderID: $selectedFolderID, selectedTags: $selectedTags, startDate: $startDate, endDate: $endDate, accessGrants: $accessGrants)
 		}
-		.onChange(of: photoItems) { items in
-			importPhotos(items)
+		.photosPicker(isPresented: $showPhotoPicker, selection: $photoItems, maxSelectionCount: 20, matching: .images)
+		.fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.pdf, .image], allowsMultipleSelection: true) { [presentedFileOperation, presentedRecoverySelection] result in
+			if let recovery = presentedRecoverySelection {
+				handleRecoveryFile(result, selection: recovery)
+			} else { importFiles(result, packageOperation: presentedFileOperation) }
+		}
+		.onChange(of: photoItems) { [presentedPhotoOperation, presentedRecoverySelection] items in
+			if !items.isEmpty, let recovery = presentedRecoverySelection {
+				if recoverySelection.accept(recovery.id) { handleRecoveryPhoto(items, selection: recovery) }
+			} else { importPhotos(items, packageOperation: presentedPhotoOperation) }
+		}
+		.onChange(of: showPhotoPicker) { [presentedRecoverySelection] showing in
+			if !showing, let recovery = presentedRecoverySelection {
+				recoverySelection.dismiss(recovery.id, selectionAvailable: !photoItems.isEmpty)
+			}
 		}
 		.confirmationDialog(
 			L10n.t("移到最近删除？", "Move to Recently Deleted?"),
@@ -151,6 +237,27 @@ struct HomeView: View {
 		} message: {
 			Text(L10n.t("30 天内可在设置里找回。", "You can restore it from Settings within 30 days."))
 		}
+		.confirmationDialog(
+			L10n.t("结束未完成的来源获取？", "Finish with acquired sources only?"),
+			isPresented: Binding(get: { partialImportTask != nil }, set: { if !$0 { partialImportTask = nil } }),
+			titleVisibility: .visible
+		) {
+			Button(L10n.t("确认并导入已获取来源", "Confirm and import acquired sources"), role: .destructive) {
+				guard let task = partialImportTask else { return }
+				partialImportTask = nil
+				do {
+					try taskStore.finishWithAvailableSources(task.id)
+					startImportTask(task.id, packageOperation: nil)
+				} catch { appState.presentError(.taskRecoveryFailed(error.localizedDescription)) }
+			}.accessibilityIdentifier("library.task.partialFinish.confirm")
+			Button(L10n.t("取消", "Cancel"), role: .cancel) { partialImportTask = nil }
+				.accessibilityIdentifier("library.task.partialFinish.cancel")
+		} message: {
+			if let task = partialImportTask {
+				let missing = (task.missingSelectionIndices ?? []).map { String($0 + 1) }.joined(separator: ", ")
+				Text(L10n.t("未获取来源 \(missing) 将排除；其余按原顺序导入。取消保留任务。", "Exclude missing source(s) \(missing); import the rest in order. Cancel keeps the task."))
+			}
+		}
 		.ios16toolbarBackground(ScanTheme.canvas)
 		.ignoresSafeArea(edges: .bottom)
 		.onChange(of: undoScan?.objectID) { id in
@@ -161,36 +268,188 @@ struct HomeView: View {
 				}
 			}
 		}
+		.onChange(of: scenePhase) { phase in
+			accessSession.sceneDidChange(phase)
+			if phase == .background { importTaskHandle?.cancel() }
+		}
+		.task {
+			do { try ScanPhotoImportTemporaryStorage.prepare() }
+			catch { appState.presentError(.taskRecoveryFailed(error.localizedDescription)) }
+			await refreshPendingImports()
+		}
+		.onReceive(NotificationCenter.default.publisher(for: .scanTaskDidChange)) { _ in
+			Task { await refreshPendingImports() }
+		}
+		.onChange(of: accessSession.generation) { _ in
+			accessGrants.removeAll()
+			selectedFolderID = nil
+			selectedTags = []
+		}
 	}
 	
 	var emptyLibrary: some View {
-		VStack(spacing: 0) {
-			Spacer()
-			ZStack {
-				RoundedRectangle(cornerRadius: 28, style: .continuous)
-					.fill(ScanTheme.card)
-				Image(systemName: "doc.viewfinder")
-					.font(.system(size: 44, weight: .regular))
-					.foregroundColor(ScanTheme.gold)
+		ScrollView {
+			VStack(spacing: 16) {
+				pendingImportRecoveryCard
+				otherTaskRecoveryCards
+				VStack(spacing: 0) {
+					Spacer(minLength: 20)
+					ZStack {
+						RoundedRectangle(cornerRadius: 28, style: .continuous).fill(ScanTheme.card)
+						Image(systemName: "doc.viewfinder")
+							.font(.system(size: 44, weight: .regular)).foregroundColor(ScanTheme.gold)
+					}
+					.frame(width: 108, height: 108).padding(.bottom, 28)
+					Text(L10n.t("还没有扫描件", "No scans yet"))
+						.font(.system(size: 28, weight: .semibold, design: .rounded)).foregroundColor(ScanTheme.ink).padding(.bottom, 10)
+						.accessibilityIdentifier("library.empty.title")
+					Text(L10n.t(
+						"点右下角「扫描」拍纸质文件，点左下角「+」从相册、文件导入，或识字扫码。文件在本机，可用你的 iCloud 同步。",
+						"Tap Scan to capture paper, or + to import from Photos and Files or scan live text. Items stay on this device and can sync with your iCloud."
+					))
+					.font(.system(size: 16)).foregroundColor(ScanTheme.muted).multilineTextAlignment(.center).lineSpacing(4).padding(.horizontal, 36)
+					Spacer(minLength: 20)
+				}
 			}
-			.frame(width: 108, height: 108)
-			.padding(.bottom, 28)
-			
-			Text(L10n.t("还没有扫描件", "No scans yet"))
-				.font(.system(size: 28, weight: .semibold, design: .rounded))
-				.foregroundColor(ScanTheme.ink)
-				.padding(.bottom, 10)
-			
-			Text(L10n.t(
-				"点右下角「扫描」拍纸质文件，点左下角「+」从相册、文件导入，或识字扫码。文件在本机，可用你的 iCloud 同步。",
-				"Tap Scan to capture paper, or + to import from Photos and Files or scan live text. Items stay on this device and can sync with your iCloud."
-			))
-			.font(.system(size: 16))
-			.foregroundColor(ScanTheme.muted)
-			.multilineTextAlignment(.center)
-			.lineSpacing(4)
-			.padding(.horizontal, 36)
-			Spacer()
+		}
+		.padding(.horizontal, 20)
+		.padding(.vertical, 12)
+	}
+
+	@ViewBuilder
+	private var otherTaskRecoveryCards: some View {
+		VStack(spacing: 12) {
+			if let pendingOCR = pendingImportTasks.first(where: { $0.kind == .ocr && $0.state != .running }),
+				!isImporting, let scanID = pendingOCR.destinationScanID,
+				let scan = scans.first(where: { $0.id == scanID }) {
+				VStack(alignment: .leading, spacing: 10) {
+					Text(pendingOCR.requiresFreshOCRConfirmation == true ? L10n.t("重新识别需要再次确认", "Re-recognition needs fresh confirmation") : L10n.t("有待继续的文字识别", "Text recognition is waiting to continue"))
+						.font(.system(size: 15, weight: .semibold))
+					Text(L10n.t("将重新验证访问；若页面含手工修订，需在页面整理里再次确认覆盖。", "Access will be rechecked; replacing manual OCR edits requires confirmation again in page tools."))
+						.font(.system(size: 13)).foregroundColor(ScanTheme.muted)
+					Text(L10n.t("已完成 \(pendingOCR.completedPageIDs.count)/\(pendingOCR.orderedPageReferences.count) 页", "Completed \(pendingOCR.completedPageIDs.count)/\(pendingOCR.orderedPageReferences.count) pages"))
+						.font(.system(size: 13)).foregroundColor(ScanTheme.muted).accessibilityIdentifier("library.task.ocr.status")
+					Button(pendingOCR.requiresFreshOCRConfirmation == true ? L10n.t("打开后重新确认", "Open and confirm again") : L10n.t("继续识别", "Continue recognition")) {
+						if pendingOCR.requiresFreshOCRConfirmation == true, let pageID = pendingOCR.orderedPageReferences.first?.pageID {
+							appState.pendingOCRConfirmationPageID = pageID
+							appState.pendingOCRConfirmationTaskID = pendingOCR.id
+							appState.openScan = scan
+						} else { Task { await resumeOCR(pendingOCR, scan: scan) } }
+					}
+						.buttonStyle(.borderedProminent).tint(ScanTheme.cta)
+						.accessibilityIdentifier("library.task.ocr.resume")
+				}
+				.padding(16).frame(maxWidth: .infinity, alignment: .leading)
+				.background(ScanTheme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+				.overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(ScanTheme.line, lineWidth: 1))
+			}
+			if let pendingExport = pendingImportTasks.first(where: { $0.kind == .export && $0.state != .running }),
+				!isImporting, let scanID = pendingExport.destinationScanID,
+				let scan = scans.first(where: { $0.id == scanID }) {
+				VStack(alignment: .leading, spacing: 10) {
+					Text(L10n.t("有待继续的普通导出", "An ordinary export is waiting to continue"))
+						.font(.system(size: 15, weight: .semibold))
+					Text(L10n.t("导出参数已保留；隐私确认和访问授权不会恢复。", "Export parameters were saved; privacy confirmations and access grants are not restored."))
+						.font(.system(size: 13)).foregroundColor(ScanTheme.muted)
+					Button(L10n.t("继续导出", "Continue export")) {
+						appState.pendingExportTask = pendingExport
+						appState.openScan = scan
+					}
+					.buttonStyle(.borderedProminent).tint(ScanTheme.cta)
+					.accessibilityIdentifier("library.task.export.resume")
+				}
+				.padding(16).frame(maxWidth: .infinity, alignment: .leading)
+				.background(ScanTheme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+				.overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(ScanTheme.line, lineWidth: 1))
+			}
+		}
+	}
+
+	@ViewBuilder
+	private var pendingImportRecoveryCard: some View {
+		if !isImporting, let pending = selectedPendingImportTask {
+			let missingSources = taskStore.missingSources(in: pending)
+			let missingIndices = pending.missingSelectionIndices ?? []
+			let destinationExists = scans.contains(where: { $0.id == pending.destinationScanID })
+			let canContinueFromHome = pending.canContinueImportFromHome(destinationExists: destinationExists)
+			VStack(alignment: .leading, spacing: 12) {
+				Text(L10n.t("有未完成的导入", "An import is waiting to continue"))
+					.font(.system(size: 15, weight: .semibold)).foregroundColor(ScanTheme.ink)
+				if let selectedPendingImportIndex, pendingImportChoices.count > 1 {
+					HStack {
+						Button(L10n.t("上一个", "Previous")) {
+							selectedPendingImportTaskID = pendingImportChoices[max(0, selectedPendingImportIndex - 1)].id
+						}.disabled(selectedPendingImportIndex == 0)
+							.accessibilityIdentifier("library.task.previous")
+						Spacer(minLength: 12)
+						Text(L10n.t("导入 \(selectedPendingImportIndex + 1) / \(pendingImportChoices.count)", "Import \(selectedPendingImportIndex + 1) of \(pendingImportChoices.count)"))
+							.accessibilityIdentifier("library.task.counter")
+						Spacer(minLength: 12)
+						Button(L10n.t("下一个", "Next")) {
+							selectedPendingImportTaskID = pendingImportChoices[min(pendingImportChoices.count - 1, selectedPendingImportIndex + 1)].id
+						}.disabled(selectedPendingImportIndex + 1 >= pendingImportChoices.count)
+							.accessibilityIdentifier("library.task.next")
+					}
+				}
+				Text(L10n.t("已保存 \(pending.orderedPageReferences.count) 页；有 \(missingSources.count + missingIndices.count) 个来源需要重新选择；继续前会重新验证访问权限。", "\(pending.orderedPageReferences.count) pages saved; \(missingSources.count + missingIndices.count) sources need to be selected again; access will be checked before continuing."))
+					.font(.system(size: 13)).multilineTextAlignment(.leading).foregroundColor(ScanTheme.muted)
+					.accessibilityIdentifier("library.task.status")
+				if pending.firstPageCommitInFlight {
+					Text(destinationExists
+						? L10n.t("首张页面可能已保存。继续将先核对本机资料库，再恢复后续来源；已保存页面不会重复添加，目标不存在时也不会自动重建。", "The first page may already be saved. Continue to reconcile the local library before resuming sources; saved pages will not be duplicated, and a missing destination will not be recreated.")
+						: L10n.t("首张页面可能已保存，但目标扫描件已不存在。此任务不会重建它；请核对资料库后，从原始来源新建导入。", "The first page may have been saved, but the destination scan no longer exists. This task will not recreate it; verify the library before importing from the source again."))
+						.font(.system(size: 13, weight: .medium)).foregroundColor(ScanTheme.gold)
+				}
+				let targetMissing = !canContinueFromHome
+				if targetMissing && !pending.firstPageCommitInFlight {
+					Text(pending.requiresExistingDestination
+						? L10n.t("追加目标已不存在，任务不会恢复或重建它。需要时请从原始来源新建一次导入。", "The append target no longer exists; this task will not restore or recreate it. Start a new import from the original source if needed.")
+						: L10n.t("目标扫描件已不存在，任务不会恢复或重建已删除页面。请核对资料库后，从原始来源新建导入。", "The destination scan no longer exists; it will not be restored or recreated. Verify the library before importing again."))
+						.font(.system(size: 13, weight: .medium)).foregroundColor(ScanTheme.gold)
+						.accessibilityIdentifier("library.task.unavailable")
+				}
+				ForEach(missingSources, id: \.id) { source in
+					HStack(spacing: 10) {
+						Text(L10n.t("来源 \(source.selectionIndex + 1)", "Source \(source.selectionIndex + 1)"))
+						Button(L10n.t("重新选择文件", "Choose file again")) { beginReselectFile(source, task: pending) }
+						if [".jpg", ".jpeg", ".png", ".heic"].contains(where: { source.relativePath.lowercased().hasSuffix($0) }) {
+							Button(L10n.t("重新选择照片", "Choose photo again")) { beginReselectPhoto(source, task: pending) }
+						}
+					}
+					.font(.system(size: 12))
+				}
+				ForEach(missingIndices, id: \.self) { index in
+					HStack(spacing: 10) {
+						Text(L10n.t("未获取来源 \(index + 1)", "Source \(index + 1) was not acquired"))
+						if pending.acquisitionKind == "photos" {
+							Button(L10n.t("重新选照片", "Choose photo")) { beginMissingSourcePhoto(index, task: pending) }
+						} else if pending.acquisitionKind == "files" {
+							Button(L10n.t("重新选文件", "Choose file")) { beginMissingSourceFile(index, task: pending) }
+						} else {
+							Button(L10n.t("补拍此页", "Recapture this page")) { beginMissingSourceCamera(index, task: pending) }
+						}
+					}
+					.font(.system(size: 12))
+				}
+				if canContinueFromHome {
+					if !missingIndices.isEmpty {
+						Text(L10n.t("请先补齐上方缺失的来源，再继续导入。", "Provide the missing sources above before continuing the import."))
+							.font(.system(size: 13)).foregroundColor(ScanTheme.muted)
+							.accessibilityIdentifier("library.task.needsSources")
+					}
+					Button(L10n.t("继续导入", "Continue import")) { resumeImport(pending) }
+						.buttonStyle(.borderedProminent).tint(ScanTheme.cta)
+						.disabled(!missingIndices.isEmpty)
+						.accessibilityIdentifier("library.task.resume")
+				}
+				if !pending.firstPageCommitInFlight, !targetMissing, !missingIndices.isEmpty, !pending.sources.isEmpty {
+					Button(L10n.t("仅导入已获取来源并结束任务…", "Import acquired sources only and end task…")) { partialImportTask = pending }
+						.font(.system(size: 13, weight: .medium)).accessibilityIdentifier("library.task.partialFinish")
+				}
+			}
+			.padding(16).frame(maxWidth: .infinity, alignment: .leading)
+			.background(ScanTheme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+			.overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(ScanTheme.line, lineWidth: 1))
 		}
 	}
 	
@@ -199,6 +458,28 @@ struct HomeView: View {
 			VStack(alignment: .leading, spacing: 16) {
 				searchField.padding(.top, 8)
 				filterRow
+				pendingImportRecoveryCard
+				otherTaskRecoveryCards
+				NavigationLink(destination: ScanReceiptsView()) {
+					HStack(spacing: 10) {
+						Image(systemName: "receipt")
+						Text(L10n.t("收据台账与报销", "Receipts and reimbursement"))
+						Spacer()
+						Image(systemName: "chevron.right").font(.system(size: 12, weight: .semibold))
+					}
+					.font(.system(size: 15, weight: .semibold)).foregroundColor(ScanTheme.ink)
+					.padding(14).background(ScanTheme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+					.overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(ScanTheme.line, lineWidth: 1))
+				}
+				.buttonStyle(.plain)
+				.accessibilityIdentifier("library.receipts")
+				Button { showingLibraryTools = true } label: {
+					Label(L10n.t("资料夹、标签与日期", "Folders, tags & dates"), systemImage: "line.3.horizontal.decrease.circle")
+						.font(.system(size: 14, weight: .semibold))
+						.foregroundColor(ScanTheme.ink)
+				}
+					.frame(minHeight: 40)
+					.accessibilityIdentifier("library.tools.open")
 				if visibleScans.isEmpty {
 					VStack(spacing: 14) {
 						Text(searchText.isEmpty
@@ -206,10 +487,14 @@ struct HomeView: View {
 							 : L10n.t("没有找到「\(searchText)」", "No results for “\(searchText)”"))
 							.font(.system(size: 16))
 							.foregroundColor(ScanTheme.muted)
-						if filter != .all || !searchText.isEmpty {
+						if hasLibraryFilter {
 							Button {
 								filter = .all
 								searchText = ""
+								selectedFolderID = nil
+								selectedTags = []
+								startDate = nil
+								endDate = nil
 							} label: {
 								Text(L10n.t("查看全部", "Show all"))
 									.font(.system(size: 15, weight: .semibold))
@@ -225,16 +510,23 @@ struct HomeView: View {
 					.padding(.top, 48)
 				} else {
 					ForEach(visibleScans, id: \.objectID) { scan in
-						NavigationLink(destination: ScanDetailView(scan: scan)) {
+						NavigationLink(destination: ScanDetailView(scan: scan, initialMatch: scan.searchMatches(searchText).first)) {
 							ScanRowCard(scan: scan, searchText: searchText)
 						}
 						.buttonStyle(.plain)
+						.accessibilityIdentifier("library.scan.\(scan.id?.uuidString.lowercased() ?? "missing")")
 						.contextMenu {
 							Button {
 								scan.fave.toggle()
 								ScanSave.context(viewContext)
 							} label: {
 								Label(scan.fave ? L10n.t("取消收藏", "Unfavorite") : L10n.t("收藏", "Favorite"), systemImage: scan.fave ? "star.slash" : "star")
+							}
+							Button {
+								scan.pinned.toggle()
+								ScanSave.context(viewContext)
+							} label: {
+								Label(scan.pinned ? L10n.t("取消置顶", "Unpin") : L10n.t("置顶", "Pin"), systemImage: scan.pinned ? "pin.slash" : "pin")
 							}
 							Button(role: .destructive) {
 								pendingDelete = scan
@@ -278,9 +570,10 @@ struct HomeView: View {
 			Image(systemName: "magnifyingglass").foregroundColor(ScanTheme.muted)
 			TextField(L10n.t("搜索标题或识别文字", "Search titles or text"), text: $searchText)
 				.foregroundColor(ScanTheme.ink)
+				.accessibilityIdentifier("library.search")
 		}
 		.padding(.horizontal, 14)
-		.frame(height: 44)
+		.frame(minHeight: 44)
 		.background(ScanTheme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
 		.overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(ScanTheme.line, lineWidth: 1))
 	}
@@ -295,8 +588,12 @@ struct HomeView: View {
 				}
 				Divider()
 				Button { pickPhotos() } label: { Label(L10n.t("从相册导入", "Import photos"), systemImage: "photo.on.rectangle") }
-				Button { showFileImporter = true } label: { Label(L10n.t("从文件导入", "Import files"), systemImage: "folder") }
+					.accessibilityIdentifier("library.import.photos")
+				Button { beginNormalFileImport() } label: { Label(L10n.t("从文件导入", "Import files"), systemImage: "folder") }
+					.accessibilityIdentifier("library.import.files")
 				Button { showLiveText = true } label: { Label(L10n.t("识字 / 扫码", "Live text"), systemImage: "text.viewfinder") }
+				Divider()
+				Button { showingLibraryTools = true } label: { Label(L10n.t("资料夹与标签", "Folders & tags"), systemImage: "folder.badge.gearshape") }
 			} label: {
 				Image(systemName: "plus")
 					.font(.system(size: 18, weight: .semibold))
@@ -307,6 +604,7 @@ struct HomeView: View {
 			}
 			.accessibilityLabel(L10n.t("更多扫描方式", "More ways to scan"))
 			.accessibilityHint(L10n.t("扫描收据、证件，或从相册、文件导入，也可识字扫码", "Scan receipts or IDs, import from Photos or Files, or scan live text"))
+			.accessibilityIdentifier("library.quickActions")
 			
 			Button { startScan() } label: {
 				HStack(spacing: 10) {
@@ -319,6 +617,7 @@ struct HomeView: View {
 				.background(ScanTheme.cta, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
 			}
 			.accessibilityLabel(L10n.t("开始扫描", "Start Scan"))
+			.accessibilityIdentifier("library.scan.start")
 		}
 	}
 	
@@ -328,101 +627,453 @@ struct HomeView: View {
 			appState.viewState = .Page
 		}
 	}
-	
-	func pickPhotos() {
-		showPhotoPicker = true
+
+	private func beginPackagePhotos(for item: ScanPackageItem, category: ScanCategory) {
+		guard !isPackageImportBusy,
+			let operation = packageImportState.begin(targetItemID: item.objectID, category: category, kind: .photos) else { return }
+		recoverySelection.cancel()
+		packageImportMessage = nil
+		photoPickerOperation = operation
+		packagePhotoPickerPresented = true
 	}
-	
-	func importPhotos(_ items: [PhotosPickerItem]) {
-		guard !items.isEmpty else { return }
-		photoItems = []
-		isImporting = true
-		Task {
-			var payloads: [Data] = []
-			for item in items {
-				if let data = try? await item.loadTransferable(type: Data.self) {
-					payloads.append(data)
-				}
-			}
-			// 解码和缩放放在后台，20 张 iCloud 照片在主线程做会把界面冻住十几秒。
-			let images = await Task.detached(priority: .userInitiated) {
-				payloads.compactMap { UIImage(data: $0) }
-			}.value
-			await MainActor.run {
-				finishImport(images: images, requested: items.count)
-			}
-		}
+
+	private func beginPackageFiles(for item: ScanPackageItem, category: ScanCategory) {
+		guard !isPackageImportBusy, let operation = packageImportState.begin(targetItemID: item.objectID, category: category, kind: .files) else { return }
+		recoverySelection.cancel()
+		packageImportMessage = nil
+		filePickerOperation = operation
+		showFileImporter = true
 	}
-	
-	func importFiles(_ result: Result<[URL], Error>) {
-		switch result {
-		case .failure(let error):
-			// 用户点「取消」也会走到这里，不该报错吓人。
-			guard (error as NSError).code != NSUserCancelledError else { return }
-			appState.presentError(.importFailed)
-		case .success(let urls):
-			guard !urls.isEmpty else { return }
-			isImporting = true
-			var copies: [URL] = []
-			for url in urls {
-				let accessed = url.startAccessingSecurityScopedResource()
-				defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-				let ext = url.pathExtension.isEmpty ? "bin" : url.pathExtension
-				let dest = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + "." + ext)
-				if (try? FileManager.default.copyItem(at: url, to: dest)) != nil {
-					copies.append(dest)
-				}
+
+	private func beginPackageCamera(for item: ScanPackageItem, category: ScanCategory) {
+		guard !isPackageImportBusy, let operation = packageImportState.begin(targetItemID: item.objectID, category: category, kind: .camera) else { return }
+		packageImportMessage = nil
+		let accepted = CameraScanViewModel.shared.present(.create(category, packageOperation: operation, onSaved: { scanID in
+			guard self.finishPackageImport(operation) else { return }
+			guard let scan = try? viewContext.existingObject(with: scanID) as? Scan else {
+				packageImportMessage = L10n.t("扫描件已保存，但目标条目已不存在。", "The scan was saved, but its package item no longer exists.")
+				return
 			}
-			let requested = urls.count
-			let copyFailures = requested - copies.count
-			Task {
-				let imported = await Task.detached(priority: .userInitiated) {
-					defer { copies.forEach { try? FileManager.default.removeItem(at: $0) } }
-					let context = PersistenceController.shared.container.newBackgroundContext()
-					context.mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
-					return ScanImport.files(copies, in: context)
-				}.value
-				await MainActor.run {
-					finishFileImport(imported, copyFailures: copyFailures)
-				}
-			}
-		}
-	}
-	
-	func finishImport(images: [UIImage], requested: Int, extraDropped: Int = 0) {
-		isImporting = false
-		guard !images.isEmpty else {
-			appState.presentError(.importFailed)
-			return
-		}
-		if let scan = ScanImport.images(images) {
-			appState.openScan = scan
-			// 部分失败时也要说一声，别让用户以为 20 张全进来了。
-			let missing = extraDropped > 0 ? extraDropped : max(0, requested - images.count)
-			if missing > 0 {
-				appState.presentError(.partialImport(missing))
-			}
-		} else {
-			appState.presentError(.importFailed)
+			_ = associateImportedScan(scan, itemID: operation.targetItemID)
+		}, onCancelled: {
+			_ = self.finishPackageImport(operation)
+		}))
+		if !accepted {
+			_ = finishPackageImport(operation)
+			packageImportMessage = L10n.t("相机当前正忙，请稍后再试。", "The camera is busy. Try again shortly.")
 		}
 	}
 
-	func finishFileImport(
-		_ result: (scanID: NSManagedObjectID?, importedPages: Int, droppedItems: Int),
-		copyFailures: Int
-	) {
-		isImporting = false
-		guard let scanID = result.scanID,
-			  let scan = try? viewContext.existingObject(with: scanID) as? Scan else {
+	@discardableResult
+	private func finishPackageImport(_ operation: ScanPackageImportOperation) -> Bool {
+		guard packageImportState.finish(operation.id) != nil else { return false }
+		if photoPickerOperation?.id == operation.id { photoPickerOperation = nil }
+		if filePickerOperation?.id == operation.id { filePickerOperation = nil }
+		return true
+	}
+
+	@discardableResult
+	private func associateImportedScan(_ scan: Scan, itemID: NSManagedObjectID) -> Bool {
+		do {
+			guard let scanID = scan.id,
+				let item = try viewContext.existingObject(with: itemID) as? ScanPackageItem,
+				!item.isDeleted, item.package != nil else { throw ScanPackageError.invalidRelationship }
+			if item.sourcesArray.contains(where: { $0.scan?.id == scanID }) {
+				packageImportMessage = nil
+				return true
+			}
+			try ScanPackageImportTarget.associateSavedScan(scan, itemID: itemID, in: viewContext)
+			packageImportMessage = nil
+			return true
+		} catch {
+			let targetExists = (try? viewContext.existingObject(with: itemID) as? ScanPackageItem).map { !$0.isDeleted && $0.package != nil } ?? false
+			packageImportMessage = targetExists
+				? L10n.t("扫描件已保存，但没能关联到清单条目。", "The scan was saved, but could not be linked to the checklist item.")
+				: L10n.t("扫描件已保存，但目标条目已不存在。", "The scan was saved, but its package item no longer exists.")
+			return false
+		}
+	}
+	
+	func pickPhotos() {
+		recoverySelection.cancel()
+		if let previous = photoPickerOperation { _ = finishPackageImport(previous) }
+		photoPickerOperation = nil
+		showPhotoPicker = true
+	}
+
+	private func beginNormalFileImport() {
+		recoverySelection.cancel()
+		filePickerOperation = nil
+		showFileImporter = true
+	}
+	
+	func importPhotos(_ items: [PhotosPickerItem], packageOperation: ScanPackageImportOperation? = nil) {
+		guard !items.isEmpty else { return }
+		if let packageOperation, !packageImportState.accepts(packageOperation.id) { return }
+		guard items.count <= 100 else {
+			let error = ScanTaskError.tooManySources
+			packageImportMessage = error.localizedDescription
+			appState.presentError(.taskRecoveryFailed(error.localizedDescription))
+			if let packageOperation { _ = finishPackageImport(packageOperation) }
+			return
+		}
+		photoItems = []
+		let category = packageOperation?.category ?? appState.pendingCategory
+		let packageItemID = packageOperation.flatMap { packageItemUUID(for: $0) }
+		if let packageOperation, packageItemID == nil {
+			_ = finishPackageImport(packageOperation)
+			packageImportMessage = L10n.t("目标清单条目已不存在，未开始导入；请重新选择目标。", "The checklist item no longer exists. Import did not start; choose a target again.")
+			return
+		}
+		let checkpoint: ScanTaskCheckpoint
+		do {
+			checkpoint = try taskStore.createImport(category: category, operationID: packageOperation?.id, packageItemID: packageItemID, requestedSourceCount: items.count)
+		} catch {
+			if let packageOperation { _ = finishPackageImport(packageOperation) }
+			packageImportMessage = error.localizedDescription
+			appState.presentError(.taskRecoveryFailed(error.localizedDescription))
+			return
+		}
+		do { try taskStore.update(checkpoint.id) { $0.acquisitionKind = "photos" } }
+		catch {
+			if let packageOperation { _ = finishPackageImport(packageOperation) }
+			packageImportMessage = L10n.t("来源记录失败；已保留导入检查点，可稍后恢复。", "Could not record the source type. The import checkpoint was kept for recovery.")
+			Task { await refreshPendingImports() }
 			appState.presentError(.importFailed)
 			return
 		}
-		OcrQueue.shared.enqueue(scan, setTitleFromFirstPage: true)
-		appState.openScan = scan
-		let missing = result.droppedItems + copyFailures
-		if missing > 0 {
-			appState.presentError(.partialImport(missing))
+		isImporting = true
+		importProgressTotal = nil
+		importProgressHandled = 0
+		let store = taskStore
+		importTaskHandle = Task {
+			var acquired = 0
+			var missing = 0
+			var storageLimitMessage: String?
+			for (index, item) in items.enumerated() {
+				guard !Task.isCancelled else { missing += items.count - index; break }
+				importProgressLabel = L10n.t("正在保留照片来源（\(index + 1)/\(items.count)）", "Saving photo source (\(index + 1)/\(items.count))")
+				do {
+					guard let transferred = try await item.loadTransferable(type: ScanPhotoImportFile.self) else { missing += 1; continue }
+					defer { try? transferred.cleanup() }
+					guard !Task.isCancelled else { missing += items.count - index; break }
+					_ = try await Task.detached(priority: .utility) {
+						try store.stageFile(transferred.fileURL, for: checkpoint.id, selectionIndex: index)
+					}.value
+					acquired += 1
+				} catch let error as ScanTaskError where error.isStorageLimit {
+					missing += 1
+					storageLimitMessage = storageLimitMessage ?? error.localizedDescription
+					if error.stopsAcquisitionAfterLimitFailure { missing += items.count - index - 1; break }
+				} catch {
+					missing += 1
+				}
+			}
+			do { _ = try store.finishAcquisition(checkpoint.id) }
+			catch {
+				await finishFailedImport(packageOperation: packageOperation, error: error)
+				return
+			}
+			if Task.isCancelled {
+				await finishPausedImport(checkpoint.id, savedPages: 0, packageOperation: packageOperation, missingSources: missing)
+				return
+			}
+			if let storageLimitMessage {
+				await finishPausedImport(checkpoint.id, savedPages: 0, packageOperation: packageOperation, missingSources: missing, reason: storageLimitMessage)
+				appState.presentError(.taskRecoveryFailed(storageLimitMessage))
+				return
+			}
+			guard acquired > 0 else {
+				try? store.update(checkpoint.id) { $0.state = .paused }
+				await finishPausedImport(checkpoint.id, savedPages: 0, packageOperation: packageOperation, missingSources: missing)
+				return
+			}
+			await executeImportTask(checkpoint.id, packageOperation: packageOperation)
 		}
+	}
+	
+	func importFiles(_ result: Result<[URL], Error>, packageOperation: ScanPackageImportOperation? = nil) {
+		if let packageOperation, !packageImportState.accepts(packageOperation.id) { return }
+		switch result {
+		case .failure(let error):
+			// 用户点「取消」也会走到这里，不该报错吓人。
+			if let packageOperation { _ = finishPackageImport(packageOperation) }
+			guard (error as NSError).code != NSUserCancelledError else { return }
+			packageImportMessage = L10n.t("导入失败，材料包未更改。", "Import failed; the package was not changed.")
+			appState.presentError(.importFailed)
+		case .success(let urls):
+			guard !urls.isEmpty else { if let packageOperation { _ = finishPackageImport(packageOperation) }; return }
+			guard urls.count <= 100 else {
+				let error = ScanTaskError.tooManySources
+				packageImportMessage = error.localizedDescription
+				appState.presentError(.taskRecoveryFailed(error.localizedDescription))
+				if let packageOperation { _ = finishPackageImport(packageOperation) }
+				return
+			}
+			let category = packageOperation?.category ?? appState.pendingCategory
+			let packageItemID = packageOperation.flatMap { packageItemUUID(for: $0) }
+			if let packageOperation, packageItemID == nil {
+				_ = finishPackageImport(packageOperation)
+				packageImportMessage = L10n.t("目标清单条目已不存在，未开始导入；请重新选择目标。", "The checklist item no longer exists. Import did not start; choose a target again.")
+				return
+			}
+			let checkpoint: ScanTaskCheckpoint
+			do {
+				checkpoint = try taskStore.createImport(category: category, operationID: packageOperation?.id, packageItemID: packageItemID, requestedSourceCount: urls.count)
+			} catch {
+				if let packageOperation { _ = finishPackageImport(packageOperation) }
+				packageImportMessage = error.localizedDescription
+				appState.presentError(.taskRecoveryFailed(error.localizedDescription))
+				return
+			}
+			do { try taskStore.update(checkpoint.id) { $0.acquisitionKind = "files" } }
+			catch {
+				if let packageOperation { _ = finishPackageImport(packageOperation) }
+				packageImportMessage = L10n.t("来源记录失败；已保留导入检查点，可稍后恢复。", "Could not record the source type. The import checkpoint was kept for recovery.")
+				Task { await refreshPendingImports() }
+				appState.presentError(.importFailed)
+				return
+			}
+			isImporting = true
+			importProgressTotal = nil
+			importProgressHandled = 0
+			let store = taskStore
+			importTaskHandle = Task {
+				var copied = 0
+				var failed = 0
+				var storageLimitMessage: String?
+				for (index, url) in urls.enumerated() {
+					guard !Task.isCancelled else { failed += urls.count - index; break }
+					importProgressLabel = L10n.t("正在保留文件来源（\(index + 1)/\(urls.count)）", "Saving file source (\(index + 1)/\(urls.count))")
+					let accessed = url.startAccessingSecurityScopedResource()
+					defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+					do {
+						_ = try await Task.detached(priority: .utility) {
+							try store.stageFile(url, for: checkpoint.id, selectionIndex: index)
+						}.value
+						copied += 1
+					} catch let error as ScanTaskError where error.isStorageLimit {
+						failed += 1
+						storageLimitMessage = storageLimitMessage ?? error.localizedDescription
+						if error.stopsAcquisitionAfterLimitFailure { failed += urls.count - index - 1; break }
+					} catch {
+						failed += 1
+					}
+				}
+				do { _ = try store.finishAcquisition(checkpoint.id) }
+				catch {
+					await finishFailedImport(packageOperation: packageOperation, error: error)
+					return
+				}
+				if Task.isCancelled {
+					await finishPausedImport(checkpoint.id, savedPages: 0, packageOperation: packageOperation, missingSources: failed)
+					return
+				}
+				if let storageLimitMessage {
+					await finishPausedImport(checkpoint.id, savedPages: 0, packageOperation: packageOperation, missingSources: failed, reason: storageLimitMessage)
+					appState.presentError(.taskRecoveryFailed(storageLimitMessage))
+					return
+				}
+				guard copied > 0 else {
+					await finishPausedImport(checkpoint.id, savedPages: 0, packageOperation: packageOperation, missingSources: failed)
+					return
+				}
+				await executeImportTask(checkpoint.id, packageOperation: packageOperation)
+			}
+		}
+	}
+
+	private func packageItemUUID(for operation: ScanPackageImportOperation) -> UUID? {
+		(try? viewContext.existingObject(with: operation.targetItemID) as? ScanPackageItem)?.id
+	}
+
+	private func resumeImport(_ checkpoint: ScanTaskCheckpoint) {
+		guard !isImporting else { return }
+		startImportTask(checkpoint.id, packageOperation: nil)
+	}
+
+	private func resumeOCR(_ checkpoint: ScanTaskCheckpoint, scan: Scan) async {
+		do {
+			let grant = try await accessSession.authorize(scans: [scan], reason: L10n.t("继续识别扫描件文字", "Continue recognizing scan text"))
+			guard OcrQueue.shared.resume(checkpoint, for: scan, access: accessSession, grant: grant) else {
+				throw ScanTaskError.editedPage
+			}
+		} catch { appState.presentError(.cameraFailed(error.localizedDescription)) }
+	}
+
+	private func beginReselectFile(_ source: ScanImportSource, task: ScanTaskCheckpoint) {
+		_ = recoverySelection.begin(taskID: task.id, target: .source(source.id))
+		filePickerOperation = nil
+		showFileImporter = true
+	}
+
+	private func beginReselectPhoto(_ source: ScanImportSource, task: ScanTaskCheckpoint) {
+		_ = recoverySelection.begin(taskID: task.id, target: .source(source.id))
+		photoPickerOperation = nil
+		photoItems = []
+		showPhotoPicker = true
+	}
+
+	private func beginMissingSourceFile(_ index: Int, task: ScanTaskCheckpoint) {
+		_ = recoverySelection.begin(taskID: task.id, target: .selection(index))
+		filePickerOperation = nil
+		showFileImporter = true
+	}
+
+	private func beginMissingSourcePhoto(_ index: Int, task: ScanTaskCheckpoint) {
+		_ = recoverySelection.begin(taskID: task.id, target: .selection(index))
+		photoPickerOperation = nil
+		photoItems = []
+		showPhotoPicker = true
+	}
+
+	private func beginMissingSourceCamera(_ index: Int, task: ScanTaskCheckpoint) {
+		_ = CameraScanViewModel.shared.present(.resumeImport(taskID: task.id, selectionIndex: index))
+	}
+
+	private func handleRecoveryFile(_ result: Result<[URL], Error>, selection: ScanRecoverySelection) {
+		guard recoverySelection.accepts(selection.id) else { return }
+		defer { clearRecoverySelection(selection.id) }
+		guard case .success(let urls) = result, let url = urls.first else { return }
+		let accessed = url.startAccessingSecurityScopedResource()
+		defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+		do {
+			switch selection.target {
+			case .source(let sourceID): try taskStore.replaceMissingSource(sourceID, in: selection.taskID, withFile: url)
+			case .selection(let index): try taskStore.stageRecoveredFile(url, for: selection.taskID, selectionIndex: index)
+			}
+			Task { await refreshPendingImports() }
+		} catch {
+			packageImportMessage = L10n.t("所选内容与原任务不匹配，未继续导入。", "The selected content does not match the task; import was not resumed.")
+		}
+	}
+
+	private func handleRecoveryPhoto(_ items: [PhotosPickerItem], selection: ScanRecoverySelection) {
+		guard recoverySelection.accepts(selection.id), let item = items.first else { clearRecoverySelection(selection.id); return }
+		Task {
+			defer { clearRecoverySelection(selection.id) }
+			do {
+				guard let transferred = try await item.loadTransferable(type: ScanPhotoImportFile.self) else { throw ScanTaskError.missingSource }
+				defer { try? transferred.cleanup() }
+				guard !Task.isCancelled else { throw CancellationError() }
+				switch selection.target {
+				case .source(let sourceID): try taskStore.replaceMissingSource(sourceID, in: selection.taskID, withFile: transferred.fileURL)
+				case .selection(let index): try taskStore.stageRecoveredFile(transferred.fileURL, for: selection.taskID, selectionIndex: index)
+				}
+				await refreshPendingImports()
+			} catch {
+				packageImportMessage = error.localizedDescription
+				if let taskError = error as? ScanTaskError { appState.presentError(.taskRecoveryFailed(taskError.localizedDescription)) }
+			}
+		}
+	}
+
+	private func clearRecoverySelection(_ id: UUID) {
+		_ = recoverySelection.finish(id)
+	}
+
+	private func startImportTask(_ id: UUID, packageOperation: ScanPackageImportOperation?) {
+		guard !isImporting else { return }
+		isImporting = true
+		importProgressHandled = 0
+		importProgressTotal = nil
+		importProgressLabel = L10n.t("正在准备导入…", "Preparing to import…")
+		importTaskHandle = Task { await executeImportTask(id, packageOperation: packageOperation) }
+	}
+
+	private func executeImportTask(_ id: UUID, packageOperation: ScanPackageImportOperation?) async {
+		do {
+			let result = try await ScanImport.runTask(id: id, store: taskStore, context: viewContext, access: accessSession) { handled, total, saved in
+				self.importProgressHandled = handled
+				self.importProgressTotal = total
+				if let total {
+					self.importProgressLabel = L10n.t("已保存 \(saved) 页 · 已处理 \(handled)/\(total)", "Saved \(saved) pages · Processed \(handled)/\(total)")
+				} else {
+					self.importProgressLabel = L10n.t("已保存 \(saved) 页", "Saved \(saved) pages")
+				}
+			}
+			isImporting = false
+			importTaskHandle = nil
+			await refreshPendingImports()
+			guard let scanID = result.scanID, let scan = try findScan(scanID) else {
+				await finishFailedImport(packageOperation: packageOperation, error: ScanTaskError.missingDestination)
+				return
+			}
+			if result.packageAssociationSucceeded != false {
+				OcrQueue.shared.enqueue(scan, setTitleFromFirstPage: true, grant: nil)
+			}
+			let isPackageTask = packageOperation != nil || result.packageAssociationSucceeded != nil
+			if let packageOperation {
+				guard finishPackageImport(packageOperation) else { return }
+			}
+			if isPackageTask {
+				if result.packageAssociationSucceeded == false {
+					packageImportMessage = L10n.t("扫描件已保存，但清单关联失败；来源和检查点已保留，可稍后继续。", "The scan was saved, but linking failed. Sources and the checkpoint were kept so you can resume later.")
+				}
+			} else {
+				appState.openScan = scan
+			}
+			let missing = result.droppedPages + result.droppedSources + result.skippedOverLimit + result.missingAcquisitionCount
+			if missing > 0 { appState.presentError(.partialImport(missing)) }
+		} catch is CancellationError {
+			try? taskStore.update(id) { $0.state = .paused }
+			let count = (try? taskStore.checkpoint(id: id).orderedPageReferences.count) ?? 0
+			await finishPausedImport(id, savedPages: count, packageOperation: packageOperation, missingSources: 0)
+		} catch ScanTaskError.acquisitionIncomplete {
+			try? taskStore.update(id) { $0.state = .paused }
+			let checkpoint = try? taskStore.checkpoint(id: id)
+			let count = checkpoint?.orderedPageReferences.count ?? 0
+			let missing = checkpoint?.missingSelectionIndices?.count ?? 0
+			await finishPausedImport(id, savedPages: count, packageOperation: packageOperation, missingSources: missing)
+		} catch {
+			try? taskStore.update(id) { $0.state = .failed }
+			await finishFailedImport(packageOperation: packageOperation, error: error)
+		}
+	}
+
+	private func finishPausedImport(_ id: UUID, savedPages: Int, packageOperation: ScanPackageImportOperation?, missingSources: Int, reason: String? = nil) async {
+		isImporting = false
+		importTaskHandle = nil
+		if let packageOperation { _ = finishPackageImport(packageOperation) }
+		let paused = L10n.t("导入已暂停，已保存 \(savedPages) 页；可稍后继续。\(missingSources > 0 ? "另有 \(missingSources) 个来源需重新选择。" : "")", "Import paused with \(savedPages) saved pages. You can continue later.\(missingSources > 0 ? " \(missingSources) sources need to be selected again." : "")")
+		packageImportMessage = [paused, reason].compactMap { $0 }.joined(separator: " ")
+		await refreshPendingImports()
+	}
+
+	private func finishFailedImport(packageOperation: ScanPackageImportOperation?, error: Error) async {
+		isImporting = false
+		importTaskHandle = nil
+		if let packageOperation { _ = finishPackageImport(packageOperation) }
+		if let taskError = error as? ScanTaskError {
+			packageImportMessage = taskError.localizedDescription
+			appState.presentError(.taskRecoveryFailed(taskError.localizedDescription))
+		} else {
+			packageImportMessage = L10n.t("导入失败，已保存内容仍保留；可稍后重试。", "Import failed. Saved pages were kept; you can retry later.")
+			appState.presentError(.importFailed)
+		}
+		await refreshPendingImports()
+	}
+
+	private func refreshPendingImports() async {
+		do {
+			pendingImportTasks = try taskStore.loadPending()
+			let imports = pendingImportChoices
+			if !imports.contains(where: { $0.id == selectedPendingImportTaskID }) {
+				selectedPendingImportTaskID = imports.first?.id
+			}
+		}
+		catch {
+			pendingImportTasks = []
+			selectedPendingImportTaskID = nil
+			appState.presentError(.taskRecoveryFailed(error.localizedDescription))
+		}
+	}
+
+	private func findScan(_ id: UUID) throws -> Scan? {
+		let request = NSFetchRequest<Scan>(entityName: "Scan")
+		request.predicate = NSPredicate(format: "id == %@", id as NSUUID)
+		request.fetchLimit = 1
+		return try viewContext.fetch(request).first
 	}
 }
 
@@ -442,12 +1093,16 @@ struct ScanRowCard: View {
 				if scan.fave {
 					Image(systemName: "star.fill").foregroundColor(ScanTheme.gold).font(.system(size: 13))
 				}
+				if scan.pinned {
+					Image(systemName: "pin.fill").foregroundColor(ScanTheme.gold).font(.system(size: 13))
+				}
 				Text(scan.title?.isEmpty == false ? scan.title! : L10n.t("未命名", "Untitled"))
 					.font(.system(size: 17, weight: .semibold))
 					.foregroundColor(ScanTheme.ink)
 					.lineLimit(1)
 				Spacer(minLength: 8)
 				Text(L10n.t("\(scan.capturesArray.count) 页", "\(scan.capturesArray.count) pages"))
+					.accessibilityIdentifier("scan.pageCount")
 					.font(.system(size: 13, weight: .medium))
 					.foregroundColor(ScanTheme.muted)
 			}
@@ -506,14 +1161,33 @@ struct ScanRowCard: View {
 
 struct ScanCardThumb: View {
 	var image: UIImage?
+	var highlightRect: CGRect?
+	var highlightTurns: Int16 = 0
 	
 	var body: some View {
-		ZStack {
-			RoundedRectangle(cornerRadius: 8, style: .continuous).fill(ScanTheme.canvas)
-			if let image {
-				Image(uiImage: image).resizable().scaledToFill()
-			} else {
-				Image(systemName: "doc").font(.system(size: 16)).foregroundColor(ScanTheme.muted)
+		GeometryReader { geometry in
+			ZStack(alignment: .topLeading) {
+				RoundedRectangle(cornerRadius: 8, style: .continuous).fill(ScanTheme.canvas)
+				if let image {
+					Image(uiImage: image).resizable().scaledToFill()
+						.frame(width: geometry.size.width, height: geometry.size.height)
+						.clipped()
+				} else {
+					Image(systemName: "doc").font(.system(size: 16)).foregroundColor(ScanTheme.muted)
+						.frame(maxWidth: .infinity, maxHeight: .infinity)
+				}
+				if let highlightRect, let cgImage = image?.cgImage {
+					let rect = ScanPageGeometry.aspectFillRect(
+						highlightRect,
+						sourceSize: CGSize(width: cgImage.width, height: cgImage.height),
+						clockwiseQuarterTurns: highlightTurns,
+						containerSize: geometry.size
+					)
+					RoundedRectangle(cornerRadius: 2)
+						.fill(ScanTheme.gold.opacity(0.48))
+						.frame(width: rect.width, height: rect.height)
+						.position(x: rect.midX, y: rect.midY)
+				}
 			}
 		}
 		.frame(width: 64, height: 84)

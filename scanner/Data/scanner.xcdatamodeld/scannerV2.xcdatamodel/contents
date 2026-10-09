@@ -1,0 +1,84 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<model type="com.apple.IDECoreDataModeler.DataModel" documentVersion="1.0" lastSavedToolsVersion="21279" systemVersion="21G83" minimumToolsVersion="Automatic" sourceLanguage="Swift" usedWithCloudKit="YES" userDefinedModelVersionIdentifier="v2">
+    <entity name="Scan" representedClassName="Scan" syncable="YES" codeGenerationType="class" coreSpotlightDisplayNameExpression="title">
+        <attribute name="amountText" optional="YES" attributeType="String"/>
+        <attribute name="categoryRaw" optional="YES" attributeType="String"/>
+        <attribute name="deletedAt" optional="YES" attributeType="Date" usesScalarValueType="NO"/>
+        <attribute name="fave" optional="YES" attributeType="Boolean" usesScalarValueType="YES"/>
+        <attribute name="id" optional="YES" attributeType="UUID" usesScalarValueType="NO"/>
+        <attribute name="lastUpdate" optional="YES" attributeType="Date" usesScalarValueType="NO"/>
+        <attribute name="locked" optional="YES" attributeType="Boolean" usesScalarValueType="YES"/>
+        <attribute name="merchant" optional="YES" attributeType="String"/>
+        <attribute name="pinned" optional="YES" attributeType="Boolean" usesScalarValueType="YES" defaultValueString="NO"/>
+        <attribute name="tagsJSON" optional="YES" attributeType="String"/>
+        <attribute name="receiptCurrency" optional="YES" attributeType="String"/>
+        <attribute name="receiptConfirmedAt" optional="YES" attributeType="Date" usesScalarValueType="NO"/>
+        <attribute name="reimbursementRaw" optional="YES" attributeType="String"/>
+        <attribute name="receiptDate" optional="YES" attributeType="Date" usesScalarValueType="NO"/>
+        <attribute name="timestamp" optional="YES" attributeType="Date" usesScalarValueType="NO"/>
+        <attribute name="title" optional="YES" attributeType="String" spotlightIndexingEnabled="YES"/>
+        <attribute name="watermarkText" optional="YES" attributeType="String"/>
+        <relationship name="captures" optional="YES" toMany="YES" deletionRule="Cascade" destinationEntity="ScanCapture" inverseName="parent" inverseEntity="ScanCapture"/>
+        <relationship name="folder" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="ScanFolder" inverseName="scans" inverseEntity="ScanFolder"/>
+        <relationship name="packageSources" optional="YES" toMany="YES" deletionRule="Nullify" destinationEntity="ScanPackageSource" inverseName="scan" inverseEntity="ScanPackageSource"/>
+    </entity>
+    <entity name="ScanCapture" representedClassName="ScanCapture" syncable="YES" codeGenerationType="class">
+        <attribute name="deletedAt" optional="YES" attributeType="Date" usesScalarValueType="NO"/>
+        <attribute name="id" optional="YES" attributeType="UUID" usesScalarValueType="NO"/>
+        <attribute name="imageData" optional="YES" attributeType="Binary" allowsExternalBinaryDataStorage="YES"/>
+        <attribute name="rotationQuarterTurns" optional="YES" attributeType="Integer 16" defaultValueString="0" usesScalarValueType="YES"/>
+        <attribute name="imageRevision" optional="YES" attributeType="Integer 32" defaultValueString="0" usesScalarValueType="YES"/>
+        <attribute name="contentRevision" optional="YES" attributeType="Integer 32" defaultValueString="0" usesScalarValueType="YES"/>
+        <attribute name="ocrRevision" optional="YES" attributeType="Integer 32" defaultValueString="-1" usesScalarValueType="YES"/>
+        <attribute name="ocrStateRaw" optional="YES" attributeType="String"/>
+        <attribute name="importTaskID" optional="YES" attributeType="UUID" usesScalarValueType="NO"/>
+        <attribute name="importSourceID" optional="YES" attributeType="UUID" usesScalarValueType="NO"/>
+        <attribute name="importPageIndex" optional="YES" attributeType="Integer 32" defaultValueString="-1" usesScalarValueType="YES"/>
+        <attribute name="order" optional="YES" attributeType="Integer 32" defaultValueString="0" usesScalarValueType="YES"/>
+        <attribute name="thumbnailData" optional="YES" attributeType="Binary"/>
+        <attribute name="timestamp" optional="YES" attributeType="Date" usesScalarValueType="NO"/>
+        <relationship name="parent" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="Scan" inverseName="captures" inverseEntity="Scan"/>
+        <relationship name="recognizedItems" optional="YES" toMany="YES" deletionRule="Cascade" destinationEntity="ScanRecognizedItem" inverseName="parent" inverseEntity="ScanRecognizedItem"/>
+    </entity>
+    <entity name="ScanRecognizedItem" representedClassName="ScanRecognizedItem" syncable="YES" codeGenerationType="class" coreSpotlightDisplayNameExpression="transcript">
+        <attribute name="boxHeight" optional="YES" attributeType="Double" defaultValueString="0.0" usesScalarValueType="YES"/>
+        <attribute name="boxWidth" optional="YES" attributeType="Double" defaultValueString="0.0" usesScalarValueType="YES"/>
+        <attribute name="boxX" optional="YES" attributeType="Double" defaultValueString="0.0" usesScalarValueType="YES"/>
+        <attribute name="boxY" optional="YES" attributeType="Double" defaultValueString="0.0" usesScalarValueType="YES"/>
+        <attribute name="correctedText" optional="YES" attributeType="String"/>
+        <attribute name="isSuppressed" optional="YES" attributeType="Boolean" usesScalarValueType="YES" defaultValueString="NO"/>
+        <attribute name="id" optional="YES" attributeType="UUID" usesScalarValueType="NO"/>
+        <attribute name="order" optional="YES" attributeType="Integer 32" defaultValueString="0" usesScalarValueType="YES"/>
+        <attribute name="timestamp" optional="YES" attributeType="Date" usesScalarValueType="NO"/>
+        <attribute name="transcript" optional="YES" attributeType="String" spotlightIndexingEnabled="YES"/>
+        <relationship name="parent" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="ScanCapture" inverseName="recognizedItems" inverseEntity="ScanCapture"/>
+    </entity>
+    <entity name="ScanFolder" representedClassName="ScanFolder" syncable="YES" codeGenerationType="class">
+        <attribute name="createdAt" optional="YES" attributeType="Date" usesScalarValueType="NO"/>
+        <attribute name="id" optional="YES" attributeType="UUID" usesScalarValueType="NO"/>
+        <attribute name="name" optional="YES" attributeType="String"/>
+        <attribute name="pinned" optional="YES" attributeType="Boolean" usesScalarValueType="YES" defaultValueString="NO"/>
+        <relationship name="scans" optional="YES" toMany="YES" deletionRule="Nullify" destinationEntity="Scan" inverseName="folder" inverseEntity="Scan"/>
+    </entity>
+    <entity name="ScanPackage" representedClassName="ScanPackage" syncable="YES" codeGenerationType="class">
+        <attribute name="createdAt" optional="YES" attributeType="Date" usesScalarValueType="NO"/>
+        <attribute name="id" optional="YES" attributeType="UUID" usesScalarValueType="NO"/>
+        <attribute name="name" optional="YES" attributeType="String"/>
+        <attribute name="updatedAt" optional="YES" attributeType="Date" usesScalarValueType="NO"/>
+        <relationship name="items" optional="YES" toMany="YES" deletionRule="Cascade" destinationEntity="ScanPackageItem" inverseName="package" inverseEntity="ScanPackageItem"/>
+    </entity>
+    <entity name="ScanPackageItem" representedClassName="ScanPackageItem" syncable="YES" codeGenerationType="class">
+        <attribute name="id" optional="YES" attributeType="UUID" usesScalarValueType="NO"/>
+        <attribute name="order" optional="YES" attributeType="Integer 32" defaultValueString="0" usesScalarValueType="YES"/>
+        <attribute name="required" optional="YES" attributeType="Boolean" usesScalarValueType="YES" defaultValueString="NO"/>
+        <attribute name="title" optional="YES" attributeType="String"/>
+        <relationship name="package" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="ScanPackage" inverseName="items" inverseEntity="ScanPackage"/>
+        <relationship name="sources" optional="YES" toMany="YES" deletionRule="Cascade" destinationEntity="ScanPackageSource" inverseName="item" inverseEntity="ScanPackageSource"/>
+    </entity>
+    <entity name="ScanPackageSource" representedClassName="ScanPackageSource" syncable="YES" codeGenerationType="class">
+        <attribute name="id" optional="YES" attributeType="UUID" usesScalarValueType="NO"/>
+        <attribute name="order" optional="YES" attributeType="Integer 32" defaultValueString="0" usesScalarValueType="YES"/>
+        <relationship name="item" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="ScanPackageItem" inverseName="sources" inverseEntity="ScanPackageItem"/>
+        <relationship name="scan" optional="YES" maxCount="1" deletionRule="Nullify" destinationEntity="Scan" inverseName="packageSources" inverseEntity="Scan"/>
+    </entity>
+</model>
