@@ -628,7 +628,7 @@ final class ScanDataTests: XCTestCase {
 		guard CSSearchableIndex.isIndexingAvailable() else { throw XCTSkip("Core Spotlight reports indexing unavailable on this test host") }
 		guard UIApplication.shared.isProtectedDataAvailable else { throw XCTSkip("Protected data is unavailable on this test host") }
 		let fixtureID = UUID()
-		let rootURL = FileManager.default.temporaryDirectory.appendingPathComponent("scanner-spotlight-backup-failure-\(fixtureID.uuidString)", isDirectory: true)
+		let rootURL = FileManager.default.temporaryDirectory.standardizedFileURL.appendingPathComponent("scanner-spotlight-backup-failure-\(fixtureID.uuidString)", isDirectory: true)
 		let expectedRoot = FileManager.default.temporaryDirectory.standardizedFileURL
 			.appendingPathComponent("scanner-spotlight-backup-failure-\(fixtureID.uuidString)", isDirectory: true)
 		guard rootURL.standardizedFileURL == expectedRoot,

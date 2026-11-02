@@ -377,6 +377,12 @@ final class ScanTaskStorageRecoveryTests: XCTestCase {
 }
 
 final class scannerTests: XCTestCase {
+	func testCameraBusyErrorExplainsHowToResumeRecapture() {
+		let error = ScanUserError.cameraBusy
+		XCTAssertFalse(error.title.isEmpty)
+		XCTAssertTrue(error.message.localizedCaseInsensitiveContains("补拍") || error.message.localizedCaseInsensitiveContains("recapture"))
+	}
+
 	
 	var persistence: PersistenceController!
 	var context: NSManagedObjectContext!

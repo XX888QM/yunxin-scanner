@@ -129,6 +129,7 @@ struct ScanExportOptions: Codable, Equatable, Sendable {
 
 enum ScanUserError: Identifiable {
 	case cameraDenied
+	case cameraBusy
 	case cameraFailed(String)
 	case saveFailed
 	case importFailed
@@ -145,6 +146,7 @@ enum ScanUserError: Identifiable {
 	var title: String {
 		switch self {
 		case .cameraDenied: return L10n.t("需要相机权限", "Camera access needed")
+		case .cameraBusy: return L10n.t("相机当前正忙", "Camera is busy")
 		case .cameraFailed: return L10n.t("扫描失败", "Scan failed")
 		case .saveFailed: return L10n.t("保存失败", "Couldn’t save")
 		case .importFailed: return L10n.t("导入失败", "Import failed")
@@ -162,6 +164,8 @@ enum ScanUserError: Identifiable {
 		switch self {
 		case .cameraDenied:
 			return L10n.t("请在设置里打开相机权限，才能扫描。", "Turn on Camera access in Settings to scan.")
+		case .cameraBusy:
+			return L10n.t("请完成当前扫描后，再补拍这一页。", "Finish the current scan, then recapture this page.")
 		case .cameraFailed:
 			return L10n.t(
 				"这次扫描没能完成。退出相机重新进入再试一次；如果还是不行，请重启 App。",
@@ -1271,6 +1275,13 @@ final class CameraScanViewModel: NSObject, ObservableObject, VNDocumentCameraVie
 	private var displayedControllerID: ObjectIdentifier?
 	private var importTask: Task<Void, Never>?
 
+	#if DEBUG && targetEnvironment(simulator) && !WIDGET
+	private var isBusyForUITest: Bool {
+		if case .test(let run) = ScannerUITestLaunch.configuration { return run.fixture == .cameraBusy }
+		return false
+	}
+	#endif
+
 	func cancelImportTask() { importTask?.cancel() }
 
 	func sceneDidChange(_ phase: ScenePhase) {
@@ -1279,7 +1290,11 @@ final class CameraScanViewModel: NSObject, ObservableObject, VNDocumentCameraVie
 	
 	@discardableResult
 	func present(_ intent: ScanCameraIntent) -> Bool {
+		#if DEBUG && targetEnvironment(simulator) && !WIDGET
+		guard !isPresenting, !isBusyForUITest else { return false }
+		#else
 		guard !isPresenting else { return false }
+		#endif
 		isPresenting = true
 		let token = UUID()
 		presentationToken = token

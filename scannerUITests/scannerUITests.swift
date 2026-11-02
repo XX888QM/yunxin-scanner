@@ -579,7 +579,10 @@ final class scannerUITests: XCTestCase {
 		XCTAssertEqual(pasteProbe.value as? String, originalProbeValue, "Restore the uncommitted probe field so only the intended OCR correction is saved.")
 		app.buttons["pages.ocr.save"].tap()
 		XCTAssertTrue(app.buttons["pages.ocr.edit.2"].waitForExistence(timeout: 5), "Saving OCR edits must return to the same page tools.")
-		app.navigationBars.buttons["BackButton"].tap()
+		let pageToolsNavigation = app.navigationBars["页面整理"].exists ? app.navigationBars["页面整理"] : app.navigationBars["Pages"]
+		let pageToolsBack = pageToolsNavigation.buttons["BackButton"]
+		XCTAssertTrue(pageToolsBack.waitForExistence(timeout: 5))
+		app.coordinate(withNormalizedOffset: CGVector(dx: 0.05, dy: 0.07)).tap()
 		XCTAssertTrue(app.staticTexts["scan.pageCount"].waitForExistence(timeout: 5), "Back from OCR tools must return to the scan's actual detail screen.")
 		app.navigationBars.buttons["BackButton"].tap()
 		XCTAssertTrue(search.waitForExistence(timeout: 5))
@@ -1525,6 +1528,20 @@ final class scannerUITests: XCTestCase {
 		let finalRow = app.buttons["library.scan.\(id.uuidString.lowercased())"]
 		XCTAssertTrue(finalRow.waitForExistence(timeout: 15))
 		XCTAssertTrue(finalRow.label.contains("31 页"), "A same-run restart must not duplicate any of the 30 committed PDF pages.")
+	}
+
+	func testCameraBusyRecoveryKeepsMissingSourceAvailable() {
+		_ = launch(fixture: "cameraBusy")
+		let recapture = app.buttons["补拍此页"]
+		XCTAssertTrue(recapture.waitForExistence(timeout: 10))
+		recapture.tap()
+		let alert = app.alerts["相机当前正忙"]
+		XCTAssertTrue(alert.waitForExistence(timeout: 5))
+		XCTAssertTrue(alert.staticTexts["请完成当前扫描后，再补拍这一页。"].exists)
+		alert.buttons["好的"].tap()
+		XCTAssertFalse(alert.exists)
+		XCTAssertTrue(recapture.waitForExistence(timeout: 5), "Dismissing the busy warning must keep the missing source available for a later retry.")
+		XCTAssertTrue(app.staticTexts["library.task.status"].label.contains("1 个来源"))
 	}
 
 	private func attachScreenshot(named name: String) {

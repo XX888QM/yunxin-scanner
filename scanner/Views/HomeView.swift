@@ -454,7 +454,8 @@ struct HomeView: View {
 	}
 	
 	var scanLibrary: some View {
-		ScrollView {
+		let displayedScans = visibleScans
+		return ScrollView {
 			VStack(alignment: .leading, spacing: 16) {
 				searchField.padding(.top, 8)
 				filterRow
@@ -480,7 +481,7 @@ struct HomeView: View {
 				}
 					.frame(minHeight: 40)
 					.accessibilityIdentifier("library.tools.open")
-				if visibleScans.isEmpty {
+				if displayedScans.isEmpty {
 					VStack(spacing: 14) {
 						Text(searchText.isEmpty
 							 ? L10n.t("这一类还没有扫描件", "Nothing in this filter yet")
@@ -509,29 +510,31 @@ struct HomeView: View {
 					.frame(maxWidth: .infinity)
 					.padding(.top, 48)
 				} else {
-					ForEach(visibleScans, id: \.objectID) { scan in
-						NavigationLink(destination: ScanDetailView(scan: scan, initialMatch: scan.searchMatches(searchText).first)) {
-							ScanRowCard(scan: scan, searchText: searchText)
-						}
-						.buttonStyle(.plain)
-						.accessibilityIdentifier("library.scan.\(scan.id?.uuidString.lowercased() ?? "missing")")
-						.contextMenu {
-							Button {
-								scan.fave.toggle()
-								ScanSave.context(viewContext)
-							} label: {
-								Label(scan.fave ? L10n.t("取消收藏", "Unfavorite") : L10n.t("收藏", "Favorite"), systemImage: scan.fave ? "star.slash" : "star")
+					LazyVStack(alignment: .leading, spacing: 16) {
+						ForEach(displayedScans, id: \.objectID) { scan in
+							NavigationLink(destination: ScanDetailView(scan: scan, initialMatch: scan.searchMatches(searchText).first)) {
+								ScanRowCard(scan: scan, searchText: searchText)
 							}
-							Button {
-								scan.pinned.toggle()
-								ScanSave.context(viewContext)
-							} label: {
-								Label(scan.pinned ? L10n.t("取消置顶", "Unpin") : L10n.t("置顶", "Pin"), systemImage: scan.pinned ? "pin.slash" : "pin")
-							}
-							Button(role: .destructive) {
-								pendingDelete = scan
-							} label: {
-								Label(L10n.t("删除", "Delete"), systemImage: "trash")
+							.buttonStyle(.plain)
+							.accessibilityIdentifier("library.scan.\(scan.id?.uuidString.lowercased() ?? "missing")")
+							.contextMenu {
+								Button {
+									scan.fave.toggle()
+									ScanSave.context(viewContext)
+								} label: {
+									Label(scan.fave ? L10n.t("取消收藏", "Unfavorite") : L10n.t("收藏", "Favorite"), systemImage: scan.fave ? "star.slash" : "star")
+								}
+								Button {
+									scan.pinned.toggle()
+									ScanSave.context(viewContext)
+								} label: {
+									Label(scan.pinned ? L10n.t("取消置顶", "Unpin") : L10n.t("置顶", "Pin"), systemImage: scan.pinned ? "pin.slash" : "pin")
+								}
+								Button(role: .destructive) {
+									pendingDelete = scan
+								} label: {
+									Label(L10n.t("删除", "Delete"), systemImage: "trash")
+								}
 							}
 						}
 					}
@@ -928,7 +931,9 @@ struct HomeView: View {
 	}
 
 	private func beginMissingSourceCamera(_ index: Int, task: ScanTaskCheckpoint) {
-		_ = CameraScanViewModel.shared.present(.resumeImport(taskID: task.id, selectionIndex: index))
+		if !CameraScanViewModel.shared.present(.resumeImport(taskID: task.id, selectionIndex: index)) {
+			appState.presentError(.cameraBusy)
+		}
 	}
 
 	private func handleRecoveryFile(_ result: Result<[URL], Error>, selection: ScanRecoverySelection) {

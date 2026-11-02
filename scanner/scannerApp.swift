@@ -178,6 +178,9 @@ private enum ScannerUITestFixtures {
 		case .taskRecovery:
 			let destination = try makeScan(context: context, id: run.id, title: "fixture-task-destination", category: .office, pages: [("EXISTING PAGE", "Destination page before import")])
 			try seedRecoveryTasks(run: run, destination: destination)
+		case .cameraBusy:
+			let destination = try makeScan(context: context, id: run.id, title: "fixture-camera-busy-destination", category: .office, pages: [("EXISTING PAGE", "Destination page before import")])
+			try seedCameraBusyRecovery(run: run, destination: destination)
 		case .ocrRecovery:
 			let destination = try makeScan(context: context, id: run.id, title: "fixture-ocr-revision", category: .office, pages: [("BACKGROUND OCR FIXTURE", "A confirmed real recognition run must invalidate the open draft")])
 			try seedPendingOCRTask(run: run, destination: destination)
@@ -305,6 +308,12 @@ private enum ScannerUITestFixtures {
 		pendingExport.expectedContentRevisions = [pageID: page.contentRevision]
 		pendingExport.preset = ScanExportPreset(name: "resume", kind: .pdf, quality: .standard, filter: .color, paper: .a4, targetBytes: nil)
 		try taskStore.save(pendingExport)
+	}
+
+	private static func seedCameraBusyRecovery(run: ScannerUITestRun, destination: Scan) throws {
+		let taskStore = ScanTaskStore(rootURL: run.taskRootURL)
+		let task = try taskStore.createImport(category: .office, existingDestinationID: destination.id, requestedSourceCount: 1)
+		_ = try taskStore.finishAcquisition(task.id)
 	}
 
 	private static func seedPendingOCRTask(run: ScannerUITestRun, destination: Scan) throws {
