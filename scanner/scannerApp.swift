@@ -211,6 +211,14 @@ private enum ScannerUITestFixtures {
 			try context.save()
 		case .libraryTools:
 			_ = try makeScan(context: context, id: run.id, title: "fixture-library-tools", category: .office, pages: [("LIBRARY TOOLS", "Fictional document for folders and tags")])
+		case .bulkArchive:
+			let first = try makeScan(context: context, id: run.id, title: "QA Archive Alpha", category: .office, pages: [("ALPHA", "First batch archive document")])
+			let second = try makeScan(context: context, id: UUID(), title: "QA Archive Beta", category: .office, pages: [("BETA", "Second batch archive document")])
+			_ = try makeScan(context: context, id: UUID(), title: "QA Archive Unselected", category: .office, pages: [("UNSELECTED", "Document outside this batch archive")])
+			first.tags = ["Alpha Original"]
+			second.tags = ["Beta Original"]
+			guard ScanLibraryTools.createFolder("QA Destination", in: context) != nil else { throw ScanTaskError.missingDestination }
+			try context.save()
 		}
 	}
 

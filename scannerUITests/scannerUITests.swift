@@ -221,6 +221,35 @@ final class scannerUITests: XCTestCase {
 		attachScreenshot(named: "Task12 Export Artifact After Consumer Cancel")
 	}
 
+	func testQuickPDFShareReturnsToScan() {
+		let id = launch(fixture: "export")
+		openScan(id.uuidString)
+		let quickShare = app.buttons["library.export.quickShare"]
+		XCTAssertTrue(quickShare.isHittable, "The standard PDF share must be reachable from scan details.")
+		quickShare.tap()
+		let sharePanel = app.descendants(matching: .any).matching(identifier: "ShareSheet.RemoteContainerView").firstMatch
+		XCTAssertTrue(sharePanel.waitForExistence(timeout: 15), "Quick sharing must present the native share sheet.")
+		attachScreenshot(named: "Quick PDF Native Share")
+		app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35)).tap()
+		let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: sharePanel)
+		XCTAssertEqual(XCTWaiter.wait(for: [dismissed], timeout: 5), .completed)
+		XCTAssertTrue(app.staticTexts["scan.pageCount"].isHittable, "Dismissing sharing must return to the same scan.")
+		XCTAssertTrue(app.buttons["library.export.open"].isHittable, "Advanced export must remain available.")
+		app.navigationBars.buttons["BackButton"].tap()
+		XCTAssertTrue(app.textFields["library.search"].waitForExistence(timeout: 5))
+		XCTAssertFalse(app.buttons["library.task.export.resume"].exists, "Quick sharing must leave no unfinished export.")
+	}
+
+	func testQuickPDFShareRequiresStandardScan() {
+		let identity = launch(fixture: "identity")
+		openScan(identity.uuidString)
+		XCTAssertFalse(app.buttons["library.export.quickShare"].exists, "Identity scans must go through the protected export preview.")
+		openExportFromDetail()
+		XCTAssertTrue(app.textFields["identity.purpose"].waitForExistence(timeout: 5))
+		app.buttons["identity.close"].tap()
+		XCTAssertTrue(app.staticTexts["scan.pageCount"].isHittable)
+	}
+
 	func testPageFixtureOpensEditorAndExposesPages() {
 		let id = launch(fixture: "pages")
 		openScan(id.uuidString)
@@ -577,12 +606,17 @@ final class scannerUITests: XCTestCase {
 		XCTAssertTrue(pastedDraft.contains(correctedText), "The same-app native Paste action must place the corrected synthetic text into an actual editable field.")
 		replaceTextAtFieldEnd(in: pasteProbe, with: originalProbeValue)
 		XCTAssertEqual(pasteProbe.value as? String, originalProbeValue, "Restore the uncommitted probe field so only the intended OCR correction is saved.")
-		app.buttons["pages.ocr.save"].tap()
+		let save = app.buttons["pages.ocr.save"]
+		XCTAssertTrue(save.isHittable, "Save must remain tappable with the OCR text field focused.")
+		attachScreenshot(named: "OCR Save with Keyboard Open")
+		save.tap()
+		let editorDismissed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: save)
+		XCTAssertEqual(XCTWaiter.wait(for: [editorDismissed], timeout: 5), .completed)
 		XCTAssertTrue(app.buttons["pages.ocr.edit.2"].waitForExistence(timeout: 5), "Saving OCR edits must return to the same page tools.")
 		let pageToolsNavigation = app.navigationBars["页面整理"].exists ? app.navigationBars["页面整理"] : app.navigationBars["Pages"]
 		let pageToolsBack = pageToolsNavigation.buttons["BackButton"]
 		XCTAssertTrue(pageToolsBack.waitForExistence(timeout: 5))
-		app.coordinate(withNormalizedOffset: CGVector(dx: 0.05, dy: 0.07)).tap()
+		pageToolsBack.tap()
 		XCTAssertTrue(app.staticTexts["scan.pageCount"].waitForExistence(timeout: 5), "Back from OCR tools must return to the scan's actual detail screen.")
 		app.navigationBars.buttons["BackButton"].tap()
 		XCTAssertTrue(search.waitForExistence(timeout: 5))
@@ -592,6 +626,39 @@ final class scannerUITests: XCTestCase {
 		XCTAssertTrue(app.buttons["library.match.page.2"].waitForExistence(timeout: 10))
 		XCTAssertEqual(app.buttons["library.match.page.2"].value as? String, correctedText)
 		attachScreenshot(named: "Task12 OCR Correction Search Match")
+	}
+
+	func testOCRSaveRemainsTappableWithKeyboardOpen() {
+		let id = launch(fixture: "search")
+		openScan(id.uuidString)
+		openPageEditorFromDetail()
+		app.buttons["pages.ocr.edit.2"].tap()
+		let field = app.textFields.matching(NSPredicate(format: "identifier BEGINSWITH %@", "pages.ocr.corrected.2.")).firstMatch
+		XCTAssertTrue(field.waitForExistence(timeout: 5))
+		field.tap()
+		field.typeText(" QAEDITED")
+		XCTAssertTrue((field.value as? String)?.contains("QAEDITED") == true)
+		XCTAssertTrue(app.keyboards.firstMatch.exists, "Keep the keyboard open through the Save tap.")
+		let save = app.buttons["pages.ocr.save"]
+		XCTAssertTrue(save.isHittable)
+		attachScreenshot(named: "OCR Save and Keyboard")
+		save.tap()
+		let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: save)
+		XCTAssertEqual(XCTWaiter.wait(for: [dismissed], timeout: 5), .completed)
+		let pageTools = app.navigationBars["页面整理"].exists ? app.navigationBars["页面整理"] : app.navigationBars["Pages"]
+		pageTools.buttons["BackButton"].tap()
+		XCTAssertTrue(app.staticTexts["scan.pageCount"].waitForExistence(timeout: 5))
+		app.navigationBars.buttons["BackButton"].tap()
+		let search = app.textFields["library.search"]
+		XCTAssertTrue(search.waitForExistence(timeout: 5))
+		search.tap()
+		search.typeText("QAEDITED")
+		let row = app.buttons["library.scan.\(id.uuidString.lowercased())"]
+		XCTAssertTrue(row.waitForExistence(timeout: 5), "Saved OCR corrections must be searchable.")
+		row.tap()
+		let match = app.buttons["library.match.page.2"]
+		XCTAssertTrue(match.waitForExistence(timeout: 5))
+		XCTAssertTrue((match.value as? String)?.contains("QAEDITED") == true)
 	}
 
 	func testPackageFixtureShowsMissingRequiredItemPath() {
@@ -1328,6 +1395,56 @@ final class scannerUITests: XCTestCase {
 		tools.tap()
 		XCTAssertTrue(app.textFields["library.tags.editor"].waitForExistence(timeout: 5))
 		XCTAssertEqual(app.textFields["library.tags.editor"].value as? String, "Task12 tag", "Saved tags must persist after closing and reopening the organization tools.")
+	}
+
+	func testBulkArchiveMovesAndTagsTwoScans() {
+		_ = launch(fixture: "bulkArchive")
+		let begin = app.buttons["library.bulk.begin"]
+		XCTAssertTrue(begin.waitForExistence(timeout: 5))
+		begin.tap()
+		for title in ["QA Archive Alpha", "QA Archive Beta"] {
+			let row = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@", "library.bulk.select.", title)).firstMatch
+			for _ in 0..<4 where !row.isHittable { app.swipeUp() }
+			XCTAssertTrue(row.isHittable, "The fixture must expose \(title) for selection.")
+			row.tap()
+		}
+		let archive = app.buttons["library.bulk.archive"]
+		for _ in 0..<4 where !archive.isHittable { app.swipeDown() }
+		XCTAssertTrue(archive.isHittable && archive.isEnabled)
+		archive.tap()
+		let folder = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "library.bulk.folder.")).firstMatch
+		XCTAssertTrue(folder.waitForExistence(timeout: 8))
+		folder.tap()
+		let tag = app.textFields["library.bulk.tag"]
+		tag.tap()
+		tag.typeText("QA Batch")
+		attachScreenshot(named: "Batch Archive Folder and Tag")
+		app.buttons["library.bulk.apply"].tap()
+		XCTAssertTrue(begin.waitForExistence(timeout: 8), "Successful archive must leave selection mode.")
+		let tools = app.buttons["library.tools.open"]
+		XCTAssertTrue(tools.isHittable)
+		tools.tap()
+		let folderFilter = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "library.folder.filter.")).firstMatch
+		XCTAssertTrue(folderFilter.waitForExistence(timeout: 5))
+		folderFilter.tap()
+		XCTAssertEqual(folderFilter.value as? String, "selected")
+		let batchTag = app.buttons["QA Batch"]
+		for _ in 0..<3 where !batchTag.isHittable { app.swipeUp() }
+		XCTAssertTrue(batchTag.isHittable)
+		XCTAssertTrue(app.buttons["Alpha Original"].exists && app.buttons["Beta Original"].exists, "Adding a tag must preserve both existing tags.")
+		batchTag.tap()
+		let done = app.buttons["library.tools.done"]
+		done.tap()
+		let toolsClosed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: done)
+		XCTAssertEqual(XCTWaiter.wait(for: [toolsClosed], timeout: 5), .completed)
+		let unselected = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@", "library.scan.", "QA Archive Unselected")).firstMatch
+		let unselectedExcluded = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: unselected)
+		XCTAssertEqual(XCTWaiter.wait(for: [unselectedExcluded], timeout: 5), .completed, "The unselected scan must stay outside the batch folder and tag.")
+		for title in ["QA Archive Alpha", "QA Archive Beta"] {
+			let row = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@", "library.scan.", title)).firstMatch
+			XCTAssertTrue(row.waitForExistence(timeout: 5), "\(title) must match both the destination and new tag.")
+		}
+		attachScreenshot(named: "Batch Archive Filtered Result")
 	}
 
 	func testEmptyLibraryLanguageSettingAndBackNavigation() {

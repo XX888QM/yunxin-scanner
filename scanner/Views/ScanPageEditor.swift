@@ -451,7 +451,10 @@ private struct OCRPageEditorSheet: View {
 				.navigationTitle(L10n.t("OCR 纠错", "Edit OCR"))
 				.toolbar {
 					ToolbarItem(placement: .cancellationAction) { Button(L10n.t("取消", "Cancel")) { dismiss() } }
-					ToolbarItem(placement: .confirmationAction) {
+					ToolbarItemGroup(placement: .confirmationAction) {
+						Button(L10n.t("保存", "Save")) { save() }
+							.disabled(!hasCurrentAccess || page.currentOCRItems.isEmpty)
+							.accessibilityIdentifier("pages.ocr.save")
 						Menu {
 							Button(L10n.t("复制并保留换行", "Copy with line breaks")) { copy(preserveLineBreaks: true) }
 								.accessibilityIdentifier("pages.ocr.copy.lines")
@@ -459,11 +462,6 @@ private struct OCRPageEditorSheet: View {
 								.accessibilityIdentifier("pages.ocr.copy.paragraph")
 						} label: { Label(L10n.t("复制", "Copy"), systemImage: "doc.on.doc") }
 						.disabled(!hasCurrentAccess || page.currentOCRItems.isEmpty)
-					}
-					ToolbarItem(placement: .bottomBar) {
-						Button(L10n.t("保存修订", "Save edits")) { save() }
-							.disabled(!hasCurrentAccess || page.currentOCRItems.isEmpty)
-							.accessibilityIdentifier("pages.ocr.save")
 					}
 				}
 				.alert(L10n.t("保存失败", "Save failed"), isPresented: Binding(get: { errorText != nil }, set: { if !$0 { errorText = nil } })) { Button("OK", role: .cancel) {} } message: { Text(errorText ?? "") }

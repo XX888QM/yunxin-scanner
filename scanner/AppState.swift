@@ -55,7 +55,7 @@ enum AppLanguage: String, CaseIterable, Identifiable {
 
 #if DEBUG && targetEnvironment(simulator) && !WIDGET
 enum ScannerUITestFixture: String {
-	case empty, export, exportVariants, exportCancellation, pages, identity, search, packages, receipts, taskRecovery, cameraBusy, ocrRecovery, ocrRevisionRace, ocrCancellation, quality, libraryTools
+	case empty, export, exportVariants, exportCancellation, pages, identity, search, packages, receipts, taskRecovery, cameraBusy, ocrRecovery, ocrRevisionRace, ocrCancellation, quality, libraryTools, bulkArchive
 }
 
 final class ScannerOCRRevisionRaceGate: ObservableObject {

@@ -1,6 +1,11 @@
 import Foundation
 import CoreData
 
+enum ScanBulkFolderChange {
+	case unchanged
+	case assign(ScanFolder?)
+}
+
 struct ScanLibraryFilter {
 	var query = ""
 	var category: ScanCategory?
@@ -190,6 +195,36 @@ enum ScanLibraryTools {
 			return false
 		}
 		return true
+	}
+
+	@MainActor
+	static func applyBulkArchive(to scans: [Scan], folderChange: ScanBulkFolderChange, addingTag: String?, access: ScanAccessSession, grant: ScanAccessGrant, in context: NSManagedObjectContext) throws {
+		guard !scans.isEmpty,
+			scans.allSatisfy({ $0.managedObjectContext === context && !$0.isDeleted && $0.deletedAt == nil }),
+			scans.allSatisfy({ $0.id != nil }),
+			Set(scans.compactMap(\.id)).count == scans.count else { throw ScanAccessError.denied }
+		if case .assign(let folder?) = folderChange {
+			guard folder.managedObjectContext === context, !folder.isDeleted, folder.id != nil else { throw ScanAccessError.denied }
+		}
+		let tag = addingTag?.trimmingCharacters(in: .whitespacesAndNewlines)
+		guard tag?.isEmpty != true else { throw ScanAccessError.denied }
+		if tag == nil, case .unchanged = folderChange { throw ScanAccessError.denied }
+		try access.validate(grant, scans: scans)
+
+		let priorValues = scans.map { (scan: $0, folder: $0.folder, tagsJSON: $0.tagsJSON, lastUpdate: $0.lastUpdate) }
+		for scan in scans {
+			if case .assign(let folder) = folderChange { scan.folder = folder }
+			if let tag { scan.tags.append(tag) }
+			scan.lastUpdate = Date()
+		}
+		guard ScanSave.context(context) else {
+			for value in priorValues {
+				value.scan.folder = value.folder
+				value.scan.tagsJSON = value.tagsJSON
+				value.scan.lastUpdate = value.lastUpdate
+			}
+			throw ScanAccessError.denied
+		}
 	}
 
 	static func setPinned(_ pinned: Bool, for scan: Scan) {

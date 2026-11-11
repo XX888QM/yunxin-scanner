@@ -21,6 +21,7 @@ struct ScanDetailView: View {
 	
 	@State private var titleValue = ""
 	@State private var showExport = false
+	@State private var showQuickShare = false
 	@State private var openingPendingOCRPageTools = false
 	@State private var identityExportLayout: ScanIdentityLayout?
 	@State private var showDeleteConfirm = false
@@ -108,6 +109,9 @@ struct ScanDetailView: View {
 				?? ScanExportRequest(pages: pages, kind: .pdf, options: ScanExportOptions(), targetBytes: nil, redactions: [], displayName: scan.title ?? L10n.t("扫描件", "Scan"))
 			ScanExportSheet(request: request, resumedTask: resumed)
 			}
+		}
+		.sheet(isPresented: $showQuickShare) {
+			ScanExportSheet(request: quickShareRequest, quickShare: true)
 		}
 		.alert(L10n.t("移到最近删除？", "Move to Recently Deleted?"), isPresented: $showDeleteConfirm) {
 			Button(L10n.t("取消", "Cancel"), role: .cancel) {}
@@ -249,7 +253,7 @@ struct ScanDetailView: View {
 			Button { toggleLock() } label: { Image(systemName: "lock.open").frame(minWidth: 44, minHeight: 44) }
 			.accessibilityLabel(L10n.t("锁定这份扫描件", "Protect this scan"))
 		}
-		
+
 		Button {
 			guard hasCurrentAccess else { return }
 			showExport = true
@@ -269,6 +273,21 @@ struct ScanDetailView: View {
 				.frame(minWidth: 44, minHeight: 44)
 		}
 		.accessibilityLabel(L10n.t("删除", "Delete"))
+	}
+
+	private var quickShareRequest: ScanExportRequest {
+		let pages = scan.capturesArray.compactMap { capture -> ScanPageReference? in
+			guard let scanID = scan.id, let pageID = capture.id else { return nil }
+			return ScanPageReference(scanID: scanID, pageID: pageID)
+		}
+		return ScanExportRequest(
+			pages: pages,
+			kind: .pdf,
+			options: ScanExportOptions(),
+			targetBytes: nil,
+			redactions: [],
+			displayName: scan.title ?? L10n.t("扫描件", "Scan")
+		)
 	}
 	
 	var redactionNotice: String {
@@ -332,6 +351,18 @@ struct ScanDetailView: View {
 			}
 			.font(.system(size: 14))
 			.foregroundColor(ScanTheme.muted)
+			if scan.scanCategory != .identity && !scan.locked {
+				Button {
+					guard hasCurrentAccess else { return }
+					showQuickShare = true
+				} label: {
+					Label(L10n.t("快速分享 PDF", "Quick share PDF"), systemImage: "paperplane")
+						.frame(maxWidth: .infinity, minHeight: 44)
+				}
+				.buttonStyle(SettingsPressStyle())
+				.accessibilityHint(L10n.t("按标准设置生成 PDF 并打开系统分享", "Prepares a standard PDF and opens the system share sheet"))
+				.accessibilityIdentifier("library.export.quickShare")
+			}
 		}
 	}
 	

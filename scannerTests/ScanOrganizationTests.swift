@@ -28,6 +28,87 @@ final class ScanOrganizationTests: XCTestCase {
 		let sourceIDs: [UUID]
 	}
 
+	@MainActor
+	func testBulkArchiveKeepsFoldersForTagOnlyAndRejectsChangedSelection() async throws {
+		let persistence = try ScanTestDatabase.makePersistentController(for: self)
+		let context = persistence.container.viewContext
+		let fixture = ScanTestFixture(context: context)
+		let first = try fixture.makeScan(pageCount: 1)
+		let second = try fixture.makeScan(pageCount: 1)
+		let folder = try XCTUnwrap(ScanLibraryTools.createFolder("报销", in: context))
+		let destination = try XCTUnwrap(ScanLibraryTools.createFolder("已归档", in: context))
+		first.folder = folder
+		second.folder = folder
+		first.tags = ["差旅"]
+		second.tags = ["发票"]
+		XCTAssertTrue(ScanSave.context(context))
+
+		let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
+		let grant = try await access.authorize(scans: [first, second], reason: "test")
+		try ScanLibraryTools.applyBulkArchive(to: [first, second], folderChange: .assign(destination), addingTag: nil, access: access, grant: grant, in: context)
+		XCTAssertEqual(first.folder?.objectID, destination.objectID)
+		XCTAssertEqual(second.folder?.objectID, destination.objectID)
+		XCTAssertEqual(first.tags, ["差旅"])
+		XCTAssertEqual(second.tags, ["发票"])
+
+		let tagGrant = try await access.authorize(scans: [first, second], reason: "test")
+		try ScanLibraryTools.applyBulkArchive(to: [first, second], folderChange: .unchanged, addingTag: "2026", access: access, grant: tagGrant, in: context)
+		XCTAssertEqual(first.folder?.objectID, destination.objectID)
+		XCTAssertEqual(second.folder?.objectID, destination.objectID)
+		XCTAssertEqual(first.tags, ["差旅", "2026"])
+		XCTAssertEqual(second.tags, ["发票", "2026"])
+
+		let firstOnlyGrant = try await access.authorize(scans: [first], reason: "test")
+		try ScanLibraryTools.applyBulkArchive(to: [first], folderChange: .assign(nil), addingTag: nil, access: access, grant: firstOnlyGrant, in: context)
+		XCTAssertNil(first.folder)
+		XCTAssertEqual(first.tags, ["差旅", "2026"])
+
+		let firstTags = first.tags
+		let secondTags = second.tags
+		second.locked = true
+		XCTAssertThrowsError(try ScanLibraryTools.applyBulkArchive(to: [first, second], folderChange: .assign(folder), addingTag: "不应写入", access: access, grant: tagGrant, in: context))
+		XCTAssertNil(first.folder)
+		XCTAssertEqual(second.folder?.objectID, destination.objectID)
+		XCTAssertEqual(first.tags, firstTags)
+		XCTAssertEqual(second.tags, secondTags)
+	}
+
+	@MainActor
+	func testBulkArchiveSaveFailureRestoresFolderAndTags() async throws {
+		let (persistence, context, storeURL) = try makeSaveFailureContext()
+		defer { removeTestStore(storeURL, persistence: persistence) }
+		let fixture = ScanTestFixture(context: context)
+		let scan = try fixture.makeScan(pageCount: 1)
+		let originalFolder = try XCTUnwrap(ScanLibraryTools.createFolder("原资料夹", in: context))
+		let destinationFolder = try XCTUnwrap(ScanLibraryTools.createFolder("目标资料夹", in: context))
+		scan.folder = originalFolder
+		scan.tags = ["原标签"]
+		XCTAssertTrue(ScanSave.context(context))
+
+		let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
+		let grant = try await access.authorize(scans: [scan], reason: "bulk archive save failure")
+		context.failNextSave = true
+
+		XCTAssertThrowsError(try ScanLibraryTools.applyBulkArchive(to: [scan], folderChange: .assign(destinationFolder), addingTag: "不应写入", access: access, grant: grant, in: context))
+		XCTAssertEqual(scan.folder?.id, originalFolder.id)
+		XCTAssertEqual(scan.tags, ["原标签"])
+
+		XCTAssertTrue(ScanSave.context(context), "a later save must not persist the rejected batch archive")
+		let readContext = NSManagedObjectContext(concurrencyType: .privateQueueConcurrencyType)
+		readContext.persistentStoreCoordinator = persistence.container.persistentStoreCoordinator
+		var storedFolderID: UUID?
+		var storedTags: [String] = []
+		try readContext.performAndWait {
+			let request = Scan.fetchRequest()
+			request.fetchLimit = 1
+			let stored = try XCTUnwrap(readContext.fetch(request).first)
+			storedFolderID = stored.folder?.id
+			storedTags = stored.tags
+		}
+		XCTAssertEqual(storedFolderID, originalFolder.id)
+		XCTAssertEqual(storedTags, ["原标签"])
+	}
+
 	func testIncompleteExportIntentInvokesExplicitContinueForPDFAndZIP() {
 		for format in [ScanPackageOutputFormat.pdf, .zip] {
 			var state = ScanPackageExportRequestState()

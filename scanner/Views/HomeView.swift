@@ -8,6 +8,12 @@ import PhotosUI
 import SwiftUI
 import UniformTypeIdentifiers
 
+private struct ScanBulkArchiveRequest: Identifiable {
+	let id = UUID()
+	let scans: [Scan]
+	let grant: ScanAccessGrant
+}
+
 struct HomeView: View {
 	@Environment(\.managedObjectContext) private var viewContext
 	@Environment(\.scenePhase) private var scenePhase
@@ -36,6 +42,10 @@ struct HomeView: View {
 	@State private var startDate: Date?
 	@State private var endDate: Date?
 	@State private var accessGrants: [UUID: ScanAccessGrant] = [:]
+	@State private var isBulkSelecting = false
+	@State private var bulkSelectedIDs = Set<UUID>()
+	@State private var bulkArchiveRequest: ScanBulkArchiveRequest?
+	@State private var bulkArchiveMessage: String?
 	@State private var packageImportState = ScanPackageImportState()
 	@State private var photoPickerOperation: ScanPackageImportOperation?
 	@State private var packagePhotoPickerPresented = false
@@ -96,6 +106,13 @@ struct HomeView: View {
 
 	private var hasLibraryFilter: Bool {
 		filter != .all || !searchText.isEmpty || selectedFolderID != nil || !selectedTags.isEmpty || startDate != nil || endDate != nil
+	}
+
+	private var selectedVisibleScans: [Scan] {
+		visibleScans.filter { scan in
+			guard let id = scan.id else { return false }
+			return bulkSelectedIDs.contains(id)
+		}
 	}
 	
 	var body: some View {
@@ -202,6 +219,15 @@ struct HomeView: View {
 		.sheet(isPresented: $showingLibraryTools) {
 			ScanLibraryToolsView(selectedFolderID: $selectedFolderID, selectedTags: $selectedTags, startDate: $startDate, endDate: $endDate, accessGrants: $accessGrants)
 		}
+		.sheet(item: $bulkArchiveRequest) { request in
+			ScanBulkArchiveSheet(scans: request.scans) { folderChange, tag in
+					try ScanLibraryTools.applyBulkArchive(to: request.scans, folderChange: folderChange, addingTag: tag, access: accessSession, grant: request.grant, in: viewContext)
+					finishBulkSelection()
+			}
+		}
+		.alert(L10n.t("批量归档未完成", "Bulk archive was not completed"), isPresented: Binding(get: { bulkArchiveMessage != nil }, set: { if !$0 { bulkArchiveMessage = nil } })) {
+			Button(L10n.t("好", "OK")) { bulkArchiveMessage = nil }
+		} message: { Text(bulkArchiveMessage ?? "") }
 		.photosPicker(isPresented: $showPhotoPicker, selection: $photoItems, maxSelectionCount: 20, matching: .images)
 		.fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.pdf, .image], allowsMultipleSelection: true) { [presentedFileOperation, presentedRecoverySelection] result in
 			if let recovery = presentedRecoverySelection {
@@ -481,6 +507,31 @@ struct HomeView: View {
 				}
 					.frame(minHeight: 40)
 					.accessibilityIdentifier("library.tools.open")
+				if isBulkSelecting {
+					HStack(spacing: 12) {
+						Text(L10n.t("已选择 \(selectedVisibleScans.count) 份", "\(selectedVisibleScans.count) selected"))
+							.font(.system(size: 14, weight: .semibold))
+						Spacer()
+						Button(L10n.t("取消", "Cancel")) { finishBulkSelection() }
+							.accessibilityIdentifier("library.bulk.cancel")
+						Button(L10n.t("归档", "Archive")) { beginBulkArchive() }
+							.buttonStyle(.borderedProminent)
+							.tint(ScanTheme.cta)
+							.disabled(selectedVisibleScans.isEmpty)
+							.accessibilityIdentifier("library.bulk.archive")
+					}
+					.padding(12)
+					.background(ScanTheme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+					.overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(ScanTheme.line, lineWidth: 1))
+				} else {
+					Button { isBulkSelecting = true } label: {
+						Label(L10n.t("批量整理", "Batch organize"), systemImage: "checklist")
+							.font(.system(size: 14, weight: .semibold))
+							.foregroundColor(ScanTheme.ink)
+					}
+					.frame(minHeight: 40)
+					.accessibilityIdentifier("library.bulk.begin")
+				}
 				if displayedScans.isEmpty {
 					VStack(spacing: 14) {
 						Text(searchText.isEmpty
@@ -512,12 +563,23 @@ struct HomeView: View {
 				} else {
 					LazyVStack(alignment: .leading, spacing: 16) {
 						ForEach(displayedScans, id: \.objectID) { scan in
-							NavigationLink(destination: ScanDetailView(scan: scan, initialMatch: scan.searchMatches(searchText).first)) {
-								ScanRowCard(scan: scan, searchText: searchText)
-							}
-							.buttonStyle(.plain)
-							.accessibilityIdentifier("library.scan.\(scan.id?.uuidString.lowercased() ?? "missing")")
-							.contextMenu {
+							if isBulkSelecting {
+								Button { toggleBulkSelection(scan) } label: {
+									HStack(spacing: 12) {
+										Image(systemName: scan.id.map { bulkSelectedIDs.contains($0) } == true ? "checkmark.circle.fill" : "circle")
+											.foregroundColor(ScanTheme.cta)
+										ScanRowCard(scan: scan, searchText: searchText)
+									}
+								}
+								.buttonStyle(.plain)
+								.accessibilityIdentifier("library.bulk.select.\(scan.id?.uuidString.lowercased() ?? "missing")")
+							} else {
+								NavigationLink(destination: ScanDetailView(scan: scan, initialMatch: scan.searchMatches(searchText).first)) {
+									ScanRowCard(scan: scan, searchText: searchText)
+								}
+								.buttonStyle(.plain)
+								.accessibilityIdentifier("library.scan.\(scan.id?.uuidString.lowercased() ?? "missing")")
+								.contextMenu {
 								Button {
 									scan.fave.toggle()
 									ScanSave.context(viewContext)
@@ -535,6 +597,7 @@ struct HomeView: View {
 								} label: {
 									Label(L10n.t("删除", "Delete"), systemImage: "trash")
 								}
+								}
 							}
 						}
 					}
@@ -545,6 +608,32 @@ struct HomeView: View {
 		}
 		.ios16scrollContentBackground()
 		.iOSScrollDismissesKeyboard()
+	}
+
+	private func toggleBulkSelection(_ scan: Scan) {
+		guard let id = scan.id else { return }
+		if bulkSelectedIDs.contains(id) { bulkSelectedIDs.remove(id) }
+		else { bulkSelectedIDs.insert(id) }
+	}
+
+	private func finishBulkSelection() {
+		isBulkSelecting = false
+		bulkSelectedIDs.removeAll()
+		bulkArchiveRequest = nil
+	}
+
+	private func beginBulkArchive() {
+		let selected = selectedVisibleScans
+		guard !selected.isEmpty else { return }
+		Task {
+			do {
+				let grant = try await accessSession.authorize(scans: selected, reason: L10n.t("批量整理扫描件", "Batch organize scans"))
+				guard Set(selected.compactMap(\.id)) == bulkSelectedIDs else { throw ScanAccessError.denied }
+				bulkArchiveRequest = ScanBulkArchiveRequest(scans: selected, grant: grant)
+			} catch {
+				bulkArchiveMessage = L10n.t("验证未完成或所选扫描件已变化，未更改资料夹和标签。", "Authentication was not completed or selected scans changed. Folders and tags were not changed.")
+			}
+		}
 	}
 	
 	var filterRow: some View {
@@ -1079,6 +1168,94 @@ struct HomeView: View {
 		request.predicate = NSPredicate(format: "id == %@", id as NSUUID)
 		request.fetchLimit = 1
 		return try viewContext.fetch(request).first
+	}
+}
+
+private struct ScanBulkArchiveSheet: View {
+	@Environment(\.dismiss) private var dismiss
+	@FetchRequest(sortDescriptors: [NSSortDescriptor(key: "pinned", ascending: false), NSSortDescriptor(key: "createdAt", ascending: true), NSSortDescriptor(key: "id", ascending: true)]) private var folders: FetchedResults<ScanFolder>
+	let scans: [Scan]
+	let apply: (ScanBulkFolderChange, String?) throws -> Void
+	@State private var removesFolder = false
+	@State private var selectedFolderID: NSManagedObjectID?
+	@State private var tag = ""
+	@State private var message: String?
+
+	private var selectedFolder: ScanFolder? {
+		folders.first { $0.objectID == selectedFolderID }
+	}
+
+	private var hasChange: Bool {
+		removesFolder || selectedFolderID != nil || !tag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+	}
+
+	private var folderChange: ScanBulkFolderChange {
+		if removesFolder { return .assign(nil) }
+		if let selectedFolder { return .assign(selectedFolder) }
+		return .unchanged
+	}
+
+	private var optionalTag: String? {
+		let value = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+		return value.isEmpty ? nil : value
+	}
+
+	var body: some View {
+		NavigationView {
+			Form {
+				Section(L10n.t("已选择", "Selected")) {
+					Text(L10n.t("将整理 \(scans.count) 份当前筛选结果中的扫描件。", "This will organize \(scans.count) scans in the current results."))
+				}
+				Section(L10n.t("资料夹", "Folder")) {
+					Text(L10n.t("未选择时会保留原资料夹。", "Without a selection, each scan keeps its current folder."))
+						.font(.caption).foregroundColor(ScanTheme.muted)
+					Toggle(L10n.t("移出资料夹", "Remove from folder"), isOn: $removesFolder)
+						.onChange(of: removesFolder) { if $0 { selectedFolderID = nil } }
+					ForEach(folders, id: \.objectID) { folder in
+						Button {
+							selectedFolderID = folder.objectID
+							removesFolder = false
+						} label: {
+							HStack {
+								Text(folder.name ?? L10n.t("未命名", "Untitled"))
+								Spacer()
+								if selectedFolderID == folder.objectID { Image(systemName: "checkmark") }
+							}
+						}
+						.accessibilityIdentifier("library.bulk.folder.\(folder.id?.uuidString.lowercased() ?? "missing")")
+					}
+				}
+				Section(L10n.t("添加标签", "Add tag")) {
+					TextField(L10n.t("标签", "Tag"), text: $tag)
+						.textInputAutocapitalization(.never)
+						.accessibilityIdentifier("library.bulk.tag")
+					Text(L10n.t("会保留已有标签。", "Existing tags are kept."))
+						.font(.caption).foregroundColor(ScanTheme.muted)
+				}
+			}
+			.navigationTitle(L10n.t("批量整理", "Batch organize"))
+			.navigationBarTitleDisplayMode(.inline)
+			.toolbar {
+				ToolbarItem(placement: .cancellationAction) {
+					Button(L10n.t("取消", "Cancel")) { dismiss() }
+				}
+				ToolbarItem(placement: .confirmationAction) {
+					Button(L10n.t("应用", "Apply")) {
+						do {
+							try apply(folderChange, optionalTag)
+							dismiss()
+						} catch {
+							message = L10n.t("扫描件、资料夹或验证状态已变化，未保存任何更改。", "Scans, folder, or access changed. No changes were saved.")
+						}
+					}
+					.disabled(!hasChange)
+					.accessibilityIdentifier("library.bulk.apply")
+				}
+			}
+		}
+		.alert(L10n.t("批量整理未完成", "Batch organize was not completed"), isPresented: Binding(get: { message != nil }, set: { if !$0 { message = nil } })) {
+			Button(L10n.t("好", "OK")) { message = nil }
+		} message: { Text(message ?? "") }
 	}
 }
 

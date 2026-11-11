@@ -82,6 +82,7 @@ struct ScanExportSheet: View {
 	@ObservedObject private var accessSession = ScanAccessSession.shared
 	@ObservedObject private var settings = SettingsStore.shared
 	let request: ScanExportRequest
+	let quickShare: Bool
 	@State private var service = ScanExportService()
 	@State private var scan: Scan?
 	@State private var grant: ScanAccessGrant?
@@ -126,8 +127,9 @@ struct ScanExportSheet: View {
 		("id-copy", ScanExportPreset(name: "id-copy", kind: .pdf, quality: .sharp, filter: .color, paper: .a4, targetBytes: nil), true)
 	]
 
-	init(request: ScanExportRequest, resumedTask: ScanTaskCheckpoint? = nil, onIdentityEdit: ((ScanExportRequest) -> Void)? = nil) {
+	init(request: ScanExportRequest, resumedTask: ScanTaskCheckpoint? = nil, quickShare: Bool = false, onIdentityEdit: ((ScanExportRequest) -> Void)? = nil) {
 		self.request = request
+		self.quickShare = quickShare
 		self.onIdentityEdit = onIdentityEdit
 		self.resumedTask = resumedTask
 		_exportTaskID = State(initialValue: resumedTask?.id)
@@ -196,7 +198,7 @@ struct ScanExportSheet: View {
 		NavigationView {
 			ScrollView(.vertical, showsIndicators: true) { exportContent.padding(20) }
 			.background(ScanTheme.canvas.ignoresSafeArea())
-			.navigationTitle(L10n.t("预览与导出", "Preview and export"))
+			.navigationTitle(quickShare ? L10n.t("正在准备 PDF", "Preparing PDF") : L10n.t("预览与导出", "Preview and export"))
 			.navigationBarTitleDisplayMode(.inline)
 			.toolbar {
 				ToolbarItem(placement: .cancellationAction) {
@@ -207,7 +209,7 @@ struct ScanExportSheet: View {
 		}
 		.onAppear {
 			isVisible = true
-			if request.identityLayout == nil, resumedTask == nil { loadSettings() }
+			if !quickShare, request.identityLayout == nil, resumedTask == nil { loadSettings() }
 		}
 		.task(id: taskKey) {
 			guard !cancelNextPreparation else { cancelNextPreparation = false; return }
@@ -254,10 +256,16 @@ struct ScanExportSheet: View {
 
 	private var exportContent: some View {
 		VStack(alignment: .leading, spacing: 18) {
-			if request.identityLayout == nil { presetSection; parameterSection }
+			if quickShare {
+				quickShareSection
+			} else if request.identityLayout == nil { presetSection; parameterSection }
 			else { identityParameters }
-			privacySection
-			exportResult
+			if !quickShare {
+				privacySection
+				exportResult
+			} else {
+				previewSection
+			}
 			if let operationMessage {
 				Text(operationMessage).font(.system(size: 14, weight: .semibold)).foregroundColor(ScanTheme.ink).fixedSize(horizontal: false, vertical: true)
 			}
@@ -267,6 +275,13 @@ struct ScanExportSheet: View {
 					.padding(14).frame(maxWidth: .infinity, alignment: .leading)
 					.background(ScanTheme.well, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
 			}
+		}
+	}
+
+	private var quickShareSection: some View {
+		section(L10n.t("快速分享 PDF", "Quick share PDF")) {
+			Text(L10n.t("正在按标准 PDF 设置生成文件，完成后会打开系统分享。", "Preparing a standard PDF, then opening the system share sheet."))
+				.font(.system(size: 14)).foregroundColor(ScanTheme.muted)
 		}
 	}
 
@@ -558,6 +573,10 @@ struct ScanExportSheet: View {
 		do {
 			let source = try sourceScan()
 			scan = source
+			if quickShare && (source.scanCategory == .identity || source.locked) {
+				status = L10n.t("受保护或证件扫描件请使用完整导出并核对预览。", "Use the full export flow to review protected or identity scans.")
+				return
+			}
 			let accessGrant: ScanAccessGrant
 			if let grant {
 				try accessSession.validate(grant, scans: [source])
@@ -595,7 +614,7 @@ struct ScanExportSheet: View {
 				}
 				next = ordinary
 			}
-			if request.identityLayout == nil {
+			if !quickShare, request.identityLayout == nil {
 				let liveRevisions = Dictionary(uniqueKeysWithValues: source.capturesArray.compactMap { page in page.id.map { ($0, page.contentRevision) } })
 				var checkpoint: ScanTaskCheckpoint
 				if let exportTaskID {
@@ -639,11 +658,14 @@ struct ScanExportSheet: View {
 				catch { service.release(prepared); throw error }
 			}
 			if let replaced = workflowState.publish(prepared) { service.release(replaced) }
-			settings.lastExportKind = kind.rawValue
-			settings.lastExportQuality = quality.rawValue
-			settings.lastExportFilter = filter.rawValue
-			settings.lastExportPaper = paper.rawValue
-			settings.lastExportTargetBytes = Int(targetBytes ?? 0)
+			if !quickShare {
+				settings.lastExportKind = kind.rawValue
+				settings.lastExportQuality = quality.rawValue
+				settings.lastExportFilter = filter.rawValue
+				settings.lastExportPaper = paper.rawValue
+				settings.lastExportTargetBytes = Int(targetBytes ?? 0)
+			}
+			if quickShare { presentQuickShare(prepared) }
 		} catch let error as ScanExportError {
 			guard prepareGeneration == generation, isVisible else { return }
 			if let exportTaskID {
@@ -664,6 +686,29 @@ struct ScanExportSheet: View {
 			if let exportTaskID { try? exportTaskStore.update(exportTaskID) { $0.state = .failed } }
 			guard !Task.isCancelled, prepareGeneration == generation, isVisible else { return }
 			status = L10n.t("无法打开这份扫描件，请重新验证后再试。", "Could not open this scan. Authenticate again and retry.")
+		}
+	}
+
+	private func presentQuickShare(_ artifact: ScanExportArtifact) {
+		guard quickShare, let scan, scan.scanCategory != .identity, !scan.locked else {
+			if let released = workflowState.invalidateCurrent() { service.release(released) }
+			status = L10n.t("受保护或证件扫描件请使用完整导出并核对预览。", "Use the full export flow to review protected or identity scans.")
+			return
+		}
+		guard beginConsumer(artifact) else { return }
+		let controller = UIActivityViewController(activityItems: artifact.urls, applicationActivities: nil)
+		controller.completionWithItemsHandler = { _, completed, _, error in
+			Task { @MainActor in
+				let message: String?
+				if let error { message = error.localizedDescription }
+				else if !completed { message = L10n.t("已取消分享。", "Sharing was cancelled.") }
+				else { message = nil }
+				finishConsumer(artifact.id, service: service, message: message)
+				if error == nil, isVisible { dismiss() }
+			}
+		}
+		if !SharePresenter.present(controller) {
+			finishConsumer(artifact.id, service: service, message: L10n.t("无法打开系统分享面板。", "Could not open the system share sheet."))
 		}
 	}
 
@@ -709,6 +754,10 @@ struct ScanExportSheet: View {
 		preparationProgress = nil
 		if let exportTaskID { try? exportTaskStore.update(exportTaskID) { $0.state = .paused } }
 		restartToken = UUID()
+		if quickShare {
+			dismiss()
+			return
+		}
 		status = L10n.t("已取消生成；可以重新生成预览。", "Preparation canceled. You can prepare a new preview.")
 	}
 
@@ -832,6 +881,7 @@ struct ScanExportSheet: View {
 		service.release(consumed)
 		if let exportTaskID { try? exportTaskStore.remove(id: exportTaskID); self.exportTaskID = nil }
 		operationMessage = message
+		guard !quickShare else { return }
 		guard isVisible, workflowState.currentArtifact == nil else { return }
 		resetActionConfirmations()
 		restartToken = UUID()
