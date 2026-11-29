@@ -240,6 +240,95 @@ final class scannerUITests: XCTestCase {
 		XCTAssertFalse(app.buttons["library.task.export.resume"].exists, "Quick sharing must leave no unfinished export.")
 	}
 
+	func testClosingReadyExportDoesNotCreateRecoveryCard() {
+		let id = launch(fixture: "export")
+		openScan(id.uuidString)
+		openExportFromDetail()
+		XCTAssertTrue(app.staticTexts["export.filename"].waitForExistence(timeout: 15))
+		attachScreenshot(named: "Prepared PDF Before Closing")
+		app.buttons["export.close"].tap()
+		app.navigationBars.buttons["BackButton"].tap()
+		XCTAssertTrue(app.textFields["library.search"].waitForExistence(timeout: 5))
+		XCTAssertFalse(app.buttons["library.task.export.resume"].exists)
+		XCTAssertFalse(app.buttons["library.task.export.discard"].exists)
+	}
+
+	func testCorruptTaskShowsNoticeAndPreservesHealthyRecovery() {
+		let scanID = launch(fixture: "corruptTaskRecovery")
+		let notice = app.staticTexts["library.task.quarantine.notice"]
+		let discard = app.buttons["library.task.quarantine.discard"]
+		let confirm = app.buttons["library.task.quarantine.discard.confirm"].firstMatch
+		let healthyTask = app.buttons["library.task.export.resume"]
+		XCTAssertTrue(notice.waitForExistence(timeout: 10))
+		XCTAssertTrue(healthyTask.waitForExistence(timeout: 5))
+		attachScreenshot(named: "Corrupt Task Isolated")
+		discard.tap()
+		XCTAssertTrue(confirm.waitForExistence(timeout: 5))
+		let cancel = app.buttons["library.task.quarantine.discard.cancel"].firstMatch
+		if cancel.exists { cancel.tap() }
+		else { app.otherElements["PopoverDismissRegion"].coordinate(withNormalizedOffset: CGVector(dx: 0.02, dy: 0.5)).tap() }
+		XCTAssertTrue(notice.exists)
+		app.terminate()
+		app.launch()
+		XCTAssertTrue(notice.waitForExistence(timeout: 10), "Quarantined files must remain manageable after relaunch.")
+		discard.tap()
+		XCTAssertTrue(confirm.waitForExistence(timeout: 5))
+		confirm.tap()
+		let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: notice)
+		XCTAssertEqual(XCTWaiter.wait(for: [dismissed], timeout: 5), .completed)
+		XCTAssertTrue(healthyTask.exists)
+		openScan(scanID.uuidString)
+		XCTAssertTrue(app.buttons["pages.edit"].waitForExistence(timeout: 5))
+		XCTAssertEqual(app.staticTexts["scan.pageCount"].label, "1 页")
+	}
+
+	func testDiscardingExportRecoveryPreservesTheScan() {
+		let id = launch(fixture: "taskRecovery")
+		let scroll = app.scrollViews.firstMatch
+		let discard = app.buttons["library.task.export.discard"]
+		for _ in 0..<6 where !discard.isHittable { scroll.swipeUp() }
+		XCTAssertTrue(discard.isHittable)
+		discard.tap()
+		let confirm = app.buttons["library.task.export.discard.confirm"].firstMatch
+		XCTAssertTrue(confirm.waitForExistence(timeout: 5))
+		confirm.tap()
+		let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: discard)
+		XCTAssertEqual(XCTWaiter.wait(for: [dismissed], timeout: 5), .completed)
+		XCTAssertFalse(app.buttons["library.task.export.resume"].exists)
+		let scan = app.buttons["library.scan.\(id.uuidString.lowercased())"]
+		for _ in 0..<6 where !scan.isHittable { scroll.swipeUp() }
+		XCTAssertTrue(scan.isHittable)
+		scan.tap()
+		XCTAssertTrue(app.buttons["pages.edit"].waitForExistence(timeout: 5))
+		XCTAssertTrue(app.staticTexts["scan.pageCount"].waitForExistence(timeout: 5))
+		XCTAssertEqual(app.staticTexts["scan.pageCount"].label, "1 页")
+	}
+
+	#if SCANNER_QA_FIXTURE_HOST
+	func testDocumentCameraOpensAgainAfterBackground() throws {
+		_ = launch(fixture: "empty")
+		let start = app.buttons["library.scan.start"]
+		let cancel = app.buttons.matching(NSPredicate(format: "label IN %@", ["取消", "Cancel"])).firstMatch
+		start.tap()
+		let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+		let allow = springboard.buttons.matching(NSPredicate(format: "label IN %@", ["允许", "好", "Allow", "OK"])).firstMatch
+		if allow.waitForExistence(timeout: 3) { allow.tap() }
+		XCTAssertTrue(cancel.waitForExistence(timeout: 10), "The first native document camera must open.")
+		XCUIDevice.shared.press(.home)
+		let background = XCTNSPredicateExpectation(predicate: NSPredicate { [weak self] _, _ in
+			guard let self else { return false }
+			return self.app.state == .runningBackground || self.app.state == .runningBackgroundSuspended
+		}, object: nil)
+		XCTAssertEqual(XCTWaiter.wait(for: [background], timeout: 5), .completed)
+		app.activate()
+		XCTAssertTrue(start.waitForExistence(timeout: 10) && start.isHittable, "Camera dismissal must restore the library without tapping Back.")
+		start.tap()
+		XCTAssertTrue(cancel.waitForExistence(timeout: 10), "The second native document camera must open.")
+		cancel.tap()
+		XCTAssertTrue(start.waitForExistence(timeout: 10), "Cancel must return to the normal library.")
+	}
+	#endif
+
 	func testQuickPDFShareRequiresStandardScan() {
 		let identity = launch(fixture: "identity")
 		openScan(identity.uuidString)
@@ -1194,12 +1283,16 @@ final class scannerUITests: XCTestCase {
 		let consent = app.buttons["library.consent.agree"]
 		if consent.waitForExistence(timeout: 3) { consent.tap() }
 		XCTAssertTrue(app.staticTexts["library.task.unavailable"].waitForExistence(timeout: 10) || app.buttons["library.task.resume"].waitForExistence(timeout: 3))
-		XCTAssertTrue(app.buttons["library.scan.\(id.uuidString.lowercased())"].exists, "A same-run relaunch must reuse the isolated seeded scan.")
+		let libraryScroll = app.scrollViews.firstMatch
+		let restoredScan = app.buttons["library.scan.\(id.uuidString.lowercased())"]
+		for _ in 0..<8 where !restoredScan.isHittable { libraryScroll.swipeUp() }
+		XCTAssertTrue(restoredScan.isHittable, "A same-run relaunch must reuse the isolated seeded scan.")
+		for _ in 0..<8 where !app.staticTexts["library.task.counter"].isHittable { libraryScroll.swipeDown() }
 		let resumedExport = app.buttons["library.task.export.resume"]
 		for _ in 0..<6 where !resumedExport.isHittable { app.scrollViews.firstMatch.swipeUp() }
 		XCTAssertTrue(resumedExport.isHittable, "The other task kind must remain reachable after same-run restart.")
 		let resumedOCR = app.buttons["library.task.ocr.resume"]
-		for _ in 0..<6 where !resumedOCR.isHittable { app.scrollViews.firstMatch.swipeUp() }
+		for _ in 0..<6 where !resumedOCR.isHittable { libraryScroll.swipeDown() }
 		XCTAssertTrue(resumedOCR.isHittable, "The OCR task kind must remain reachable after same-run restart.")
 		let recoveredImportCounter = app.staticTexts["library.task.counter"]
 		XCTAssertTrue(recoveredImportCounter.exists, "All three import checkpoints must survive a same-run restart.")
@@ -1273,6 +1366,59 @@ final class scannerUITests: XCTestCase {
 		app.navigationBars.buttons["取消"].firstMatch.tap()
 		XCTAssertTrue(edit.waitForExistence(timeout: 5))
 	}
+
+	#if SCANNER_QA_FIXTURE_HOST
+	func testControlCenterKeepsUnsavedOCRCorrection() {
+		let id = launch(fixture: "pages")
+		openScan(id.uuidString)
+		openPageEditorFromDetail()
+		let edit = app.buttons["pages.ocr.edit.1"]
+		edit.tap()
+		let field = app.textFields.matching(NSPredicate(format: "identifier BEGINSWITH %@", "pages.ocr.corrected.1.")).firstMatch
+		XCTAssertTrue(field.waitForExistence(timeout: 5))
+		replaceText(in: field, with: "CONTROL CENTER DRAFT")
+		XCTAssertEqual(field.value as? String, "CONTROL CENTER DRAFT")
+		toggleControlCenter()
+		XCTAssertTrue(field.waitForExistence(timeout: 10))
+		XCTAssertEqual(field.value as? String, "CONTROL CENTER DRAFT")
+		attachScreenshot(named: "OCR Draft After Control Center")
+		app.buttons["pages.ocr.save"].tap()
+		XCTAssertTrue(edit.waitForExistence(timeout: 5), "Saving the restored draft must return to the same page tools.")
+		edit.tap()
+		XCTAssertTrue(field.waitForExistence(timeout: 5))
+		XCTAssertEqual(field.value as? String, "CONTROL CENTER DRAFT")
+	}
+
+	func testControlCenterKeepsUnsavedReceipt() {
+		let id = launch(fixture: "receipts")
+		app.buttons["library.receipts"].tap()
+		let edit = app.buttons["receipts.edit.\(id.uuidString.lowercased())"].firstMatch
+		XCTAssertTrue(edit.waitForExistence(timeout: 10))
+		edit.tap()
+		let merchant = app.textFields["receipts.editor.merchant"]
+		XCTAssertTrue(merchant.waitForExistence(timeout: 5))
+		replaceText(in: merchant, with: "Control Center Merchant")
+		XCTAssertEqual(merchant.value as? String, "Control Center Merchant")
+		toggleControlCenter()
+		XCTAssertTrue(merchant.waitForExistence(timeout: 10))
+		XCTAssertEqual(merchant.value as? String, "Control Center Merchant")
+		attachScreenshot(named: "Receipt Draft After Control Center")
+		app.buttons["receipts.editor.cancel"].tap()
+		XCTAssertTrue(app.navigationBars["收据台账"].waitForExistence(timeout: 5))
+	}
+
+	private func toggleControlCenter() {
+		let top = app.coordinate(withNormalizedOffset: CGVector(dx: 0.96, dy: 0.006))
+		let middle = app.coordinate(withNormalizedOffset: CGVector(dx: 0.96, dy: 0.56))
+		top.press(forDuration: 0.05, thenDragTo: middle)
+		let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+		let systemOverlay = springboard.buttons.matching(NSPredicate(format: "label IN %@", ["添加控制", "Add Controls"])).firstMatch
+		XCTAssertTrue(systemOverlay.waitForExistence(timeout: 5), "Control Center must actually appear.")
+		let bottom = springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.994))
+		let destination = springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.47))
+		bottom.press(forDuration: 0.05, thenDragTo: destination)
+	}
+	#endif
 
 	func testOCRRevisionDuringOpenEditorDismissesOnlyTheStaleDraft() throws {
 		launch(fixture: "ocrRevisionRace")

@@ -143,7 +143,9 @@ final class ScanExportTests: XCTestCase {
 		XCTAssertTrue(batch.summary.contains("本次未选"))
 		let csvArtifact = try XCTUnwrap(batch.artifacts.first(where: { $0.kind == .csv }))
 		let zipArtifact = try XCTUnwrap(batch.artifacts.first(where: { $0.kind == .zip }))
-		let csvText = try String(contentsOf: try XCTUnwrap(csvArtifact.urls.first), encoding: .utf8)
+		let csvData = try Data(contentsOf: XCTUnwrap(csvArtifact.urls.first))
+		XCTAssertEqual(csvData.prefix(3), Data([0xEF, 0xBB, 0xBF]))
+		let csvText = try XCTUnwrap(String(data: csvData, encoding: .utf8))
 		XCTAssertTrue(csvText.contains("测试商户"))
 		XCTAssertTrue(csvText.contains("001-receipt.pdf"))
 		XCTAssertFalse(csvText.contains("本次排除商户"))
@@ -763,6 +765,41 @@ final class ScanExportTests: XCTestCase {
 		XCTAssertEqual(scan.capturesArray.count, sourceCount)
 	}
 
+	func testTaggedIdentityNumberRequiresABoundedToken() {
+		let digits = "00000020000101999"
+		let labeled = "公民身份号码："
+		for text in [
+			"\(labeled)\(digits)9",
+			"\(labeled)\(digits)X",
+			"公民身份号码: \(digits)X 2028",
+			"证件号码\(digits)x已核对",
+			"\(labeled)００００００２００００１０１９９９ｘ",
+			"\(labeled)000000 20000101 9999",
+			"身份证号码: 000000-20000101-999X",
+			"公民身份 号码：００００００－２００００１０１–９９９ ｘ",
+			"6222 0202-0000 1234"
+		] {
+			XCTAssertTrue(ScanImageFX.looksLikeSensitiveNumber(text), text)
+		}
+		for text in [
+			"\(labeled)\(digits)",
+			"\(labeled)\(digits)99",
+			"\(labeled)A\(digits)X",
+			"\(labeled)\(digits)XA",
+			"\(labeled)\(digits)X１",
+			"\(labeled)000000-20000101-9999-0",
+			"\(labeled)1-\(digits)X",
+			"\(labeled)\(digits)X-1",
+			"\(labeled)\(digits)X - 1",
+			"订单流水：000000 20000101 9999",
+			"订单流水编号 000000\n20000101-9999",
+			"日期 2026年8月15日",
+			"合计 1234.56"
+		] {
+			XCTAssertFalse(ScanImageFX.looksLikeSensitiveNumber(text), text)
+		}
+	}
+
 	func testIdentityA4VisiblePixelsSavedOCRAndPDFGlyphStayAlignedAcrossReexport() async throws {
 		let (scan, context, access, grant) = try await makeSource(pageCount: 2)
 		let pages = scan.capturesArray
@@ -772,20 +809,21 @@ final class ScanExportTests: XCTestCase {
 		let mixedBox = CGRect(x: 0.12, y: 0.20, width: 0.62, height: 0.08)
 		let labels = ["ASYMMETRIC FRONT", "ASYMMETRIC BACK"]
 		let extraLabels = [["lowercase front gap gyp", "混排票据前 Ab3"], ["lowercase back gap gyp", "混排票据后 Ab3"]]
-		let secrets = ["1234567890123456", "9876543210987654"]
+		let secrets = ["000000200001019999", "000000-20000101-999X"]
+		let sensitiveRows = secrets.map { "证件号码：\($0)" }
 		for index in pages.indices {
 			let format = UIGraphicsImageRendererFormat(); format.scale = 1
 			let image = UIGraphicsImageRenderer(size: CGSize(width: 1200, height: 800), format: format).image { renderer in
 				UIColor.white.setFill(); renderer.fill(CGRect(x: 0, y: 0, width: 1200, height: 800))
 				let font = UIFont.systemFont(ofSize: 48, weight: .bold)
 				let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: UIColor.black]
-				for (text, box) in [(labels[index], safeBox), (extraLabels[index][0], descenderBox), (extraLabels[index][1], mixedBox), (secrets[index], secretBox)] {
+				for (text, box) in [(labels[index], safeBox), (extraLabels[index][0], descenderBox), (extraLabels[index][1], mixedBox), (sensitiveRows[index], secretBox)] {
 					let drawingRect = CGRect(x: box.minX * 1200, y: (1 - box.maxY) * 800, width: box.width * 1200, height: box.height * 800)
 					(text as NSString).draw(in: drawingRect, withAttributes: attributes)
 				}
 			}
 			pages[index].imageData = try XCTUnwrap(image.jpegData(compressionQuality: 1))
-			try ScanTestFixture(context: context).setLines([(labels[index], safeBox), (extraLabels[index][0], descenderBox), (extraLabels[index][1], mixedBox), (secrets[index], secretBox)], on: pages[index])
+			try ScanTestFixture(context: context).setLines([(labels[index], safeBox), (extraLabels[index][0], descenderBox), (extraLabels[index][1], mixedBox), (sensitiveRows[index], secretBox)], on: pages[index])
 		}
 		let service = ScanExportService(access: access)
 		for layout in [ScanIdentityLayout.pages, .frontBack] {
@@ -805,7 +843,9 @@ final class ScanExportTests: XCTestCase {
 				let saved = try service.saveIdentityCopy(from: artifact, title: "非对称文字定位副本", grant: grant, context: context)
 				let savedRows = saved.capturesArray[0].recognizedItemsArray
 				XCTAssertEqual(saved.capturesArray.count, 1, "layout \(layout) turns \(turns)")
-				XCTAssertFalse(savedRows.contains { secrets.contains($0.transcript ?? "") }, "sensitive OCR stays out of the safe layer; layout \(layout), turns \(turns)")
+				for secret in secrets {
+					XCTAssertFalse(savedRows.contains { $0.transcript?.contains(secret) == true }, "sensitive OCR stays out of the safe layer; layout \(layout), turns \(turns)")
+				}
 				let pdf = try XCTUnwrap(PDFDocument(url: try XCTUnwrap(artifact.urls.first)))
 				let pdfPage = try XCTUnwrap(pdf.page(at: 0))
 				var pageEvidence: [[String: Any]] = []

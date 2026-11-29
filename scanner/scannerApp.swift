@@ -15,7 +15,6 @@ import UIKit
 
 @main
 struct scannerApp: App {
-	@Environment(\.scenePhase) var scenePhase
 	let persistenceController = PersistenceController.shared
 	
 	init() {
@@ -59,24 +58,6 @@ struct scannerApp: App {
 						NavigationManager.shared.openClassic()
 					}
 				}
-		}
-		.onChange(of: scenePhase) { newPhase in
-			ScanAccessSession.shared.sceneDidChange(newPhase)
-			if newPhase == .active { Task { await ScanSyncStatus.shared.refreshAccountStatus() } }
-			if newPhase == .background {
-				SharePresenter.dismissModals()
-				AppState.shared.lockLibrary()
-				ScanAuth.markLocked()
-				return
-			}
-			// iOS 在 .inactive 就截取 App 切换器快照，所以离开前台时要上锁。
-			// 但系统面容/密码框也会把 App 打成 inactive，那段时间不能上锁，否则会循环弹验证。
-			guard newPhase == .inactive,
-				  SettingsStore.shared.faceIDLockApp,
-				  !ScanAuth.shouldIgnoreSceneLock else { return }
-			SharePresenter.dismissModals()
-			AppState.shared.lockLibrary()
-			ScanAuth.markLocked()
 		}
 	}
 	
@@ -175,9 +156,13 @@ private enum ScannerUITestFixtures {
 			confirmed.receiptConfirmedAt = confirmedDate.addingTimeInterval(86_400)
 			confirmed.reimbursementRaw = "pending"
 			try context.save()
-		case .taskRecovery:
+		case .taskRecovery, .corruptTaskRecovery:
 			let destination = try makeScan(context: context, id: run.id, title: "fixture-task-destination", category: .office, pages: [("EXISTING PAGE", "Destination page before import")])
 			try seedRecoveryTasks(run: run, destination: destination)
+			if run.fixture == .corruptTaskRecovery {
+				let incomplete = run.taskRootURL.appendingPathComponent(UUID().uuidString, isDirectory: true)
+				try FileManager.default.createDirectory(at: incomplete, withIntermediateDirectories: false)
+			}
 		case .cameraBusy:
 			let destination = try makeScan(context: context, id: run.id, title: "fixture-camera-busy-destination", category: .office, pages: [("EXISTING PAGE", "Destination page before import")])
 			try seedCameraBusyRecovery(run: run, destination: destination)

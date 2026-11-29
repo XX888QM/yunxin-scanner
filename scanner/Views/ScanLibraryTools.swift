@@ -3,7 +3,6 @@ import CoreData
 
 struct ScanLibraryToolsView: View {
 	@Environment(\.managedObjectContext) private var context
-	@Environment(\.scenePhase) private var scenePhase
 	@FetchRequest(sortDescriptors: [NSSortDescriptor(key: "pinned", ascending: false), NSSortDescriptor(key: "createdAt", ascending: true), NSSortDescriptor(key: "id", ascending: true)]) private var folders: FetchedResults<ScanFolder>
 	@FetchRequest(sortDescriptors: [NSSortDescriptor(key: "title", ascending: true)], predicate: NSPredicate(format: "deletedAt == nil")) private var scans: FetchedResults<Scan>
 	@Environment(\.dismiss) private var dismiss
@@ -115,7 +114,6 @@ struct ScanLibraryToolsView: View {
 		.alert(L10n.t("保存失败", "Could not save"), isPresented: Binding(get: { alertMessage != nil }, set: { if !$0 { alertMessage = nil } })) {
 			Button(L10n.t("好", "OK")) { alertMessage = nil }
 		} message: { Text(alertMessage ?? "") }
-		.onChange(of: scenePhase) { accessSession.sceneDidChange($0) }
 		.onChange(of: accessSession.generation) { _ in
 			accessGrants.removeAll()
 			selectedFolderID = nil

@@ -55,7 +55,7 @@ enum AppLanguage: String, CaseIterable, Identifiable {
 
 #if DEBUG && targetEnvironment(simulator) && !WIDGET
 enum ScannerUITestFixture: String {
-	case empty, export, exportVariants, exportCancellation, pages, identity, search, packages, receipts, taskRecovery, cameraBusy, ocrRecovery, ocrRevisionRace, ocrCancellation, quality, libraryTools, bulkArchive
+	case empty, export, exportVariants, exportCancellation, pages, identity, search, packages, receipts, taskRecovery, corruptTaskRecovery, cameraBusy, ocrRecovery, ocrRevisionRace, ocrCancellation, quality, libraryTools, bulkArchive
 }
 
 final class ScannerOCRRevisionRaceGate: ObservableObject {
@@ -258,11 +258,36 @@ class AppState: ObservableObject {
 		set { lastReviewPromptStamp = newValue.timeIntervalSince1970 }
 	}
 
-	@Published var openScan: Scan?
+	private struct OpenScanRoute {
+		let scan: Scan
+		#if !WIDGET
+		var ocrRecovery: ScanOCRRecoveryIntent? = nil
+		#endif
+	}
+
+	@Published private var openScanRoute: OpenScanRoute?
+	var openScan: Scan? {
+		get { openScanRoute?.scan }
+		set { openScanRoute = newValue.map { OpenScanRoute(scan: $0) } }
+	}
+
 	#if !WIDGET
 	@Published var pendingExportTask: ScanTaskCheckpoint?
-	@Published var pendingOCRConfirmationPageID: UUID?
-	@Published var pendingOCRConfirmationTaskID: UUID?
+
+	func openOCRRecovery(_ intent: ScanOCRRecoveryIntent, scan: Scan) {
+		guard intent.matches(scan) else { return }
+		openScanRoute = OpenScanRoute(scan: scan, ocrRecovery: intent)
+	}
+
+	func pendingOCRRecovery(for scan: Scan) -> ScanOCRRecoveryIntent? {
+		guard let intent = openScanRoute?.ocrRecovery, intent.matches(scan) else { return nil }
+		return intent
+	}
+
+	func discardOCRRecovery(_ intent: ScanOCRRecoveryIntent) {
+		guard openScanRoute?.ocrRecovery?.id == intent.id else { return }
+		openScanRoute?.ocrRecovery = nil
+	}
 	#endif
 	@Published var userError: ScanUserError?
 	@Published var pendingCategory: ScanCategory = .office

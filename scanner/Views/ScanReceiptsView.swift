@@ -4,8 +4,8 @@ import SwiftUI
 @MainActor
 struct ScanReceiptsView: View {
 	@Environment(\.managedObjectContext) private var context
-	@Environment(\.scenePhase) private var scenePhase
 	@ObservedObject private var access = ScanAccessSession.shared
+	@EnvironmentObject private var editorPresentation: ScanEditorPresentation
 	@FetchRequest(sortDescriptors: [NSSortDescriptor(keyPath: \Scan.receiptDate, ascending: false), NSSortDescriptor(keyPath: \Scan.timestamp, ascending: false)], predicate: NSPredicate(format: "deletedAt == nil AND categoryRaw == %@", ScanCategory.receipt.rawValue), animation: .default)
 	private var receipts: FetchedResults<Scan>
 	@State private var service = ScanReceipts()
@@ -14,7 +14,6 @@ struct ScanReceiptsView: View {
 	@State private var selectedMonth = Calendar.current.startOfMonth(for: Date())
 	@State private var statusFilter = ReceiptStatusFilter.all
 	@State private var selectedIDs: Set<UUID> = []
-	@State private var editingScan: Scan?
 	@State private var exportState = ScanExportBatchState()
 	@State private var exportTask: Task<Void, Never>?
 	@State private var presentedBatch: ScanExportBatch?
@@ -36,7 +35,7 @@ struct ScanReceiptsView: View {
 	}
 	private var receiptKey: String { currentScans.compactMap(\.id).map(\.uuidString).joined(separator: ",") }
 	private var validGrant: ScanAccessGrant? {
-		guard let grant else { return nil }
+		guard editorPresentation.isForegroundActive, let grant else { return nil }
 		do { try access.validate(grant, scans: currentScans); return grant } catch { return nil }
 	}
 	private var monthlyItems: [Scan] {
@@ -96,12 +95,17 @@ struct ScanReceiptsView: View {
 		.navigationTitle(L10n.t("收据台账", "Receipt ledger"))
 		.navigationBarTitleDisplayMode(.inline)
 		.task(id: receiptKey) { await authorize() }
-		.onChange(of: access.generation) { _ in revokeAccess() }
+		.onChange(of: access.generation) { _ in
+			if validGrant == nil { revokeAccess() }
+		}
 		.onChange(of: receiptKey) { _ in invalidateExport() }
 		.onDisappear { invalidateExport() }
-		.onChange(of: scenePhase) { phase in
+		.onChange(of: editorPresentation.applicationPhase) { phase in
 			if phase != .active { revokeAccess() }
 			else if grant == nil { Task { await authorize() } }
+		}
+		.onChange(of: editorPresentation.item?.id) { id in
+			if id == nil && validGrant == nil { Task { await authorize() } }
 		}
 		.onChange(of: selectedMonth) { value in
 			let calendar = Calendar.current
@@ -112,17 +116,6 @@ struct ScanReceiptsView: View {
 				selectedIDs = Set(items.filter { $0.receiptConfirmedAt != nil }.compactMap(\.id))
 			} else { selectedIDs = [] }
 			invalidateExport()
-		}
-		.sheet(item: $editingScan) { scan in
-			if let grant = validGrant {
-				ScanReceiptEditorView(scan: scan, grant: grant) { draft in
-					try service.confirm(draft, for: scan, grant: grant)
-					if let id = scan.id, let date = scan.receiptDate,
-						ScanReceipts.isInMonth(date, month: selectedMonth, calendar: Calendar.current) {
-						selectedIDs.insert(id)
-					}
-				}
-			}
 		}
 		.sheet(isPresented: exportResultBinding, onDismiss: dismissPresentedResult) {
 			if let batch = presentedBatch, let grant = validGrant {
@@ -264,7 +257,17 @@ struct ScanReceiptsView: View {
 				}
 			}
 			HStack {
-				Button(L10n.t("编辑字段", "Edit fields")) { editingScan = scan }
+				Button(L10n.t("编辑字段", "Edit fields")) {
+					guard let grant = validGrant else { return }
+					let selection = $selectedIDs
+					let month = selectedMonth
+					editorPresentation.openReceipt(scan, grant: grant) {
+						if let id = scan.id, let date = scan.receiptDate,
+							ScanReceipts.isInMonth(date, month: month, calendar: Calendar.current) {
+							selection.wrappedValue.insert(id)
+						}
+					}
+				}
 					.buttonStyle(SettingsPressStyle())
 					.accessibilityIdentifier("receipts.edit.\(scan.id?.uuidString.lowercased() ?? "missing")")
 				if scan.receiptConfirmedAt != nil {
@@ -296,7 +299,7 @@ struct ScanReceiptsView: View {
 	}
 
 	private func authorize() async {
-		guard scenePhase == .active, grant == nil, !isAuthorizing else { return }
+		guard editorPresentation.isForegroundActive, grant == nil, !isAuthorizing, editorPresentation.item == nil else { return }
 		guard !currentScans.isEmpty else { grant = nil; return }
 		isAuthorizing = true
 		defer { isAuthorizing = false }
@@ -316,7 +319,7 @@ struct ScanReceiptsView: View {
 		grant = nil
 		selectedIDs = []
 		invalidateExport()
-		if scenePhase == .active { Task { await authorize() } }
+		if editorPresentation.isForegroundActive { Task { await authorize() } }
 	}
 
 	private func prepareExport() {
@@ -421,40 +424,66 @@ private struct ScanReceiptOriginalPreviewRequest: Identifiable {
 }
 
 @MainActor
+final class ScanReceiptEditorDraft: ObservableObject {
+	let confirmationBaseline: ScanReceiptConfirmationBaseline
+	private let scanObjectID: NSManagedObjectID
+	@Published var merchant: String
+	@Published var amount: String
+	@Published var currency: String
+	@Published var receiptDate: Date
+	@Published var hasDate: Bool
+	@Published var reimbursed: Bool
+	@Published var originalPageIndex = 0
+
+	init?(scan: Scan) {
+		guard let baseline = try? ScanReceipts().confirmationBaseline(for: scan, includeOriginalPages: true) else { return nil }
+		confirmationBaseline = baseline
+		scanObjectID = scan.objectID
+		merchant = baseline.merchant ?? ""
+		amount = baseline.amountText ?? ""
+		currency = baseline.currency ?? ""
+		receiptDate = baseline.date ?? Date()
+		hasDate = baseline.date != nil
+		reimbursed = baseline.reimbursement == "reimbursed"
+	}
+
+	func matchesOriginalReceipt(_ scan: Scan) -> Bool {
+		scan.objectID == scanObjectID
+			&& (try? ScanReceipts().confirmationBaseline(for: scan, includeOriginalPages: true)) == confirmationBaseline
+	}
+}
+
+@MainActor
 struct ScanReceiptEditorView: View {
-	@Environment(\.dismiss) private var dismiss
 	@ObservedObject private var access = ScanAccessSession.shared
 	@ObservedObject var scan: Scan
+	@ObservedObject var draft: ScanReceiptEditorDraft
 	let grant: ScanAccessGrant
-	let onConfirm: (ScanReceiptDraft) throws -> Void
-	@State private var merchant = ""
-	@State private var amount = ""
-	@State private var currency = ""
-	@State private var receiptDate = Date()
-	@State private var hasDate = false
-	@State private var reimbursed = false
+	@ObservedObject var presentation: ScanEditorPresentation
+	let onConfirm: () -> Void
+	let onClose: () -> Void
 	@State private var errorMessage: String?
-	@State private var confirmationBaseline: ScanReceiptConfirmationBaseline?
-	@State private var originalPageIndex = 0
 	@State private var originalPreviewRequest: ScanReceiptOriginalPreviewRequest?
 
 	var body: some View {
 		NavigationView {
+			Group {
+			if hasCurrentAccess {
 			Form {
 				Section(L10n.t("收据信息", "Receipt details")) {
-					TextField(L10n.t("商户", "Merchant"), text: $merchant)
+					TextField(L10n.t("商户", "Merchant"), text: $draft.merchant)
 						.accessibilityIdentifier("receipts.editor.merchant")
-					TextField(L10n.t("金额", "Amount"), text: $amount).keyboardType(.decimalPad).accessibilityIdentifier("receipts.editor.amount")
-					TextField(L10n.t("币种代码（例如 CNY）", "Currency code (for example, CNY)"), text: $currency).textInputAutocapitalization(.characters).autocorrectionDisabled().accessibilityIdentifier("receipts.editor.currency")
+					TextField(L10n.t("金额", "Amount"), text: $draft.amount).keyboardType(.decimalPad).accessibilityIdentifier("receipts.editor.amount")
+					TextField(L10n.t("币种代码（例如 CNY）", "Currency code (for example, CNY)"), text: $draft.currency).textInputAutocapitalization(.characters).autocorrectionDisabled().accessibilityIdentifier("receipts.editor.currency")
 					Button(L10n.t("重新采用机器识别建议", "Adopt machine suggestions"), action: adoptSuggestions)
 						.disabled(scan.totalRecognizedItems == 0)
-					Toggle(L10n.t("有明确日期", "Date is known"), isOn: $hasDate)
-					if hasDate { DatePicker(L10n.t("收据日期", "Receipt date"), selection: $receiptDate, displayedComponents: .date) }
-					Toggle(L10n.t("已报销", "Reimbursed"), isOn: $reimbursed)
+					Toggle(L10n.t("有明确日期", "Date is known"), isOn: $draft.hasDate)
+					if draft.hasDate { DatePicker(L10n.t("收据日期", "Receipt date"), selection: $draft.receiptDate, displayedComponents: .date) }
+					Toggle(L10n.t("已报销", "Reimbursed"), isOn: $draft.reimbursed)
 				}
 				Section(L10n.t("原图对照", "Original receipt")) {
 					if scan.capturesArray.count > 1 {
-						Picker(L10n.t("页面", "Page"), selection: $originalPageIndex) {
+						Picker(L10n.t("页面", "Page"), selection: $draft.originalPageIndex) {
 							ForEach(scan.capturesArray.indices, id: \.self) { index in Text("\(index + 1)").tag(index) }
 						}
 					}
@@ -472,16 +501,19 @@ struct ScanReceiptEditorView: View {
 						.font(.system(size: 13)).foregroundColor(ScanTheme.muted)
 				}
 			}
+			} else {
+				ScanTheme.canvas.ignoresSafeArea()
+			}
+			}
 			.navigationTitle(L10n.t("确认收据", "Confirm receipt"))
 			.navigationBarTitleDisplayMode(.inline)
 			.toolbar {
-				ToolbarItem(placement: .cancellationAction) { Button(L10n.t("取消", "Cancel")) { dismiss() }.accessibilityIdentifier("receipts.editor.cancel") }
-				ToolbarItem(placement: .confirmationAction) { Button(L10n.t("确认", "Confirm"), action: confirm).disabled(!validAmount).accessibilityIdentifier("receipts.confirm.\(scan.id?.uuidString.lowercased() ?? "missing")") }
+				ToolbarItem(placement: .cancellationAction) { Button(L10n.t("取消", "Cancel"), action: onClose).accessibilityIdentifier("receipts.editor.cancel") }
+				ToolbarItem(placement: .confirmationAction) { Button(L10n.t("确认", "Confirm"), action: confirm).disabled(!hasCurrentAccess || !validAmount).accessibilityIdentifier("receipts.confirm.\(scan.id?.uuidString.lowercased() ?? "missing")") }
 			}
-			.onAppear(perform: load)
 			.sheet(item: $originalPreviewRequest) { request in
-				if let capture = scan.capturesArray.first(where: { $0.id == request.pageID }),
-					capture.contentRevision == request.contentRevision, hasCurrentAccess {
+				if hasCurrentAccess, let capture = scan.capturesArray.first(where: { $0.id == request.pageID }),
+					capture.contentRevision == request.contentRevision {
 					QuickLookView(scanCapture: capture, grant: grant, isReadOnly: true)
 				} else {
 					VStack(spacing: 12) {
@@ -494,7 +526,7 @@ struct ScanReceiptEditorView: View {
 				}
 			}
 			.onChange(of: access.generation) { _ in originalPreviewRequest = nil }
-			.onChange(of: scan.capturesArray.count) { _ in originalPreviewRequest = nil; originalPageIndex = 0 }
+			.onChange(of: scan.capturesArray.count) { _ in originalPreviewRequest = nil; draft.originalPageIndex = 0 }
 			.onChange(of: originalCapture?.id) { id in
 				if id != originalPreviewRequest?.pageID { originalPreviewRequest = nil }
 			}
@@ -505,43 +537,44 @@ struct ScanReceiptEditorView: View {
 	}
 
 	private var hasCurrentAccess: Bool {
-		(try? access.validate(grant, scans: [scan])) != nil && scan.deletedAt == nil
+		presentation.isForegroundActive && (try? access.validate(grant, scans: [scan])) != nil && scan.scanCategory == .receipt
 	}
 
 	private var originalCapture: ScanCapture? {
 		let pages = scan.capturesArray
-		guard pages.indices.contains(originalPageIndex) else { return nil }
-		return pages[originalPageIndex]
+		guard pages.indices.contains(draft.originalPageIndex) else { return nil }
+		return pages[draft.originalPageIndex]
 	}
 
-	private var validAmount: Bool { amount.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || ScanReceipts.decimal(from: amount) != nil }
-
-	private func load() {
-		confirmationBaseline = try? ScanReceipts().confirmationBaseline(for: scan)
-		merchant = scan.merchant ?? ""
-		amount = scan.amountText ?? ""
-		currency = scan.receiptCurrency ?? ""
-		hasDate = scan.receiptDate != nil
-		if let date = scan.receiptDate { receiptDate = date }
-		reimbursed = scan.reimbursementRaw == "reimbursed"
-	}
+	private var validAmount: Bool { draft.amount.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || ScanReceipts.decimal(from: draft.amount) != nil }
 
 	private func adoptSuggestions() {
+		guard hasCurrentAccess else { return }
 		let suggestion = ReceiptParser.suggestions(for: scan)
-		merchant = suggestion.merchant ?? ""
-		amount = suggestion.amountText ?? ""
-		hasDate = suggestion.date != nil
-		if let date = suggestion.date { receiptDate = date }
+		draft.merchant = suggestion.merchant ?? ""
+		draft.amount = suggestion.amountText ?? ""
+		draft.hasDate = suggestion.date != nil
+		if let date = suggestion.date { draft.receiptDate = date }
 		errorMessage = L10n.t("识别建议已填入草稿；确认后才会保存。", "Recognition suggestions are in the draft and will be saved only when confirmed.")
 	}
 
 	private func confirm() {
+		guard hasCurrentAccess else { return }
 		guard validAmount else { errorMessage = L10n.t("金额格式无效或数值超出范围。", "The amount is invalid or out of range."); return }
-		let trimmedAmount = amount.trimmingCharacters(in: .whitespacesAndNewlines)
-		guard let confirmationBaseline else { errorMessage = L10n.t("收据状态不可用，请重新打开。", "Receipt state is unavailable. Reopen it."); return }
-		var draft = ScanReceiptDraft(merchant: merchant, date: hasDate ? receiptDate : nil, amount: trimmedAmount.isEmpty ? nil : ScanReceipts.decimal(from: trimmedAmount), currency: currency, reimbursed: reimbursed)
-		draft.openedState = confirmationBaseline
-		do { try onConfirm(draft); dismiss() }
+		let trimmedAmount = draft.amount.trimmingCharacters(in: .whitespacesAndNewlines)
+		let confirmation = ScanReceiptDraft(
+			merchant: draft.merchant,
+			date: draft.hasDate ? draft.receiptDate : nil,
+			amount: trimmedAmount.isEmpty ? nil : ScanReceipts.decimal(from: trimmedAmount),
+			currency: draft.currency,
+			reimbursed: draft.reimbursed,
+			openedState: draft.confirmationBaseline
+		)
+		do {
+			try ScanReceipts(access: access).confirm(confirmation, for: scan, grant: grant)
+			onConfirm()
+			onClose()
+		}
 		catch ScanExportError.stale { errorMessage = L10n.t("收据已变化；草稿仍保留，请核对后重新打开。", "The receipt changed. Your draft is preserved; review it after reopening.") }
 		catch { errorMessage = L10n.t("保存收据失败。", "Could not save the receipt.") }
 	}

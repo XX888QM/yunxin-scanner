@@ -302,7 +302,7 @@ final class ScanTaskStorageRecoveryTests: XCTestCase {
 		XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty)
 	}
 
-	func testDamagedManifestAndSymlinkedStagingFileFailClosed() throws {
+	func testSymlinkedStagingFileFailsClosed() throws {
 		let fixture = try temporaryRoot()
 		let root = fixture.appendingPathComponent("tasks", isDirectory: true)
 		let store = ScanTaskStore(rootURL: root)
@@ -315,14 +315,148 @@ final class ScanTaskStorageRecoveryTests: XCTestCase {
 			guard case ScanTaskError.invalidPath = error else { return XCTFail("Expected invalidPath for symlink, got \(error)") }
 		}
 		XCTAssertEqual(try Data(contentsOf: outside), Data("outside".utf8))
+	}
 
-		try FileManager.default.removeItem(at: link)
-		let manifest = root.appendingPathComponent(task.id.uuidString, isDirectory: true).appendingPathComponent("manifest.json")
-		try Data("not a manifest".utf8).write(to: manifest)
-		XCTAssertThrowsError(try ScanTaskStore(rootURL: root).createImport(requestedSourceCount: 1)) { error in
+	func testFirstManifestWriteFailureRollsBackNewTaskDirectory() throws {
+		let root = try temporaryRoot()
+		let store = ScanTaskStore(rootURL: root)
+		let taskID = UUID()
+		let directory = root.appendingPathComponent(taskID.uuidString, isDirectory: true)
+		store.beforeSaveForTesting = { throw CocoaError(.fileWriteUnknown) }
+		XCTAssertThrowsError(try store.createImport(requestedSourceCount: 1, id: taskID)) { error in
+			XCTAssertEqual((error as NSError).code, CocoaError.fileWriteUnknown.rawValue)
+		}
+		store.beforeSaveForTesting = nil
+		XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+		XCTAssertTrue(try store.loadPending().isEmpty)
+		XCTAssertEqual(try store.createImport(requestedSourceCount: 1, id: taskID).id, taskID)
+	}
+
+	func testStageWriteFailurePreservesExistingCheckpoint() throws {
+		let root = try temporaryRoot()
+		let store = ScanTaskStore(rootURL: root)
+		let task = try store.createImport(requestedSourceCount: 2)
+		let original = try store.stageData(Data("first".utf8), for: task.id, selectionIndex: 0)
+		let directory = root.appendingPathComponent(task.id.uuidString, isDirectory: true)
+		let manifest = directory.appendingPathComponent("manifest.json")
+		let previousManifest = try Data(contentsOf: manifest)
+
+		store.beforeSaveForTesting = { throw CocoaError(.fileWriteUnknown) }
+		XCTAssertThrowsError(try store.stageData(Data("second".utf8), for: task.id, selectionIndex: 1))
+		store.beforeSaveForTesting = nil
+		XCTAssertEqual(try Data(contentsOf: manifest), previousManifest)
+		XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: directory.path)), ["manifest.json", original.relativePath])
+		XCTAssertNoThrow(try store.stageData(Data("second".utf8), for: task.id, selectionIndex: 1))
+	}
+
+	func testOldEmptyTaskDirectoryDoesNotBlockRecovery() throws {
+		let root = try temporaryRoot()
+		let store = ScanTaskStore(rootURL: root)
+		let healthy = try store.createImport(requestedSourceCount: 1)
+		let emptyID = UUID()
+		let empty = root.appendingPathComponent(emptyID.uuidString, isDirectory: true)
+		try FileManager.default.createDirectory(at: empty, withIntermediateDirectories: false)
+
+		XCTAssertEqual(try store.loadPending().map(\.id), [healthy.id])
+		XCTAssertFalse(FileManager.default.fileExists(atPath: empty.path))
+		XCTAssertNoThrow(try store.stageData(Data("first page".utf8), for: healthy.id, selectionIndex: 0))
+	}
+
+	func testCorruptManifestDoesNotBlockStagingAndRetainsOriginalFiles() throws {
+		let root = try temporaryRoot()
+		let store = ScanTaskStore(rootURL: root)
+		let corrupt = try store.createImport(requestedSourceCount: 1)
+		let healthy = try store.createImport(requestedSourceCount: 1)
+		let retained = Data("retained source".utf8)
+		let source = try store.stageData(retained, for: corrupt.id, selectionIndex: 0)
+		let directory = root.appendingPathComponent(corrupt.id.uuidString, isDirectory: true)
+		let manifest = directory.appendingPathComponent("manifest.json")
+		let damagedManifest = Data("not a manifest".utf8)
+		try damagedManifest.write(to: manifest)
+
+		XCTAssertThrowsError(try store.checkpoint(id: corrupt.id)) { error in
 			guard case ScanTaskError.invalidCheckpoint = error else { return XCTFail("Expected invalidCheckpoint, got \(error)") }
 		}
-		XCTAssertTrue(FileManager.default.fileExists(atPath: manifest.path))
+		XCTAssertEqual(try Data(contentsOf: manifest), damagedManifest)
+		XCTAssertTrue(try store.quarantinedTaskIDs().isEmpty)
+
+		let staged = try store.stageData(Data("healthy source".utf8), for: healthy.id, selectionIndex: 0)
+		let newTask = try store.createImport(requestedSourceCount: 0)
+		let reopened = ScanTaskStore(rootURL: root)
+		XCTAssertEqual(Set(try reopened.loadPending().map(\.id)), [healthy.id, newTask.id])
+		XCTAssertEqual(try reopened.quarantinedTaskIDs(), [corrupt.id])
+		XCTAssertEqual(try store.quarantinedTaskIDs(), [corrupt.id])
+		XCTAssertNoThrow(try reopened.sourceURL(for: staged, taskID: healthy.id))
+		XCTAssertThrowsError(try reopened.createImport(requestedSourceCount: 1, id: corrupt.id))
+		XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+		let quarantine = root.appendingPathComponent(".corrupt-\(corrupt.id.uuidString)", isDirectory: true)
+		XCTAssertEqual(try Data(contentsOf: quarantine.appendingPathComponent("manifest.json")), damagedManifest)
+		XCTAssertEqual(try Data(contentsOf: quarantine.appendingPathComponent(source.relativePath)), retained)
+	}
+
+	func testDiscardingQuarantineFreesStagingBudgetWithoutDeletingHealthyTasks() throws {
+		let root = try temporaryRoot()
+		let originalStore = ScanTaskStore(rootURL: root)
+		let healthy = try originalStore.createImport(requestedSourceCount: 1)
+		let corruptID = UUID()
+		let corruptDirectory = root.appendingPathComponent(corruptID.uuidString, isDirectory: true)
+		try FileManager.default.createDirectory(at: corruptDirectory, withIntermediateDirectories: false)
+		let damaged = Data(repeating: 0xFF, count: 2048)
+		try damaged.write(to: corruptDirectory.appendingPathComponent("source.pdf"))
+		let healthyManifest = root.appendingPathComponent(healthy.id.uuidString, isDirectory: true).appendingPathComponent("manifest.json")
+		let healthyManifestBytes = try Data(contentsOf: healthyManifest).count
+		let limits = ScanTaskStorageLimits(maximumSourceCount: 100, maximumSourceBytes: 4096,
+			maximumTaskBytes: 8192, maximumRootBytes: Int64(healthyManifestBytes + damaged.count + 128), minimumFreeBytes: 0)
+		let store = ScanTaskStore(rootURL: root, testingLimits: limits)
+
+		XCTAssertEqual(try store.loadPending().map(\.id), [healthy.id])
+		XCTAssertEqual(try store.quarantinedTaskIDs(), [corruptID])
+		XCTAssertThrowsError(try store.stageData(Data(repeating: 0x41, count: 256), for: healthy.id, selectionIndex: 0)) { error in
+			guard case ScanTaskError.rootStorageLimit = error else { return XCTFail("Expected rootStorageLimit, got \(error)") }
+		}
+		XCTAssertTrue(try store.checkpoint(id: healthy.id).sources.isEmpty)
+		try store.discardQuarantinedTasks([corruptID, healthy.id])
+		XCTAssertTrue(try store.quarantinedTaskIDs().isEmpty)
+		XCTAssertNoThrow(try store.stageData(Data(repeating: 0x41, count: 256), for: healthy.id, selectionIndex: 0))
+		XCTAssertNoThrow(try store.createImport(requestedSourceCount: 0))
+	}
+
+	func testDiscardingQuarantineRejectsSymlinksAndPreservesTheirTargets() throws {
+		let root = try temporaryRoot()
+		let outside = try temporaryRoot()
+		let file = outside.appendingPathComponent("source.pdf")
+		try Data("preserve".utf8).write(to: file)
+		let corruptID = UUID()
+		let quarantine = root.appendingPathComponent(".corrupt-\(corruptID.uuidString)", isDirectory: true)
+		try FileManager.default.createDirectory(at: quarantine, withIntermediateDirectories: false)
+		let link = quarantine.appendingPathComponent("source.pdf")
+		try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file)
+		let store = ScanTaskStore(rootURL: root)
+		XCTAssertThrowsError(try store.discardQuarantinedTasks([corruptID])) { error in
+			guard case ScanTaskError.invalidPath = error else { return XCTFail("Expected invalidPath, got \(error)") }
+		}
+		XCTAssertEqual(try Data(contentsOf: link), Data("preserve".utf8))
+	}
+
+	func testExistingTaskCanBePausedWhenQuarantineFillsSharedBudget() throws {
+		let root = try temporaryRoot()
+		let originalStore = ScanTaskStore(rootURL: root)
+		let healthy = try originalStore.createImport(requestedSourceCount: 0)
+		try originalStore.update(healthy.id) { $0.state = .running }
+		let corruptDirectory = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
+		try FileManager.default.createDirectory(at: corruptDirectory, withIntermediateDirectories: false)
+		try Data(repeating: 0xFF, count: 2048).write(to: corruptDirectory.appendingPathComponent("manifest.json"))
+		let limits = ScanTaskStorageLimits(maximumSourceCount: 100, maximumSourceBytes: 4096,
+			maximumTaskBytes: 8192, maximumRootBytes: 2048, minimumFreeBytes: 0)
+		let store = ScanTaskStore(rootURL: root, testingLimits: limits)
+
+		let recovered = try XCTUnwrap(store.loadPending().first)
+		XCTAssertEqual(recovered.id, healthy.id)
+		XCTAssertEqual(recovered.state, .paused)
+		XCTAssertEqual(try store.checkpoint(id: healthy.id).state, .paused)
+		XCTAssertThrowsError(try store.createImport(requestedSourceCount: 0)) { error in
+			guard case ScanTaskError.rootStorageLimit = error else { return XCTFail("Expected rootStorageLimit, got \(error)") }
+		}
 	}
 
 	func testAvailableSpacePreflightRejectsOverflow() throws {
@@ -677,6 +811,74 @@ final class scannerTests: XCTestCase {
 		])
 		ReceiptParser.apply(to: scan)
 		XCTAssertEqual(scan.merchant, "云鑫便利店", "把「欢迎光临」当成了商家名")
+	}
+
+	func testReceiptPrefersLabeledIntegerTotalOverSubtotal() {
+		let box = CGRect(x: 0.1, y: 0.80, width: 0.4, height: 0.03)
+		let scan = makeScan(category: .receipt, lines: [
+			("日期 2026-08-15", box),
+			("Order 123456789012", box),
+			("Subtotal 98.50", box),
+			("小计 98.50", box),
+			("TOTAL 108", box)
+		])
+		XCTAssertEqual(ReceiptParser.suggestions(for: scan).amountText, "108")
+	}
+
+	func testCashReceiptPrefersDueOrTotalOverCashReceived() {
+		let box = CGRect(x: 0.1, y: 0.80, width: 0.4, height: 0.03)
+		let due = makeScan(category: .receipt, lines: [("应付 56.00", box), ("实收 100.00", box), ("找零 44.00", box)])
+		let total = makeScan(category: .receipt, lines: [("实收款：￥100.00", box), ("找零 44.00", box), ("合计（元）：56.00", box)])
+		XCTAssertEqual(ReceiptParser.suggestions(for: due).amountText, "56.00")
+		XCTAssertEqual(ReceiptParser.suggestions(for: total).amountText, "56.00")
+	}
+
+	func testReceiptRecognizesChinesePaymentAndInvoiceLabels() {
+		let box = CGRect(x: 0.1, y: 0.80, width: 0.4, height: 0.03)
+		let examples = [
+			("合计（元）：128.00", "128.00"),
+			("实付款：¥128.00", "128.00"),
+			("实收 128.00", "128.00"),
+			("（小写）¥100.00", "100.00"),
+			("价税合计（小写）：￥１，２３４．５０", "1234.50")
+		]
+		for (line, expected) in examples {
+			let scan = makeScan(category: .receipt, lines: [("小计 90.00", box), (line, box)])
+			XCTAssertEqual(ReceiptParser.suggestions(for: scan).amountText, expected, line)
+		}
+		let invoice = makeScan(category: .receipt, lines: [("合计 90.00", box), ("（小写）¥100.00", box)])
+		XCTAssertEqual(ReceiptParser.suggestions(for: invoice).amountText, "100.00")
+		let unrelated = makeScan(category: .receipt, lines: [("实收款明细 55.00", box), ("合计（件）：10.00", box), ("小写订单号 12345.00", box)])
+		XCTAssertNil(ReceiptParser.suggestions(for: unrelated).amountText)
+	}
+
+	func testReceiptLeavesDateAndOrderNumberOutOfAmount() {
+		let box = CGRect(x: 0.1, y: 0.80, width: 0.4, height: 0.03)
+		let scan = makeScan(category: .receipt, lines: [
+			("2026.08.15", box),
+			("123456789012", box),
+			("订单金额明细 45.00", box),
+			("Subtotal 98.50", box)
+		])
+		XCTAssertNil(ReceiptParser.suggestions(for: scan).amountText)
+	}
+
+	@MainActor
+	func testReceiptOCRAndManualAmountUseSameStrictNormalization() throws {
+		let box = CGRect(x: 0.1, y: 0.80, width: 0.4, height: 0.03)
+		let scan = makeScan(category: .receipt, lines: [
+			("金额：90.00", box),
+			("合计金额：￥ 1,234.50 元", box)
+		])
+		let suggestion = try XCTUnwrap(ReceiptParser.suggestions(for: scan).amountText)
+		XCTAssertEqual(suggestion, "1234.50")
+		XCTAssertEqual(ScanReceipts.decimal(from: suggestion), Decimal(string: "1234.50"))
+		XCTAssertEqual(ScanReceipts.decimal(from: "¥ 1,234.50"), Decimal(string: "1234.50"))
+		XCTAssertEqual(ScanReceipts.decimal(from: "$-12.50"), Decimal(string: "-12.50"))
+		XCTAssertNil(ScanReceipts.decimal(from: "¥1,23.50"))
+		XCTAssertNil(ScanReceipts.decimal(from: "$12.50 元"))
+		XCTAssertNil(ScanReceipts.decimal(from: "¥12.50 订单123"))
+		XCTAssertNil(ScanReceipts.decimal(from: "¥1e4"))
 	}
 	
 	// MARK: - 回收站

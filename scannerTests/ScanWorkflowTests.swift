@@ -8,6 +8,57 @@ import UniformTypeIdentifiers
 
 @MainActor
 final class ScanWorkflowTests: XCTestCase {
+	func testClosingCameraInvalidatesOldPresenterBeforeAnotherSessionOpens() throws {
+		let oldController = NSObject()
+		let newController = NSObject()
+		var presentation = ScanCameraPresentation()
+		let oldToken = try XCTUnwrap(presentation.begin(.resumeImport(taskID: UUID(), selectionIndex: 0)))
+		XCTAssertTrue(presentation.makeReadyToPresent(oldToken))
+		XCTAssertTrue(presentation.setDisplayed(ObjectIdentifier(oldController), token: oldToken))
+		XCTAssertNotNil(presentation.cancelPending())
+		let newToken = try XCTUnwrap(presentation.begin(.resumeImport(taskID: UUID(), selectionIndex: 1)))
+		XCTAssertFalse(presentation.makeReadyToPresent(oldToken))
+		XCTAssertTrue(presentation.makeReadyToPresent(newToken))
+		XCTAssertTrue(presentation.setDisplayed(ObjectIdentifier(newController), token: newToken))
+		XCTAssertNil(presentation.claimDelegate(ObjectIdentifier(oldController), acceptingScan: true))
+		XCTAssertEqual(presentation.claimDelegate(ObjectIdentifier(newController), acceptingScan: true)?.token, newToken)
+	}
+
+	func testDismissalCannotCancelAnAcceptedCaptureOrLetAnotherCallbackReclaimIt() throws {
+		let controller = NSObject()
+		let controllerID = ObjectIdentifier(controller)
+		var presentation = ScanCameraPresentation()
+		let token = try XCTUnwrap(presentation.begin(.resumeImport(taskID: UUID(), selectionIndex: 0)))
+		XCTAssertTrue(presentation.makeReadyToPresent(token))
+		XCTAssertFalse(presentation.makeReadyToPresent(token))
+		XCTAssertTrue(presentation.setDisplayed(controllerID, token: token))
+		XCTAssertEqual(presentation.claimDelegate(controllerID, acceptingScan: true)?.token, token)
+		XCTAssertNil(presentation.cancelPending())
+		XCTAssertNil(presentation.claimDelegate(controllerID, acceptingScan: false))
+		XCTAssertNil(presentation.begin(.resumeImport(taskID: UUID(), selectionIndex: 1)))
+		XCTAssertNotNil(presentation.finishAccepted(token))
+		XCTAssertNil(presentation.finishAccepted(token))
+		XCTAssertNotNil(presentation.begin(.resumeImport(taskID: UUID(), selectionIndex: 1)))
+	}
+
+	func testUntouchedTitleFollowsOCRWithoutProducingAnEditToSaveOnExit() {
+		let draft = ScanTitleDraft()
+		XCTAssertEqual(draft.displayedTitle(savedTitle: "Scanned 2026-11-29"), "Scanned 2026-11-29")
+		XCTAssertEqual(draft.displayedTitle(savedTitle: "Quarterly invoice"), "Quarterly invoice")
+		XCTAssertNil(draft.pendingValue)
+	}
+
+	func testExplicitTitleEditRemainsPendingAcrossModelChangesUntilSaved() {
+		var draft = ScanTitleDraft()
+		XCTAssertFalse(draft.edit("Scanned 2026-11-29", savedTitle: "Scanned 2026-11-29"))
+		XCTAssertTrue(draft.edit("My title", savedTitle: "Scanned 2026-11-29"))
+		XCTAssertEqual(draft.displayedTitle(savedTitle: "Quarterly invoice"), "My title")
+		XCTAssertEqual(draft.pendingValue, "My title")
+		draft.didSave()
+		XCTAssertNil(draft.pendingValue)
+		XCTAssertEqual(draft.displayedTitle(savedTitle: "My title"), "My title")
+	}
+
 	func testLocalSaveFailureCannotShowSaved() throws {
 		let persistence = PersistenceController(inMemory: true, cloudKitEnabled: false)
 		let context = persistence.container.viewContext
@@ -1573,6 +1624,81 @@ final class ScanWorkflowTests: XCTestCase {
 		XCTAssertEqual(scan.merchant, "人工确认商户")
 		XCTAssertEqual(scan.amountText, "12.3")
 		XCTAssertNotNil(scan.receiptConfirmedAt)
+	}
+
+	func testOCRRecoveryIntentExcludesOrdinaryRoutesAndPreservesChangedCheckpoint() throws {
+		let database = try ScanTestDatabase.makeTemporarySQLite()
+		defer { database.close() }
+		let context = database.persistence.container.viewContext
+		let fixture = ScanTestFixture(context: context)
+		let scan = try fixture.makeScan(pageCount: 1)
+		let page = try XCTUnwrap(scan.capturesArray.first)
+		let scanID = try XCTUnwrap(scan.id)
+		let pageID = try XCTUnwrap(page.id)
+		var checkpoint = ScanTaskCheckpoint(kind: .ocr, destinationScanID: scanID)
+		checkpoint.orderedPageReferences = [ScanPageReference(scanID: scanID, pageID: pageID)]
+		checkpoint.expectedContentRevisions = [pageID: page.contentRevision]
+		checkpoint.expectedImageRevisions = [pageID: page.imageRevision]
+		checkpoint.requiresFreshOCRConfirmation = true
+		page.contentRevision += 1
+		page.imageRevision += 1
+		try context.save()
+		let recovery = try XCTUnwrap(ScanOCRRecoveryIntent(scan: scan, checkpoint: checkpoint))
+		XCTAssertTrue(recovery.matches(page, of: scan), "The same page may have newer content when opening a fresh confirmation.")
+		let anotherScan = try fixture.makeScan(pageCount: 1)
+		anotherScan.id = scanID
+		XCTAssertFalse(recovery.matches(anotherScan), "Even a duplicated UUID must not receive the recovery route.")
+
+		let state = AppState()
+		state.openOCRRecovery(recovery, scan: scan)
+		XCTAssertEqual(state.pendingOCRRecovery(for: scan)?.id, recovery.id)
+		state.discardOCRRecovery(recovery)
+		XCTAssertEqual(state.openScan?.objectID, scan.objectID)
+		XCTAssertNil(state.pendingOCRRecovery(for: scan))
+		let reopenedRecovery = try XCTUnwrap(ScanOCRRecoveryIntent(scan: scan, checkpoint: checkpoint))
+		state.openOCRRecovery(reopenedRecovery, scan: scan)
+		state.discardOCRRecovery(recovery)
+		XCTAssertEqual(state.pendingOCRRecovery(for: scan)?.id, reopenedRecovery.id, "A late cancellation must not clear a newer opening of the same checkpoint.")
+		state.openScan = nil
+		state.openScan = scan
+		XCTAssertNil(state.pendingOCRRecovery(for: scan), "Closing a recovery route and opening the same scan normally must not resume it.")
+
+		let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+		defer { try? FileManager.default.removeItem(at: root) }
+		let store = ScanTaskStore(rootURL: root)
+		try store.save(checkpoint)
+		try store.update(checkpoint.id) { $0.expectedContentRevisions[pageID] = page.contentRevision }
+		XCTAssertThrowsError(try store.discardOCRRecovery(recovery))
+		let updatedCheckpoint = try store.checkpoint(id: checkpoint.id)
+		XCTAssertFalse(recovery.matches(updatedCheckpoint))
+		XCTAssertEqual(updatedCheckpoint.expectedContentRevisions[pageID], page.contentRevision)
+	}
+
+	func testReceiptEditorBaselineRejectsConfirmationAfterOriginalPageChanges() async throws {
+		let database = try ScanTestDatabase.makeTemporarySQLite()
+		defer { database.close() }
+		let context = database.persistence.container.viewContext
+		let scan = try ScanTestFixture(context: context).makeScan(pageCount: 1)
+		scan.scanCategory = .receipt
+		XCTAssertTrue(ScanSave.context(context))
+		let page = try XCTUnwrap(scan.capturesArray.first)
+		let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
+		let grant = try await access.authorize(scans: [scan], reason: "receipt editor original page test")
+		let service = ScanReceipts(access: access)
+		let openBaseline = try service.confirmationBaseline(for: scan, includeOriginalPages: true)
+
+		page.imageRevision += 1
+		page.contentRevision += 1
+		XCTAssertTrue(ScanSave.context(context))
+		let draft = ScanReceiptDraft(merchant: "Merchant", date: nil, amount: Decimal(12), currency: "USD", reimbursed: false)
+
+		XCTAssertThrowsError(try service.confirm(draft, for: scan, baseline: openBaseline, grant: grant)) { error in
+			guard case .stale? = error as? ScanExportError else { return XCTFail("Expected a stale receipt editor draft, got \(error)") }
+		}
+		XCTAssertNil(scan.receiptConfirmedAt)
+		let newBaseline = try service.confirmationBaseline(for: scan, includeOriginalPages: true)
+		try service.confirm(draft, for: scan, baseline: newBaseline, grant: grant)
+		XCTAssertEqual(scan.merchant, "Merchant")
 	}
 
 	func testReceiptNoPageCSVStillRequiresLiveGrantAndMetadataSnapshot() async throws {

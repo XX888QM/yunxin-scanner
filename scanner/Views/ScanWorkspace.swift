@@ -9,24 +9,40 @@ import SwiftUI
 import UniformTypeIdentifiers
 import VisionKit
 
+struct ScanTitleDraft {
+	private(set) var pendingValue: String?
+
+	func displayedTitle(savedTitle: String?) -> String {
+		pendingValue ?? savedTitle ?? ""
+	}
+
+	mutating func edit(_ title: String, savedTitle: String?) -> Bool {
+		guard title != displayedTitle(savedTitle: savedTitle) else { return false }
+		pendingValue = title
+		return true
+	}
+
+	mutating func didSave() { pendingValue = nil }
+}
+
 struct ScanDetailView: View {
 	@Environment(\.managedObjectContext) private var viewContext
 	@Environment(\.presentationMode) private var presentationMode
-	@Environment(\.scenePhase) private var scenePhase
 	@ObservedObject var scan: Scan
 	let initialMatch: ScanSearchMatch?
 	@ObservedObject private var ocr = OcrQueue.shared
 	@ObservedObject private var accessSession = ScanAccessSession.shared
+	@EnvironmentObject private var editorPresentation: ScanEditorPresentation
 	@ObservedObject private var appState = AppState.shared
 	
-	@State private var titleValue = ""
+	@State private var titleDraft = ScanTitleDraft()
 	@State private var showExport = false
 	@State private var showQuickShare = false
 	@State private var openingPendingOCRPageTools = false
 	@State private var identityExportLayout: ScanIdentityLayout?
-	@State private var showDeleteConfirm = false
+	@State private var pendingDelete: ScanTrashRequest?
+	@State private var trashAction: ScanTrashRequest?
 	@State private var showUnlockProtectionConfirmation = false
-	@State private var showReceipt = false
 	@State private var revealed = false
 	@State private var accessGrant: ScanAccessGrant?
 	@State private var isAuthorizing = false
@@ -43,7 +59,7 @@ struct ScanDetailView: View {
 	}
 
 	var hasCurrentAccess: Bool {
-		guard scenePhase == .active, revealed, let accessGrant else { return false }
+		guard editorPresentation.isForegroundActive, revealed, let accessGrant else { return false }
 		do {
 			try accessSession.validate(accessGrant, scans: [scan])
 			return true
@@ -53,7 +69,7 @@ struct ScanDetailView: View {
 	}
 	
 	var body: some View {
-		Group {
+		ZStack {
 			if !hasCurrentAccess {
 				VStack(spacing: 14) {
 					ProgressView()
@@ -66,6 +82,12 @@ struct ScanDetailView: View {
 			} else {
 				detailScroll
 			}
+		}
+		.background {
+			NavigationLink(destination: ScanPageEditorView(
+				scan: scan,
+				initialMatch: hasCurrentAccess ? currentInitialMatch : nil
+			), isActive: $openingPendingOCRPageTools) { EmptyView() }
 		}
 		.navigationBarTitleDisplayMode(.inline)
 		.navigationTitle(L10n.t("扫描件", "Scan"))
@@ -92,7 +114,7 @@ struct ScanDetailView: View {
 		}
 		.sheet(isPresented: $showExport, onDismiss: {
 			identityExportLayout = nil
-			appState.pendingExportTask = nil
+			if pendingExportForScan != nil { appState.pendingExportTask = nil }
 		}) {
 			if scan.scanCategory == .identity || identityExportLayout != nil {
 				ScanIdentityExportView(scan: scan, layout: identityExportLayout ?? .pages) {
@@ -100,29 +122,39 @@ struct ScanDetailView: View {
 					identityExportLayout = nil
 				}
 			} else {
-			let resumed = appState.pendingExportTask?.kind == .export && appState.pendingExportTask?.destinationScanID == scan.id ? appState.pendingExportTask : nil
-			let pages = resumed?.orderedPageReferences ?? scan.capturesArray.compactMap { capture in
+				let resumed = pendingExportForScan
+				let pages = resumed?.orderedPageReferences ?? scan.capturesArray.compactMap { capture in
 					guard let scanID = scan.id, let pageID = capture.id else { return nil }
 					return ScanPageReference(scanID: scanID, pageID: pageID)
 				}
-			let request = resumed?.preset?.makeRequest(pages: pages, displayName: scan.title ?? L10n.t("扫描件", "Scan"))
-				?? ScanExportRequest(pages: pages, kind: .pdf, options: ScanExportOptions(), targetBytes: nil, redactions: [], displayName: scan.title ?? L10n.t("扫描件", "Scan"))
-			ScanExportSheet(request: request, resumedTask: resumed)
+				let request = resumed?.preset?.makeRequest(pages: pages, displayName: scan.title ?? L10n.t("扫描件", "Scan"))
+					?? ScanExportRequest(pages: pages, kind: .pdf, options: ScanExportOptions(), targetBytes: nil, redactions: [], displayName: scan.title ?? L10n.t("扫描件", "Scan"))
+				ScanExportSheet(request: request, resumedTask: resumed)
 			}
 		}
 		.sheet(isPresented: $showQuickShare) {
 			ScanExportSheet(request: quickShareRequest, quickShare: true)
 		}
-		.alert(L10n.t("移到最近删除？", "Move to Recently Deleted?"), isPresented: $showDeleteConfirm) {
+		.alert(
+			L10n.t("移到最近删除？", "Move to Recently Deleted?"),
+			isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }),
+			presenting: pendingDelete
+		) { request in
 			Button(L10n.t("取消", "Cancel"), role: .cancel) {}
 			Button(L10n.t("删除", "Delete"), role: .destructive) {
-				guard hasCurrentAccess else { return }
-				scan.moveToTrash()
-				ScanSave.context(viewContext)
-				close()
+				guard hasCurrentAccess, trashAction == nil else { return }
+				trashAction = request
 			}
-		} message: {
+		} message: { _ in
 			Text(L10n.t("30 天内可在设置里找回。", "You can restore it from Settings within 30 days."))
+		}
+		.task(id: trashAction?.id) { [trashAction] in
+			guard let trashAction, self.trashAction?.id == trashAction.id else { return }
+			defer {
+				if self.trashAction?.id == trashAction.id { self.trashAction = nil }
+			}
+			guard let accessGrant, await accessSession.performTrash(trashAction, using: accessGrant, in: viewContext) else { return }
+			close()
 		}
 		.confirmationDialog(L10n.t("移除这份扫描件的锁定保护？", "Remove persistent protection from this scan?"), isPresented: $showUnlockProtectionConfirmation, titleVisibility: .visible) {
 			Button(L10n.t("验证并取消保护", "Authenticate and remove protection"), role: .destructive) { removePersistentProtection() }
@@ -130,59 +162,69 @@ struct ScanDetailView: View {
 		} message: {
 			Text(L10n.t("需要再次验证。完成后这份扫描件将不再要求单独解锁。", "Authentication is required. Afterward, this scan will no longer require a separate unlock."))
 		}
-		.sheet(isPresented: $showReceipt) {
-			if let grant = accessGrant, hasCurrentAccess {
-				ScanReceiptEditorView(scan: scan, grant: grant) { draft in
-					try ScanReceipts(access: accessSession).confirm(draft, for: scan, grant: grant)
-				}
-			}
-		}
 		.onAppear {
 			isVisible = true
 			revealIfAllowed()
 			resumePendingExportIfNeeded()
-			if appState.pendingOCRConfirmationPageID != nil,
-				appState.pendingOCRConfirmationTaskID != nil { openingPendingOCRPageTools = true }
+			openPendingOCRPageToolsIfNeeded()
 		}
 		.onDisappear {
 			isVisible = false
 			saveTitle()
+			if !openingPendingOCRPageTools, let intent = appState.pendingOCRRecovery(for: scan) {
+				appState.discardOCRRecovery(intent)
+			}
 		}
-		.task(id: scenePhase) {
-			let phase = scenePhase
-			guard !Task.isCancelled, phase != .active || UIApplication.shared.applicationState == .active else { return }
-			accessSession.sceneDidChange(phase)
+		.task(id: editorPresentation.applicationPhase) {
+			guard !Task.isCancelled, let phase = editorPresentation.applicationPhase else { return }
 			let shouldRelock = Self.shouldRelock(phase: phase, isLocked: scan.locked, ignoringSceneLock: ScanAuth.shouldIgnoreSceneLock)
 			if phase == .background || shouldRelock {
 				accessGrant = nil
 				revealed = false
 				showExport = false
-				showReceipt = false
-				showDeleteConfirm = false
+				pendingDelete = nil
 				if shouldRelock { ScanAuth.markLocked() }
 			} else if Self.shouldAuthorizeOnForeground(phase: phase, hasCurrentAccess: hasCurrentAccess) {
 				revealIfAllowed()
 			}
 		}
 		.onChange(of: accessSession.generation) { _ in
+			guard !hasCurrentAccess else { return }
 			accessGrant = nil
 			revealed = false
-			if scenePhase == .active { revealIfAllowed() }
+			if editorPresentation.isForegroundActive { revealIfAllowed() }
+		}
+		.onChange(of: editorPresentation.item?.id) { id in
+			if id == nil && editorPresentation.isForegroundActive { revealIfAllowed() }
 		}
 		.onReceive(NotificationCenter.default.publisher(for: .scanOcrDidFinish)) { note in
 			guard let id = note.object as? NSManagedObjectID, id == scan.objectID else { return }
-			if Self.shouldPresentReceipt(scan: scan, revealed: revealed, phase: scenePhase) {
-				showReceipt = true
-			}
-			if titleValue.isEmpty || titleValue == scan.title {
-				titleValue = scan.title ?? titleValue
+			if let phase = editorPresentation.applicationPhase,
+			   Self.shouldPresentReceipt(scan: scan, revealed: revealed, phase: phase) {
+				openReceiptEditor()
 			}
 		}
 	}
 
+	private var pendingExportForScan: ScanTaskCheckpoint? {
+		guard let scanID = scan.id, let task = appState.pendingExportTask,
+			task.kind == .export, task.destinationScanID == scanID else { return nil }
+		return task
+	}
+
 	private func resumePendingExportIfNeeded() {
-		guard hasCurrentAccess, appState.pendingExportTask?.destinationScanID == scan.id else { return }
+		guard hasCurrentAccess, pendingExportForScan != nil else { return }
+		guard scan.scanCategory != .identity else {
+			appState.pendingExportTask = nil
+			return
+		}
 		showExport = true
+	}
+
+	private func openPendingOCRPageToolsIfNeeded() {
+		guard hasCurrentAccess, !openingPendingOCRPageTools,
+			  appState.pendingOCRRecovery(for: scan) != nil else { return }
+		openingPendingOCRPageTools = true
 	}
 
 	static func shouldRelock(phase: ScenePhase, isLocked: Bool, ignoringSceneLock: Bool) -> Bool {
@@ -267,12 +309,13 @@ struct ScanDetailView: View {
 
 		Button(role: .destructive) {
 			guard hasCurrentAccess else { return }
-			showDeleteConfirm = true
+			pendingDelete = ScanTrashRequest(.moveToTrash, scan: scan)
 		} label: {
 			Image(systemName: "trash")
 				.frame(minWidth: 44, minHeight: 44)
 		}
 		.accessibilityLabel(L10n.t("删除", "Delete"))
+		.disabled(trashAction != nil)
 	}
 
 	private var quickShareRequest: ScanExportRequest {
@@ -301,27 +344,30 @@ struct ScanDetailView: View {
 	}
 	
 	func revealIfAllowed() {
-		guard isVisible, UIApplication.shared.applicationState == .active, !isAuthorizing, !hasCurrentAccess else { return }
+		guard isVisible, editorPresentation.isForegroundActive, !isAuthorizing,
+			  !hasCurrentAccess, editorPresentation.item == nil else { return }
 		isAuthorizing = true
 		let requestGeneration = accessSession.generation
+		let recoveryIntent = appState.pendingOCRRecovery(for: scan)
 		Task {
 			defer {
 				isAuthorizing = false
-				if requestGeneration != accessSession.generation, UIApplication.shared.applicationState == .active { revealIfAllowed() }
+				if requestGeneration != accessSession.generation, editorPresentation.isForegroundActive { revealIfAllowed() }
 			}
 			do {
 				let grant = try await accessSession.authorize(scans: [scan], reason: L10n.t("解锁这份扫描件", "Unlock this scan"))
 				guard isVisible else { return }
 				try accessSession.validate(grant, scans: [scan])
 				accessGrant = grant
-				titleValue = scan.title ?? ""
 				revealed = true
 				ensureIdentityWatermark()
 				resumePendingExportIfNeeded()
+				openPendingOCRPageToolsIfNeeded()
 			} catch {
+				if let recoveryIntent { appState.discardOCRRecovery(recoveryIntent) }
 				accessGrant = nil
 				revealed = false
-				guard isVisible, requestGeneration == accessSession.generation, UIApplication.shared.applicationState == .active else { return }
+				guard isVisible, requestGeneration == accessSession.generation, editorPresentation.isForegroundActive else { return }
 				if scan.locked {
 					AppState.shared.presentError(.unlockFailed)
 					close()
@@ -332,13 +378,13 @@ struct ScanDetailView: View {
 	
 	var titleBlock: some View {
 		VStack(alignment: .leading, spacing: 8) {
-			TextField(L10n.t("标题", "Title"), text: $titleValue)
+			TextField(L10n.t("标题", "Title"), text: Binding(
+				get: { titleDraft.displayedTitle(savedTitle: scan.title) },
+				set: editTitle
+			))
 				.font(.system(size: 26, weight: .semibold, design: .rounded))
 				.foregroundColor(ScanTheme.ink)
 				.onSubmit { saveTitle() }
-				.onChange(of: titleValue) { _ in
-					saveTitle()
-				}
 			HStack(spacing: 8) {
 				if scan.fave {
 					Image(systemName: "star.fill").foregroundColor(ScanTheme.gold)
@@ -420,12 +466,7 @@ struct ScanDetailView: View {
 					.font(.system(size: 13, weight: .semibold))
 					.foregroundColor(ScanTheme.muted)
 				Spacer(minLength: 8)
-				NavigationLink(destination: ScanPageEditorView(
-					scan: scan,
-					initialMatch: currentInitialMatch,
-					initialRescanPageID: appState.pendingOCRConfirmationPageID,
-					initialRescanTaskID: appState.pendingOCRConfirmationTaskID
-				), isActive: $openingPendingOCRPageTools) {
+				Button { openingPendingOCRPageTools = true } label: {
 					Label(L10n.t("整理页面与 OCR", "Organize pages and OCR"), systemImage: "rectangle.split.2x1")
 						.font(.system(size: 12, weight: .semibold))
 						.foregroundColor(ScanTheme.ink)
@@ -594,16 +635,11 @@ struct ScanDetailView: View {
 			.foregroundColor(ScanTheme.muted)
 			Button(L10n.t("用这些信息命名", "Use this as the title")) {
 				guard hasCurrentAccess else { return }
-				scan.title = ReceiptParser.suggestedTitle(for: scan)
-				titleValue = scan.title ?? titleValue
-				ScanSave.context(viewContext)
+				editTitle(ReceiptParser.suggestedTitle(for: scan))
 			}
 			.font(.system(size: 15, weight: .semibold))
 			.foregroundColor(ScanTheme.ink)
-			Button(L10n.t("编辑收据信息", "Edit receipt details")) {
-				guard hasCurrentAccess else { return }
-				showReceipt = true
-			}
+			Button(L10n.t("编辑收据信息", "Edit receipt details"), action: openReceiptEditor)
 			.font(.system(size: 15, weight: .semibold))
 			.foregroundColor(ScanTheme.ink)
 		}
@@ -611,6 +647,11 @@ struct ScanDetailView: View {
 		.frame(maxWidth: .infinity, alignment: .leading)
 		.background(ScanTheme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
 		.overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(ScanTheme.line, lineWidth: 1))
+	}
+
+	private func openReceiptEditor() {
+		guard hasCurrentAccess, let accessGrant else { return }
+		editorPresentation.openReceipt(scan, grant: accessGrant)
 	}
 	
 	var identityCard: some View {
@@ -671,11 +712,18 @@ struct ScanDetailView: View {
 		.fixedSize(horizontal: false, vertical: true)
 	}
 	
+	private func editTitle(_ title: String) {
+		guard hasCurrentAccess, titleDraft.edit(title, savedTitle: scan.title) else { return }
+		saveTitle()
+	}
+
 	func saveTitle() {
-		guard hasCurrentAccess, scan.title != titleValue else { return }
-		scan.title = titleValue
-		scan.lastUpdate = Date()
-		ScanSave.context(viewContext)
+		guard hasCurrentAccess, let title = titleDraft.pendingValue else { return }
+		if scan.title != title {
+			scan.title = title
+			scan.lastUpdate = Date()
+		}
+		if ScanSave.context(viewContext) { titleDraft.didSave() }
 	}
 	
 	func toggleLock() {
@@ -706,8 +754,7 @@ struct ScanDetailView: View {
 		revealed = false
 		watermarkDraft = ""
 		showExport = false
-		showReceipt = false
-		showDeleteConfirm = false
+		pendingDelete = nil
 		showUnlockProtectionConfirmation = false
 		identityExportLayout = nil
 		openingPendingOCRPageTools = false
@@ -767,6 +814,7 @@ struct ScanDetailView: View {
 	
 	func close() {
 		isVisible = false
+		if pendingExportForScan != nil { appState.pendingExportTask = nil }
 		if AppState.shared.openScan?.objectID == scan.objectID {
 			AppState.shared.openScan = nil
 		}
@@ -883,11 +931,14 @@ struct LiveTextScannerRepresentable: UIViewControllerRepresentable {
 
 struct RecentlyDeletedView: View {
 	@Environment(\.managedObjectContext) private var viewContext
+	@ObservedObject private var accessSession = ScanAccessSession.shared
 	@FetchRequest(
 		sortDescriptors: [NSSortDescriptor(keyPath: \Scan.deletedAt, ascending: false)],
 		predicate: NSPredicate(format: "deletedAt != nil"),
 		animation: .default
 	) private var scans: FetchedResults<Scan>
+	@State private var pendingPermanentDelete: ScanTrashRequest?
+	@State private var trashAction: ScanTrashRequest?
 	
 	var body: some View {
 		List {
@@ -905,21 +956,42 @@ struct RecentlyDeletedView: View {
 							.foregroundColor(ScanTheme.muted)
 					}
 				}
-				.swipeActions {
+				.swipeActions(allowsFullSwipe: false) {
 					Button(L10n.t("恢复", "Restore")) {
-						scan.restoreFromTrash()
-						ScanSave.context(viewContext)
-					}.tint(.green)
-					Button(role: .destructive) {
-						scan.destroyPermanently()
-						ScanSave.context(viewContext)
+						trashAction = ScanTrashRequest(.restore, scan: scan)
+					}
+					.tint(.green)
+					.disabled(trashAction != nil)
+					Button {
+						pendingPermanentDelete = ScanTrashRequest(.permanentlyDelete, scan: scan)
 					} label: {
 						Text(L10n.t("彻底删除", "Delete Now"))
 					}
+					.tint(.red)
+					.disabled(trashAction != nil)
 				}
 			}
 		}
 		.navigationTitle(L10n.t("最近删除", "Recently Deleted"))
+		.alert(
+			L10n.t("彻底删除扫描件？", "Permanently delete this scan?"),
+			isPresented: Binding(get: { pendingPermanentDelete != nil }, set: { if !$0 { pendingPermanentDelete = nil } }),
+			presenting: pendingPermanentDelete
+		) { request in
+			Button(L10n.t("取消", "Cancel"), role: .cancel) {}
+			Button(L10n.t("彻底删除", "Delete Now"), role: .destructive) {
+				trashAction = request
+			}
+		} message: { _ in
+			Text(L10n.t("这份扫描件及其页面将被删除，无法恢复。", "This scan and its pages will be deleted. This cannot be undone."))
+		}
+		.task(id: trashAction?.id) { [trashAction] in
+			guard let trashAction, self.trashAction?.id == trashAction.id else { return }
+			defer {
+				if self.trashAction?.id == trashAction.id { self.trashAction = nil }
+			}
+			_ = await accessSession.performTrash(trashAction, in: viewContext)
+		}
 	}
 }
 

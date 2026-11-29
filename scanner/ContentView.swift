@@ -4,16 +4,35 @@
 //
 
 import SwiftUI
+import Combine
 import CoreData
 import UIKit
 
 struct ContentView: View {
 	@Environment(\.managedObjectContext) private var viewContext
-	@Environment(\.scenePhase) private var scenePhase
 	@StateObject var loading = AppState.shared
 	@ObservedObject private var settings = SettingsStore.shared
 	@ObservedObject private var navigationManager = NavigationManager.shared
 	@ObservedObject private var cameraScanner = CameraScanViewModel.shared
+	@StateObject private var editorPresentation = ScanEditorPresentation()
+
+	private var libraryAvailable: Bool {
+		PersistenceController.shared.loadError == nil && settings.privacyAccepted
+			&& (!settings.faceIDLockApp || loading.libraryUnlocked)
+	}
+
+	private var editorSheet: Binding<ScanEditorPresentation.Item?> {
+		let presentationID = editorPresentation.item?.id
+		return Binding(
+			get: { libraryAvailable ? editorPresentation.item : nil },
+			set: { newItem in
+				// Keep the draft when UIKit dismisses the sheet as the library locks.
+				if newItem == nil, let presentationID, editorPresentation.isForegroundActive, libraryAvailable {
+					editorPresentation.discard(id: presentationID)
+				}
+			}
+		)
+	}
 	
 	var body: some View {
 		Group {
@@ -24,18 +43,54 @@ struct ContentView: View {
 			} else if settings.faceIDLockApp && !loading.libraryUnlocked {
 				LockedGateView(onUnlock: { requestUnlock(automatic: false) })
 			} else {
-				libraryScene
+				libraryScene.environmentObject(editorPresentation)
 			}
 		}
 		.modifier(ScanErrorAlert())
-		.onChange(of: scenePhase) { phase in
-			cameraScanner.sceneDidChange(phase)
-			if phase == .active {
-				requestUnlock(automatic: true)
-			}
+		.sheet(item: editorSheet) { item in
+			ScanEditorSheet(item: item, presentation: editorPresentation)
+		}
+		.onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)
+			.merge(with: NotificationCenter.default.publisher(for: UIScene.willDeactivateNotification))) { notification in
+			applicationDidChange(.inactive, notification: notification)
+		}
+		.onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)
+			.merge(with: NotificationCenter.default.publisher(for: UIScene.didActivateNotification))) { notification in
+			applicationDidChange(.active, notification: notification)
+		}
+		.onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)
+			.merge(with: NotificationCenter.default.publisher(for: UIScene.didEnterBackgroundNotification))) { notification in
+			applicationDidChange(.background, notification: notification)
 		}
 		.onAppear {
+			if editorPresentation.applicationPhase == nil {
+				let hasActiveScene = UIApplication.shared.connectedScenes.contains {
+					$0.session.role == .windowApplication && $0.activationState == .foregroundActive
+				}
+				if hasActiveScene || UIApplication.shared.applicationState == .active {
+					applicationDidChange(.active)
+				}
+			}
+		}
+	}
+
+	private func applicationDidChange(_ phase: ScenePhase, notification: Notification? = nil) {
+		if let scene = notification?.object as? UIScene, scene.session.role != .windowApplication { return }
+		guard editorPresentation.applicationDidChange(phase) else { return }
+		if phase == .active {
+			Task { await ScanSyncStatus.shared.refreshAccountStatus() }
 			requestUnlock(automatic: true)
+		} else if phase == .background {
+			CameraScanViewModel.shared.willDismissModals(pausingImport: true)
+			SharePresenter.dismissModals()
+			loading.lockLibrary()
+			ScanAuth.markLocked()
+		} else if settings.faceIDLockApp && !ScanAuth.shouldIgnoreSceneLock {
+			// The app switcher can take its snapshot while the application is inactive.
+			CameraScanViewModel.shared.willDismissModals(pausingImport: false)
+			SharePresenter.dismissModals()
+			loading.lockLibrary()
+			ScanAuth.markLocked()
 		}
 	}
 	
@@ -96,9 +151,9 @@ struct ContentView: View {
 	}
 	
 	func requestUnlock(automatic: Bool) {
-		guard settings.privacyAccepted, settings.faceIDLockApp, !loading.libraryUnlocked else { return }
+		guard editorPresentation.isForegroundActive, settings.privacyAccepted,
+			  settings.faceIDLockApp, !loading.libraryUnlocked else { return }
 		let accessSession = ScanAccessSession.shared
-		if scenePhase == .active { accessSession.sceneDidChange(.active) }
 		Task {
 			try? await accessSession.authorizeLibrary(
 				reason: L10n.t("解锁云鑫全能扫描", "Unlock Yunxin Scanner"),
@@ -107,6 +162,155 @@ struct ContentView: View {
 		}
 	}
 	
+}
+
+@MainActor
+final class ScanEditorPresentation: ObservableObject {
+	struct Item: Identifiable {
+		enum Target {
+			case ocr(ScanCapture, ScanOCRPageDraft)
+			case receipt(ScanReceiptEditorDraft, () -> Void)
+		}
+
+		let id = UUID()
+		let scan: Scan
+		let openingGrant: ScanAccessGrant
+		let target: Target
+	}
+
+	// The library lock can replace the navigation view. An interrupted editor lives above it.
+	@Published private(set) var item: Item?
+	@Published private(set) var applicationPhase: ScenePhase?
+	var isForegroundActive: Bool { applicationPhase == .active }
+	private let access: ScanAccessSession
+
+	init() { access = .shared }
+	init(access: ScanAccessSession) { self.access = access }
+
+	@discardableResult
+	func applicationDidChange(_ phase: ScenePhase) -> Bool {
+		// UIKit can report the same transition for both the window scene and the application.
+		guard phase != applicationPhase else { return false }
+		access.sceneDidChange(phase)
+		applicationPhase = phase
+		if phase == .background { discard() }
+		return true
+	}
+
+	func openOCR(_ page: ScanCapture, of scan: Scan, grant: ScanAccessGrant) {
+		guard isForegroundActive, item == nil, (try? access.validate(grant, scans: [scan])) != nil,
+			  let draft = ScanOCRPageDraft(page: page, scan: scan) else { return }
+		item = Item(scan: scan, openingGrant: grant, target: .ocr(page, draft))
+	}
+
+	func openReceipt(_ scan: Scan, grant: ScanAccessGrant, onConfirm: @escaping () -> Void = {}) {
+		guard isForegroundActive, item == nil, (try? access.validate(grant, scans: [scan])) != nil,
+			  let draft = ScanReceiptEditorDraft(scan: scan) else { return }
+		item = Item(scan: scan, openingGrant: grant, target: .receipt(draft, onConfirm))
+	}
+
+	func canDisplay(_ item: Item, grant: ScanAccessGrant) -> Bool {
+		isForegroundActive && self.item?.id == item.id && (try? access.validate(grant, scans: [item.scan])) != nil
+	}
+
+	func renewGrant(for item: Item) async throws -> ScanAccessGrant {
+		guard isForegroundActive, self.item?.id == item.id else { throw ScanAccessError.denied }
+		let renewed = try await access.authorize(scans: [item.scan], reason: L10n.t("继续编辑扫描件", "Continue editing the scan"))
+		try Task.checkCancellation()
+		guard self.item?.id == item.id else { throw ScanAccessError.denied }
+		try access.validate(renewed, scans: [item.scan])
+		return renewed
+	}
+
+	func discard(id: UUID? = nil) {
+		guard id == nil || item?.id == id else { return }
+		item = nil
+	}
+}
+
+@MainActor
+private struct ScanEditorSheet: View {
+	@ObservedObject private var access = ScanAccessSession.shared
+	let item: ScanEditorPresentation.Item
+	@ObservedObject var presentation: ScanEditorPresentation
+	@State private var grant: ScanAccessGrant
+	@State private var isAuthorizing = false
+	@State private var authorizationFailed = false
+	@State private var isStale = false
+
+	init(item: ScanEditorPresentation.Item, presentation: ScanEditorPresentation) {
+		self.item = item
+		self.presentation = presentation
+		_grant = State(initialValue: item.openingGrant)
+	}
+
+	private var hasAccess: Bool {
+		presentation.canDisplay(item, grant: grant)
+	}
+
+	private func close() { presentation.discard(id: item.id) }
+
+	var body: some View {
+		Group {
+			if hasAccess && !isStale {
+				switch item.target {
+				case let .ocr(page, draft):
+					OCRPageEditorSheet(page: page, scan: item.scan, draft: draft, grant: grant, presentation: presentation, onClose: close)
+				case let .receipt(draft, onConfirm):
+					ScanReceiptEditorView(scan: item.scan, draft: draft, grant: grant, presentation: presentation, onConfirm: onConfirm, onClose: close)
+				}
+			} else {
+				VStack(spacing: 14) {
+					if isStale {
+						Text(L10n.t("收据或原图已变化，请重新打开。", "The receipt or original image changed. Reopen it to edit."))
+					} else if authorizationFailed {
+						Text(L10n.t("验证未完成，请重试。", "Authentication did not complete. Try again."))
+						Button(L10n.t("重试验证", "Retry authentication")) { Task { await authorize() } }
+					} else {
+						ProgressView()
+						Text(L10n.t("正在验证…", "Authenticating…"))
+					}
+					Button(L10n.t("关闭", "Close"), action: close)
+				}
+				.multilineTextAlignment(.center)
+				.padding(20)
+				.frame(maxWidth: .infinity, maxHeight: .infinity)
+				.background(ScanTheme.canvas.ignoresSafeArea())
+				.accessibilityIdentifier("scan.editor.unavailable")
+			}
+		}
+		.task { await authorize() }
+		.onChange(of: presentation.isForegroundActive) { isActive in
+			if isActive { Task { await authorize() } }
+		}
+		.onChange(of: access.generation) { _ in Task { await authorize() } }
+	}
+
+	private func authorize() async {
+		guard presentation.isForegroundActive,
+			  !isAuthorizing, !isStale, !hasAccess else { return }
+		isAuthorizing = true
+		authorizationFailed = false
+		let requestGeneration = access.generation
+		defer {
+			isAuthorizing = false
+			if requestGeneration != access.generation && presentation.isForegroundActive && presentation.item?.id == item.id {
+				Task { await authorize() }
+			}
+		}
+		do {
+			let renewed = try await presentation.renewGrant(for: item)
+			switch item.target {
+			case let .ocr(page, draft):
+				guard draft.matches(page, of: item.scan) else { close(); return }
+			case let .receipt(draft, _):
+				guard draft.matchesOriginalReceipt(item.scan) else { isStale = true; return }
+			}
+			grant = renewed
+		} catch {
+			authorizationFailed = true
+		}
+	}
 }
 
 struct StoreLoadErrorView: View {

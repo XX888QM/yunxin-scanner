@@ -124,6 +124,155 @@ final class ScanAccessTests: XCTestCase {
 		XCTAssertTrue(try XCTUnwrap(persistence.container.viewContext.fetch(fetch).first).locked)
 	}
 
+	func testCancelledProtectedTrashActionsLeaveTheScanAndItsPagesIntact() async throws {
+		let (persistence, scan) = try makeScan(locked: true)
+		let context = persistence.container.viewContext
+		let access = ScanAccessSession(authenticate: { _ in false }, isLibraryUnlocked: { true })
+		let pageIDs = scan.activeCaptures.map(\.objectID)
+		let move = try XCTUnwrap(ScanTrashRequest(.moveToTrash, scan: scan))
+		await XCTAssertThrowsErrorAsync { try await access.authorizeTrash(move) }
+		XCTAssertNil(scan.deletedAt)
+
+		scan.moveToTrash()
+		try context.save()
+		let deletedAt = scan.deletedAt
+		for action in [ScanTrashAction.restore, .permanentlyDelete] {
+			let request = try XCTUnwrap(ScanTrashRequest(action, scan: scan))
+			await XCTAssertThrowsErrorAsync { try await access.authorizeTrash(request) }
+			XCTAssertEqual(scan.deletedAt, deletedAt)
+			XCTAssertEqual(scan.activeCaptures.map(\.objectID), pageIDs)
+		}
+	}
+
+	func testDetailAuthorizationCannotTrashAnotherObjectWithTheSameUUID() async throws {
+		let persistence = try ScanTestDatabase.makePersistentController(for: self)
+		let context = persistence.container.viewContext
+		let fixture = ScanTestFixture(context: context)
+		let scan = try fixture.makeScan(locked: true)
+		let other = try fixture.makeScan(locked: true)
+		other.id = scan.id
+		try context.save()
+		var prompts = 0
+		let access = ScanAccessSession(authenticate: { _ in
+			prompts += 1
+			return true
+		}, isLibraryUnlocked: { true })
+		let detailGrant = try await access.authorize(scans: [scan], reason: "open detail")
+		let otherRequest = try XCTUnwrap(ScanTrashRequest(.moveToTrash, scan: other))
+		await XCTAssertThrowsErrorAsync { try await access.authorizeTrash(otherRequest, using: detailGrant) }
+		let request = try XCTUnwrap(ScanTrashRequest(.moveToTrash, scan: scan))
+		let grant = try await access.authorizeTrash(request, using: detailGrant)
+		try access.applyTrash(grant, in: context)
+		XCTAssertEqual(prompts, 1, "Moving to trash from the authenticated detail uses its existing grant.")
+		XCTAssertNotNil(scan.deletedAt)
+		XCTAssertNil(other.deletedAt)
+		XCTAssertTrue(scan.locked)
+		let restore = try XCTUnwrap(ScanTrashRequest(.restore, scan: scan))
+		await XCTAssertThrowsErrorAsync { try await access.authorizeTrash(restore, using: detailGrant) }
+		XCTAssertThrowsError(try access.validate(detailGrant, scans: [scan]))
+	}
+
+	func testRestoringATrashedScanKeepsItsLockAndCannotReplayTheOldDeleteGrant() async throws {
+		let persistence = try ScanTestDatabase.makePersistentController(for: self)
+		let context = persistence.container.viewContext
+		let scan = try ScanTestFixture(context: context).makeScan(locked: true)
+		let pageIDs = scan.activeCaptures.map(\.objectID)
+		let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
+		let move = try XCTUnwrap(ScanTrashRequest(.moveToTrash, scan: scan))
+		let moveGrant = try await access.authorizeTrash(move)
+		try access.applyTrash(moveGrant, in: context)
+
+		let restore = try XCTUnwrap(ScanTrashRequest(.restore, scan: scan))
+		let restoreGrant = try await access.authorizeTrash(restore)
+		try access.applyTrash(restoreGrant, in: context)
+		XCTAssertNil(scan.deletedAt)
+		XCTAssertTrue(scan.locked)
+		XCTAssertEqual(scan.activeCaptures.map(\.objectID), pageIDs)
+		XCTAssertThrowsError(try access.applyTrash(moveGrant, in: context)) { error in
+			guard case ScanAccessError.denied = error else { return XCTFail("Expected access denial, got \(error)") }
+		}
+		XCTAssertNil(scan.deletedAt)
+	}
+
+	func testTrashAuthorizationExpiresAfterForegroundLossAndTrashTimestampChanges() async throws {
+		let persistence = try ScanTestDatabase.makePersistentController(for: self)
+		let context = persistence.container.viewContext
+		let scan = try ScanTestFixture(context: context).makeScan(locked: true)
+		scan.moveToTrash()
+		try context.save()
+		let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
+		let request = try XCTUnwrap(ScanTrashRequest(.permanentlyDelete, scan: scan))
+		let grant = try await access.authorizeTrash(request)
+		access.sceneDidChange(.background)
+		access.sceneDidChange(.active)
+		XCTAssertThrowsError(try access.applyTrash(grant, in: context)) { error in
+			guard case ScanAccessError.denied = error else { return XCTFail("Expected access denial, got \(error)") }
+		}
+
+		let currentGrant = try await access.authorizeTrash(request)
+		let updatedDeletedAt = try XCTUnwrap(scan.deletedAt).addingTimeInterval(1)
+		scan.deletedAt = updatedDeletedAt
+		try context.save()
+		XCTAssertThrowsError(try access.applyTrash(currentGrant, in: context)) { error in
+			guard case ScanAccessError.denied = error else { return XCTFail("Expected access denial, got \(error)") }
+		}
+		XCTAssertEqual(scan.deletedAt, updatedDeletedAt)
+	}
+
+	func testTrashAuthorizationRevalidatesLockStateInThePersistentStoreBeforeChangingIt() async throws {
+		let persistence = try ScanTestDatabase.makePersistentController(for: self)
+		let context = persistence.container.viewContext
+		let scan = try ScanTestFixture(context: context).makeScan()
+		context.automaticallyMergesChangesFromParent = false
+		let access = ScanAccessSession(authenticate: { _ in
+			XCTFail("An active unlocked scan needs no prompt")
+			return false
+		}, isLibraryUnlocked: { true })
+		let request = try XCTUnwrap(ScanTrashRequest(.moveToTrash, scan: scan))
+		let grant = try await access.authorizeTrash(request)
+		let writer = persistence.container.newBackgroundContext()
+		let objectID = scan.objectID
+		try writer.performAndWait {
+			let persisted = try XCTUnwrap(writer.existingObject(with: objectID) as? Scan)
+			persisted.locked = true
+			try writer.save()
+		}
+		XCTAssertFalse(scan.locked, "The transaction must catch a change the view context has not merged.")
+		XCTAssertThrowsError(try access.applyTrash(grant, in: context)) { error in
+			guard case ScanAccessError.denied = error else { return XCTFail("Expected access denial, got \(error)") }
+		}
+		context.refresh(scan, mergeChanges: false)
+		XCTAssertTrue(scan.locked)
+		XCTAssertNil(scan.deletedAt)
+	}
+
+	func testPermanentDeleteSaveFailurePreservesScanPagesAndAllowsRetry() async throws {
+		let persistence = try ScanTestDatabase.makePersistentController(for: self)
+		let context = persistence.container.viewContext
+		let scan = try ScanTestFixture(context: context).makeScan(locked: true)
+		scan.moveToTrash()
+		try context.save()
+		let deletedAt = scan.deletedAt
+		let lastUpdate = scan.lastUpdate
+		let pageIDs = scan.activeCaptures.map(\.objectID)
+		let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
+		let request = try XCTUnwrap(ScanTrashRequest(.permanentlyDelete, scan: scan))
+		let grant = try await access.authorizeTrash(request)
+		ScanPageTransaction.beforeSaveForTesting = { throw CocoaError(.fileWriteUnknown) }
+		defer { ScanPageTransaction.beforeSaveForTesting = nil }
+		XCTAssertThrowsError(try access.applyTrash(grant, in: context)) { error in
+			XCTAssertEqual((error as? CocoaError)?.code, .fileWriteUnknown)
+		}
+		XCTAssertEqual(scan.deletedAt, deletedAt)
+		XCTAssertEqual(scan.lastUpdate, lastUpdate)
+		XCTAssertEqual(scan.activeCaptures.map(\.objectID), pageIDs)
+
+		ScanPageTransaction.beforeSaveForTesting = nil
+		try access.applyTrash(grant, in: context)
+		XCTAssertTrue(try context.fetch(Scan.fetchRequest()).isEmpty)
+		XCTAssertTrue(try context.fetch(ScanCapture.fetchRequest()).isEmpty)
+	}
+
 	func testBackgroundRevokesGrant() async throws {
 		let (persistence, scan) = try makeScan(locked: true)
 		let session = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
@@ -333,6 +482,46 @@ final class ScanAccessTests: XCTestCase {
 		let refreshed = try await session.authorize(scans: [scan], reason: "返回前台")
 		XCTAssertNoThrow(try session.validate(refreshed, scans: [scan]))
 		withExtendedLifetime(persistence) {}
+	}
+
+	func testEditorRenewsAccessOnNativeActivationAndRetainsOnlyTransientDrafts() async throws {
+		ScanLockGate.resetForTests()
+		defer { ScanLockGate.resetForTests() }
+		let (persistence, scan) = try makeScan()
+		scan.scanCategory = .receipt
+		try persistence.container.viewContext.save()
+		let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
+		let presentation = ScanEditorPresentation(access: access)
+		XCTAssertTrue(presentation.applicationDidChange(.active))
+		XCTAssertFalse(presentation.applicationDidChange(.active), "The app and its window can both report the native activation.")
+		let grant = try await access.authorize(scans: [scan], reason: "Open the receipt editor")
+		presentation.openReceipt(scan, grant: grant)
+		let item = try XCTUnwrap(presentation.item)
+		guard case let .receipt(draft, _) = item.target else { return XCTFail("Expected a receipt draft") }
+		draft.merchant = "Unsaved merchant"
+
+		XCTAssertTrue(presentation.applicationDidChange(.inactive))
+		let inactiveGeneration = access.generation
+		XCTAssertFalse(presentation.applicationDidChange(.inactive))
+		XCTAssertEqual(access.generation, inactiveGeneration)
+		XCTAssertEqual(presentation.item?.id, item.id)
+		XCTAssertFalse(presentation.canDisplay(item, grant: grant))
+		await XCTAssertThrowsErrorAsync { try await presentation.renewGrant(for: item) }
+
+		// The root's UIKit event is sufficient even when the sheet's SwiftUI scene phase has not changed.
+		XCTAssertTrue(presentation.applicationDidChange(.active))
+		XCTAssertFalse(presentation.canDisplay(item, grant: grant))
+		let renewed = try await presentation.renewGrant(for: item)
+		XCTAssertTrue(presentation.canDisplay(item, grant: renewed))
+		XCTAssertEqual(draft.merchant, "Unsaved merchant")
+		XCTAssertNotEqual(scan.merchant, draft.merchant)
+
+		XCTAssertTrue(presentation.applicationDidChange(.background))
+		XCTAssertFalse(presentation.applicationDidChange(.background))
+		XCTAssertTrue(presentation.applicationDidChange(.active))
+		XCTAssertNil(presentation.item)
+		XCTAssertFalse(presentation.canDisplay(item, grant: renewed))
+		await XCTAssertThrowsErrorAsync { try await presentation.renewGrant(for: item) }
 	}
 
 	func testInactiveGrantReauthorizesOrdinaryScanEvenWhenRevealedIsTrue() async throws {

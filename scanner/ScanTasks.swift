@@ -2,6 +2,7 @@
 import CoreData
 import CoreTransferable
 import CryptoKit
+import Darwin
 import Foundation
 import ImageIO
 import PDFKit
@@ -13,6 +14,7 @@ enum ScanTaskState: String, Codable { case pending, running, paused, failed, com
 
 extension Notification.Name {
 	static let scanTaskDidChange = Notification.Name("ScanTask.didChange")
+	static let scanTaskDidQuarantineCorruptCheckpoint = Notification.Name("ScanTask.didQuarantineCorruptCheckpoint")
 }
 
 struct ScanImportSource: Codable, Equatable, Sendable {
@@ -127,6 +129,51 @@ struct ScanTaskCheckpoint: Codable {
 	}
 }
 
+struct ScanOCRRecoveryIntent {
+	let id = UUID()
+	let scanObjectID: NSManagedObjectID
+	let pageObjectID: NSManagedObjectID
+	let reference: ScanPageReference
+	let taskID: UUID
+	private let contentRevision: Int32
+	private let imageRevision: Int32?
+	private let completedPageIDs: Set<UUID>
+	private let pendingCommit: ScanOCRCommitIntent?
+
+	init?(scan: Scan, checkpoint: ScanTaskCheckpoint) {
+		guard let reference = checkpoint.orderedPageReferences.first, scan.id == reference.scanID,
+			  let page = scan.capturesArray.first(where: { $0.id == reference.pageID }),
+			  let contentRevision = checkpoint.expectedContentRevisions[reference.pageID] else { return nil }
+		self.reference = reference
+		scanObjectID = scan.objectID
+		pageObjectID = page.objectID
+		taskID = checkpoint.id
+		self.contentRevision = contentRevision
+		imageRevision = checkpoint.expectedImageRevisions?[reference.pageID]
+		completedPageIDs = checkpoint.completedPageIDs
+		pendingCommit = checkpoint.pendingOCRCommit
+		guard matches(checkpoint) else { return nil }
+	}
+
+	func matches(_ scan: Scan) -> Bool {
+		scan.objectID == scanObjectID && scan.id == reference.scanID && !scan.isDeleted && scan.deletedAt == nil
+	}
+
+	func matches(_ page: ScanCapture, of scan: Scan) -> Bool {
+		matches(scan) && !page.isDeleted && page.deletedAt == nil && page.parent?.objectID == scanObjectID
+			&& page.objectID == pageObjectID && page.id == reference.pageID
+	}
+
+	func matches(_ checkpoint: ScanTaskCheckpoint) -> Bool {
+		checkpoint.id == taskID && checkpoint.kind == .ocr && checkpoint.destinationScanID == reference.scanID
+			&& checkpoint.requiresFreshOCRConfirmation == true && checkpoint.orderedPageReferences == [reference]
+			&& checkpoint.state != .running && checkpoint.state != .completed
+			&& checkpoint.expectedContentRevisions[reference.pageID] == contentRevision
+			&& checkpoint.expectedImageRevisions?[reference.pageID] == imageRevision
+			&& checkpoint.completedPageIDs == completedPageIDs && checkpoint.pendingOCRCommit == pendingCommit
+	}
+}
+
 enum ScanTaskError: LocalizedError {
 	case invalidCheckpoint, invalidPath, missingSource, changedSource, unsupportedSource, sourceTooLarge, tooManySources, taskStorageLimit, rootStorageLimit, insufficientDiskSpace, missingDestination, destinationRecoveryUncertain, editedPage, duplicatePage, notDurableStore, acquisitionIncomplete
 
@@ -154,7 +201,7 @@ enum ScanTaskError: LocalizedError {
 		case .sourceTooLarge: return L10n.t("单个来源不能超过 128 MB，请先压缩或拆分文件。", "Each source must be at most 128 MB. Compress or split the file first.")
 		case .tooManySources: return L10n.t("一次最多导入 100 个来源；请分批选择。", "Select at most 100 sources per import.")
 		case .taskStorageLimit: return L10n.t("此导入暂存最多 512 MiB；已有来源和扫描页已保留，请分批继续。", "One import can stage at most 512 MiB. Existing sources and saved pages were kept; continue in smaller batches.")
-		case .rootStorageLimit: return L10n.t("待恢复导入暂存已达 1 GiB；旧任务和扫描页未删除，请先完成或处理待恢复任务。", "Pending import staging has reached 1 GiB. Existing tasks and scans were kept; finish or resolve a pending task first.")
+		case .rootStorageLimit: return L10n.t("任务暂存已达 1 GiB。请在首页清理已隔离的暂存文件，或完成待恢复任务。", "Task storage has reached 1 GiB. Clear quarantined files or finish pending tasks from the library.")
 		case .insufficientDiskSpace: return L10n.t("可用空间不足，未继续暂存来源；已有来源和扫描页已保留。", "There is not enough free space to stage this source. Existing sources and saved pages were kept.")
 		case .missingDestination: return L10n.t("目标扫描件已不存在，未恢复已删除内容。", "The destination scan no longer exists. Deleted content was not restored.")
 		case .destinationRecoveryUncertain: return L10n.t("首张页面的保存结果无法确认，任务不会自动重建旧扫描件。请从原始来源新建一次导入。", "The first-page save outcome is uncertain, so this task will not recreate the old scan. Start a new import from the original sources.")
@@ -218,6 +265,7 @@ final class ScanTaskStore: @unchecked Sendable {
 	// ponytail: one process-wide lock keeps staging and recovery atomic across store instances;
 	// use per-root locks only if independent import roots need concurrent writes.
 	private static let storageLock = NSRecursiveLock()
+	private static let quarantinePrefix = ".corrupt-"
 	private var lock: NSRecursiveLock { Self.storageLock }
 	static let maximumSourceBytes = 128 * 1024 * 1024
 	#if DEBUG
@@ -252,48 +300,51 @@ final class ScanTaskStore: @unchecked Sendable {
 
 	func save(_ checkpoint: ScanTaskCheckpoint) throws {
 		try lock.withLock {
-			guard checkpoint.formatVersion == 1, checkpoint.requestedSourceCount >= 0,
-				Set(checkpoint.sources.map(\.id)).count == checkpoint.sources.count,
-				checkpoint.sources.allSatisfy({ $0.nextPage >= 0 && $0.selectionIndex >= 0 && $0.byteCount >= 0 }) else {
-				throw ScanTaskError.invalidCheckpoint
-			}
-			try ensureRoot()
-			try validate(checkpoint)
 			let directory = taskDirectory(checkpoint.id)
+			let directoryExists = try isOwnedDirectoryPresent(rootURL) && isOwnedDirectoryPresent(directory)
+			try validate(checkpoint)
 			let data = try JSONEncoder.taskEncoder.encode(checkpoint)
 			guard let manifestByteCount = Int64(exactly: data.count) else { throw ScanTaskError.invalidCheckpoint }
-			let usage = try stagingUsage()
-			let previousManifestBytes = try existingFileSize(directory.appendingPathComponent("manifest.json"))
-			let (taskWithoutOldManifest, taskUnderflow) = (usage.taskBytes[checkpoint.id] ?? 0).subtractingReportingOverflow(previousManifestBytes)
-			let (rootWithoutOldManifest, rootUnderflow) = usage.totalBytes.subtractingReportingOverflow(previousManifestBytes)
-			guard !taskUnderflow, !rootUnderflow else { throw ScanTaskError.invalidCheckpoint }
-			let taskAfterSave = try Self.adding(taskWithoutOldManifest, manifestByteCount, error: .taskStorageLimit)
-			let rootAfterSave = try Self.adding(rootWithoutOldManifest, manifestByteCount, error: .rootStorageLimit)
-			guard taskAfterSave <= storageLimits.maximumTaskBytes else { throw ScanTaskError.taskStorageLimit }
-			guard rootAfterSave <= storageLimits.maximumRootBytes else { throw ScanTaskError.rootStorageLimit }
-			try ensureOwnedDirectory(directory, taskID: checkpoint.id)
-			#if DEBUG
-			try beforeSaveForTesting?()
-			#endif
-			try data.write(to: directory.appendingPathComponent("manifest.json"), options: .atomic)
+			try ensureRoot()
+			let usage = try stagingInventory()
+			guard try !isOwnedDirectoryPresent(quarantineDirectory(checkpoint.id)) else { throw ScanTaskError.invalidCheckpoint }
+			let manifest = directory.appendingPathComponent("manifest.json")
+			let previousManifestBytes = try regularFileSizeIfPresent(manifest) ?? 0
+			let taskBytes = usage.taskBytes[checkpoint.id] ?? 0
+			guard previousManifestBytes <= taskBytes, previousManifestBytes <= usage.totalBytes else { throw ScanTaskError.invalidCheckpoint }
+			let taskAfterSave = try Self.adding(taskBytes - previousManifestBytes, manifestByteCount, error: .taskStorageLimit)
+			let rootAfterSave = try Self.adding(usage.totalBytes - previousManifestBytes, manifestByteCount, error: .rootStorageLimit)
+			// Recovery can pause an existing task even if damaged files put the store over quota.
+			// Permit only writes that do not increase storage until usage is back under the limit.
+			let growsManifest = manifestByteCount > previousManifestBytes
+			guard taskAfterSave <= storageLimits.maximumTaskBytes || !growsManifest else { throw ScanTaskError.taskStorageLimit }
+			guard rootAfterSave <= storageLimits.maximumRootBytes || !growsManifest else { throw ScanTaskError.rootStorageLimit }
+			if !directoryExists {
+				try fileManager.createDirectory(at: directory, withIntermediateDirectories: false)
+				try? fileManager.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: directory.path)
+			}
+			do {
+				#if DEBUG
+				try beforeSaveForTesting?()
+				#endif
+				try data.write(to: manifest, options: .atomic)
+			} catch {
+				// Remove only an empty directory created by this save. Keep any surviving files.
+				if !directoryExists {
+					_ = directory.withUnsafeFileSystemRepresentation { path in path.map { rmdir($0) } }
+				}
+				throw error
+			}
 		}
 	}
 
 	func loadPending() throws -> [ScanTaskCheckpoint] {
 		try lock.withLock {
 			try ensureRoot()
-			let children = try childURLs(in: rootURL, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey], options: [.skipsHiddenFiles])
 			var result: [ScanTaskCheckpoint] = []
-			for directory in children {
-				guard let id = UUID(uuidString: directory.lastPathComponent) else { throw ScanTaskError.invalidPath }
-				try ensureOwnedDirectory(directory, taskID: id)
-				let manifest = directory.appendingPathComponent("manifest.json")
-				guard try isRegularFileWithoutSymlink(manifest) else { throw ScanTaskError.invalidPath }
-				var checkpoint = try decodeManifest(at: manifest)
-				guard checkpoint.id == id, checkpoint.formatVersion == 1 else { throw ScanTaskError.invalidCheckpoint }
-				try validate(checkpoint)
+			for var checkpoint in try stagingInventory(includeCheckpoints: true).checkpoints {
 				if checkpoint.state == .completed && checkpoint.packageItemID == nil {
-					try remove(id: id)
+					try remove(id: checkpoint.id)
 					continue
 				}
 				// Older builds marked completion before associating the package item.
@@ -309,12 +360,36 @@ final class ScanTaskStore: @unchecked Sendable {
 		}
 	}
 
+	func quarantinedTaskIDs() throws -> Set<UUID> {
+		try lock.withLock {
+			guard try isOwnedDirectoryPresent(rootURL) else { return [] }
+			let children = try childURLs(in: rootURL, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+			let ids = try children.compactMap { directory -> UUID? in
+				let name = directory.lastPathComponent
+				guard name.hasPrefix(Self.quarantinePrefix) else { return nil }
+				let identifier = String(name.dropFirst(Self.quarantinePrefix.count))
+				guard let id = UUID(uuidString: identifier), id.uuidString == identifier,
+					try isOwnedDirectoryPresent(directory) else { return nil }
+				return id
+			}
+			return Set(ids)
+		}
+	}
+
+	func discardQuarantinedTasks(_ ids: Set<UUID>) throws {
+		try lock.withLock {
+			guard try isOwnedDirectoryPresent(rootURL) else { return }
+			let directories = try ids.map(quarantineDirectory).filter { try isOwnedDirectoryPresent($0) }
+			// Validate every requested directory before deleting any staged data.
+			for directory in directories { _ = try directoryByteCount(directory) }
+			for directory in directories { try fileManager.removeItem(at: directory) }
+		}
+	}
+
 	func remove(id: UUID) throws {
 		try lock.withLock {
 			let directory = taskDirectory(id)
-			guard directory.deletingLastPathComponent() == rootURL else { throw ScanTaskError.invalidPath }
-			if fileManager.fileExists(atPath: directory.path) {
-				try ensureOwnedDirectory(directory, taskID: id)
+			if try isOwnedDirectoryPresent(rootURL), try isOwnedDirectoryPresent(directory) {
 				try fileManager.removeItem(at: directory)
 			}
 			NotificationCenter.default.post(name: .scanTaskDidChange, object: id)
@@ -323,12 +398,16 @@ final class ScanTaskStore: @unchecked Sendable {
 
 	func checkpoint(id: UUID) throws -> ScanTaskCheckpoint {
 		try lock.withLock {
-			let url = taskDirectory(id).appendingPathComponent("manifest.json")
-			guard try isRegularFileWithoutSymlink(url) else { throw ScanTaskError.invalidPath }
-			let checkpoint = try decodeManifest(at: url)
-			guard checkpoint.id == id, checkpoint.formatVersion == 1 else { throw ScanTaskError.invalidCheckpoint }
-			try validate(checkpoint)
-			return checkpoint
+			let directory = taskDirectory(id)
+			guard try isOwnedDirectoryPresent(rootURL), try isOwnedDirectoryPresent(directory) else { throw ScanTaskError.invalidCheckpoint }
+			return try readCheckpoint(in: directory, taskID: id)
+		}
+	}
+
+	func discardOCRRecovery(_ intent: ScanOCRRecoveryIntent) throws {
+		try lock.withLock {
+			guard intent.matches(try checkpoint(id: intent.taskID)) else { throw ScanTaskError.invalidCheckpoint }
+			try remove(id: intent.taskID)
 		}
 	}
 
@@ -476,7 +555,7 @@ final class ScanTaskStore: @unchecked Sendable {
 			try requireStagingBudget(taskID: taskID, checkpoint: task, incomingBytes: expectedByteCount, replacingSource: nil)
 			let sourceID = UUID()
 			let directory = taskDirectory(taskID)
-			try ensureOwnedDirectory(directory, taskID: taskID)
+			guard try isOwnedDirectoryPresent(directory) else { throw ScanTaskError.invalidCheckpoint }
 			let name = sourceID.uuidString + "." + (fileExtension.isEmpty ? "bin" : fileExtension)
 			let finalURL = directory.appendingPathComponent(name)
 			let partialURL = directory.appendingPathComponent(".\(sourceID.uuidString).partial")
@@ -506,18 +585,16 @@ final class ScanTaskStore: @unchecked Sendable {
 
 	private func requireStagingBudget(taskID: UUID, checkpoint: ScanTaskCheckpoint, incomingBytes: Int64, replacingSource: ScanImportSource?) throws {
 		guard incomingBytes >= 0, incomingBytes <= storageLimits.maximumSourceBytes else { throw ScanTaskError.sourceTooLarge }
-		let usage = try stagingUsage()
+		let usage = try stagingInventory()
 		var currentTaskBytes = usage.taskBytes[taskID] ?? 0
 		var currentRootBytes = usage.totalBytes
 		if let replacingSource {
 			guard let oldSource = checkpoint.sources.first(where: { $0.id == replacingSource.id }) else { throw ScanTaskError.invalidCheckpoint }
 			let oldURL = taskDirectory(taskID).appendingPathComponent(oldSource.relativePath)
-			let oldBytes = try existingFileSize(oldURL)
-			let (taskAfterRemoval, taskUnderflow) = currentTaskBytes.subtractingReportingOverflow(oldBytes)
-			let (rootAfterRemoval, rootUnderflow) = currentRootBytes.subtractingReportingOverflow(oldBytes)
-			guard !taskUnderflow, !rootUnderflow else { throw ScanTaskError.invalidCheckpoint }
-			currentTaskBytes = taskAfterRemoval
-			currentRootBytes = rootAfterRemoval
+			let oldBytes = try regularFileSizeIfPresent(oldURL) ?? 0
+			guard oldBytes <= currentTaskBytes, oldBytes <= currentRootBytes else { throw ScanTaskError.invalidCheckpoint }
+			currentTaskBytes -= oldBytes
+			currentRootBytes -= oldBytes
 		}
 		let (taskAfterWrite, taskOverflow) = currentTaskBytes.addingReportingOverflow(incomingBytes)
 		guard !taskOverflow else { throw ScanTaskError.taskStorageLimit }
@@ -528,34 +605,70 @@ final class ScanTaskStore: @unchecked Sendable {
 		try Self.ensureAvailableSpace(at: rootURL, incomingBytes: incomingBytes, minimumFreeBytes: storageLimits.minimumFreeBytes)
 	}
 
-	private func stagingUsage() throws -> (taskBytes: [UUID: Int64], totalBytes: Int64) {
-		try ensureRoot()
+	private func stagingInventory(includeCheckpoints: Bool = false) throws -> (checkpoints: [ScanTaskCheckpoint], taskBytes: [UUID: Int64], totalBytes: Int64) {
 		let children = try childURLs(in: rootURL, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+		var checkpoints: [ScanTaskCheckpoint] = []
 		var taskBytes: [UUID: Int64] = [:]
 		var totalBytes: Int64 = 0
 		for directory in children {
-			guard let id = UUID(uuidString: directory.lastPathComponent), id.uuidString == directory.lastPathComponent else { throw ScanTaskError.invalidPath }
-			try ensureOwnedDirectory(directory, taskID: id)
-			let manifest = directory.appendingPathComponent("manifest.json")
-			guard try isRegularFileWithoutSymlink(manifest) else { throw ScanTaskError.invalidPath }
-			let checkpoint = try decodeManifest(at: manifest)
-			guard checkpoint.id == id, checkpoint.formatVersion == 1 else { throw ScanTaskError.invalidCheckpoint }
-			try validate(checkpoint)
-			var currentBytes: Int64 = 0
-			for file in try childURLs(in: directory, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]) {
-				guard try isRegularFileWithoutSymlink(file), let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize, size >= 0,
-					let byteCount = Int64(exactly: size) else { throw ScanTaskError.invalidPath }
-				currentBytes = try Self.adding(currentBytes, byteCount, error: .rootStorageLimit)
+			let name = directory.lastPathComponent
+			let isQuarantined = name.hasPrefix(Self.quarantinePrefix)
+			let identifier = isQuarantined ? String(name.dropFirst(Self.quarantinePrefix.count)) : name
+			guard let id = UUID(uuidString: identifier), id.uuidString == identifier,
+				try isOwnedDirectoryPresent(directory) else { throw ScanTaskError.invalidPath }
+
+			var checkpointError: ScanTaskError?
+			if !isQuarantined {
+				do {
+					let checkpoint = try readCheckpoint(in: directory, taskID: id)
+					if includeCheckpoints { checkpoints.append(checkpoint) }
+				} catch let error as ScanTaskError where error == .invalidCheckpoint || error == .invalidPath {
+					checkpointError = error
+				}
 			}
-			taskBytes[id] = currentBytes
+
+			let currentBytes: Int64
+			do {
+				currentBytes = try directoryByteCount(directory)
+			} catch ScanTaskError.invalidPath {
+				// Report the original checkpoint problem when an unsafe directory cannot be isolated.
+				throw checkpointError ?? ScanTaskError.invalidPath
+			}
+			if checkpointError != nil {
+				try quarantine(directory, taskID: id)
+			} else if !isQuarantined {
+				taskBytes[id] = currentBytes
+			}
 			totalBytes = try Self.adding(totalBytes, currentBytes, error: .rootStorageLimit)
 		}
-		return (taskBytes, totalBytes)
+		return (checkpoints, taskBytes, totalBytes)
 	}
 
-	private func existingFileSize(_ url: URL) throws -> Int64 {
-		guard fileManager.fileExists(atPath: url.path) else { return 0 }
-		guard try isRegularFileWithoutSymlink(url), let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size >= 0,
+	private func directoryByteCount(_ directory: URL) throws -> Int64 {
+		let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+		var total: Int64 = 0
+		for file in try childURLs(in: directory, includingPropertiesForKeys: keys) {
+			guard let size = try regularFileSizeIfPresent(file) else { throw ScanTaskError.invalidPath }
+			total = try Self.adding(total, size, error: .rootStorageLimit)
+		}
+		return total
+	}
+
+	private func quarantine(_ directory: URL, taskID: UUID) throws {
+		// The inventory verified the owned directory and its flat, regular-file entries.
+		// Keep the checkpoint and sources together under the same protected root.
+		let destination = quarantineDirectory(taskID)
+		guard try !isOwnedDirectoryPresent(destination) else { throw ScanTaskError.invalidCheckpoint }
+		try fileManager.moveItem(at: directory, to: destination)
+		let root = rootURL
+		Task { @MainActor in
+			NotificationCenter.default.post(name: .scanTaskDidQuarantineCorruptCheckpoint, object: root)
+		}
+	}
+
+	private func regularFileSizeIfPresent(_ url: URL) throws -> Int64? {
+		guard let values = try resourceValuesIfPresent(at: url, forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]) else { return nil }
+		guard values.isSymbolicLink == false, values.isRegularFile == true, let size = values.fileSize, size >= 0,
 			let byteCount = Int64(exactly: size) else { throw ScanTaskError.invalidPath }
 		return byteCount
 	}
@@ -609,29 +722,37 @@ final class ScanTaskStore: @unchecked Sendable {
 			guard source.nextPage >= 0, source.selectionIndex >= 0, source.byteCount >= 0,
 				source.byteCount <= storageLimits.maximumSourceBytes,
 				source.pageCount.map({ source.nextPage <= $0 }) ?? true else { throw ScanTaskError.invalidCheckpoint }
-			let path = taskDirectory(checkpoint.id).appendingPathComponent(source.relativePath)
 			guard isSingleFilename(source.relativePath) else { throw ScanTaskError.invalidPath }
+			let path = taskDirectory(checkpoint.id).appendingPathComponent(source.relativePath)
 			// Metadata updates must remain possible when a source needs recovery.
 			// Validate bytes only at source consumption, not on every page checkpoint.
-			if fileManager.fileExists(atPath: path.path), try !isRegularFileWithoutSymlink(path) { throw ScanTaskError.invalidPath }
+			if let values = try resourceValuesIfPresent(at: path, forKeys: [.isSymbolicLinkKey, .isRegularFileKey]),
+				values.isSymbolicLink != false || values.isRegularFile != true { throw ScanTaskError.invalidPath }
 		}
 		guard checkpoint.orderedPageReferences.allSatisfy({ $0.scanID == checkpoint.destinationScanID }) else { throw ScanTaskError.invalidCheckpoint }
 	}
 
-	private func decodeManifest(at url: URL) throws -> ScanTaskCheckpoint {
-		do { return try JSONDecoder().decode(ScanTaskCheckpoint.self, from: Data(contentsOf: url)) }
-		catch { throw ScanTaskError.invalidCheckpoint }
+	private func readCheckpoint(in directory: URL, taskID: UUID) throws -> ScanTaskCheckpoint {
+		let manifest = directory.appendingPathComponent("manifest.json")
+		guard let size = try regularFileSizeIfPresent(manifest), size <= ScanTaskStorageLimits.standard.maximumTaskBytes else {
+			throw ScanTaskError.invalidCheckpoint
+		}
+
+		let data = try Data(contentsOf: manifest, options: .mappedIfSafe)
+		let checkpoint: ScanTaskCheckpoint
+		do { checkpoint = try JSONDecoder().decode(ScanTaskCheckpoint.self, from: data) }
+		catch is DecodingError { throw ScanTaskError.invalidCheckpoint }
+		guard checkpoint.id == taskID else { throw ScanTaskError.invalidCheckpoint }
+		try validate(checkpoint)
+		return checkpoint
 	}
 
 	private func sourceURLUnchecked(_ source: ScanImportSource, taskID: UUID) throws -> URL {
 		guard isSingleFilename(source.relativePath) else { throw ScanTaskError.invalidPath }
 		let url = taskDirectory(taskID).appendingPathComponent(source.relativePath)
-		guard try isRegularFileWithoutSymlink(url) else {
-			throw fileManager.fileExists(atPath: url.path) ? ScanTaskError.invalidPath : ScanTaskError.missingSource
-		}
-		let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? -1
+		guard let size = try regularFileSizeIfPresent(url) else { throw ScanTaskError.missingSource }
 		guard size <= Self.maximumSourceBytes else { throw ScanTaskError.sourceTooLarge }
-		guard Int64(size) == source.byteCount, try Self.sha256(url) == source.sha256 else { throw ScanTaskError.changedSource }
+		guard size == source.byteCount, try Self.sha256(url) == source.sha256 else { throw ScanTaskError.changedSource }
 		return url
 	}
 
@@ -682,8 +803,10 @@ final class ScanTaskStore: @unchecked Sendable {
 	}
 
 	private func ensureRoot() throws {
-		try fileManager.createDirectory(at: rootURL, withIntermediateDirectories: true)
-		guard try isRegularDirectoryWithoutSymlink(rootURL) else { throw ScanTaskError.invalidPath }
+		if try !isOwnedDirectoryPresent(rootURL) {
+			try fileManager.createDirectory(at: rootURL, withIntermediateDirectories: true)
+		}
+		guard try isOwnedDirectoryPresent(rootURL) else { throw ScanTaskError.invalidPath }
 		var values = URLResourceValues()
 		values.isExcludedFromBackup = true
 		var mutableRoot = rootURL
@@ -691,23 +814,31 @@ final class ScanTaskStore: @unchecked Sendable {
 		try? fileManager.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: rootURL.path)
 	}
 
-	private func ensureOwnedDirectory(_ directory: URL, taskID: UUID) throws {
-		guard directory.deletingLastPathComponent() == rootURL,
-			directory.lastPathComponent == taskID.uuidString else { throw ScanTaskError.invalidPath }
-		if fileManager.fileExists(atPath: directory.path) {
-			guard try isRegularDirectoryWithoutSymlink(directory) else { throw ScanTaskError.invalidPath }
-		} else {
-			try fileManager.createDirectory(at: directory, withIntermediateDirectories: false)
-		}
-		try? fileManager.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: directory.path)
+	private func isOwnedDirectoryPresent(_ directory: URL) throws -> Bool {
+		guard directory == rootURL || directory.deletingLastPathComponent() == rootURL else { throw ScanTaskError.invalidPath }
+		guard let values = try resourceValuesIfPresent(at: directory, forKeys: [.isSymbolicLinkKey, .isDirectoryKey]) else { return false }
+		guard values.isSymbolicLink == false, values.isDirectory == true else { throw ScanTaskError.invalidPath }
+		return true
 	}
 
 	private func taskDirectory(_ id: UUID) -> URL { rootURL.appendingPathComponent(id.uuidString, isDirectory: true) }
 
-	private func childURLs(in directory: URL, includingPropertiesForKeys keys: [URLResourceKey], options: FileManager.DirectoryEnumerationOptions = []) throws -> [URL] {
+	private func quarantineDirectory(_ id: UUID) -> URL { rootURL.appendingPathComponent(Self.quarantinePrefix + id.uuidString, isDirectory: true) }
+
+	private func childURLs(in directory: URL, includingPropertiesForKeys keys: [URLResourceKey]) throws -> [URL] {
 		// Enumeration resolves ancestor aliases such as /var; retain the owned parent spelling without resolving child symlinks.
-		try fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: keys, options: options).map {
+		try fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: keys).map {
 			directory.appendingPathComponent($0.lastPathComponent, isDirectory: $0.hasDirectoryPath)
+		}
+	}
+
+	private func resourceValuesIfPresent(at url: URL, forKeys keys: Set<URLResourceKey>) throws -> URLResourceValues? {
+		do { return try url.resourceValues(forKeys: keys) }
+		catch {
+			let cocoaError = error as NSError
+			guard cocoaError.domain == NSCocoaErrorDomain,
+				[CocoaError.fileReadNoSuchFile.rawValue, CocoaError.fileNoSuchFile.rawValue].contains(cocoaError.code) else { throw error }
+			return nil
 		}
 	}
 
@@ -727,11 +858,6 @@ final class ScanTaskStore: @unchecked Sendable {
 			if values.isSymbolicLink == true { return false }
 		}
 		return try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true
-	}
-
-	private func isRegularDirectoryWithoutSymlink(_ url: URL) throws -> Bool {
-		let values = try url.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey])
-		return values.isSymbolicLink != true && values.isDirectory == true
 	}
 
 	private static func sha256(_ url: URL) throws -> String {

@@ -97,7 +97,7 @@ struct ScanExportSheet: View {
 	@State private var operationMessage: String?
 	@State private var isPreparing = false
 	@State private var preparationProgress: (done: Int, total: Int)?
-	@State private var cancelNextPreparation = false
+	@State private var cancelledPreparationTaskKey: String?
 	@State private var isVisible = false
 	@State private var oversizeConfirmed = false
 	@State private var privacyConfirmedArtifactID: UUID?
@@ -110,6 +110,7 @@ struct ScanExportSheet: View {
 	@State private var presetName = ""
 	@FocusState private var isPresetNameFocused: Bool
 	@State private var restartToken = UUID()
+	@State private var consumerRefreshTaskKey: String?
 	@State private var identitySeed: ScanExportRequest?
 	@State private var showIdentityEditor = false
 	@State private var identityPreviewURLs: [URL] = []
@@ -150,7 +151,11 @@ struct ScanExportSheet: View {
 		[request.pages.map(\.pageID.uuidString).joined(separator: ","), kind.rawValue, quality.rawValue, filter.rawValue, paper.rawValue, targetChoice, targetBytes.map(String.init) ?? "none", workflowState.customTargetText, String(workflowState.customTargetDraftIsDirty)].joined(separator: "|")
 	}
 
-	private var taskKey: String { "\(configurationKey)|\(restartToken.uuidString)" }
+	private var taskKey: String { preparationKey(for: restartToken) }
+
+	private func preparationKey(for token: UUID) -> String {
+		"\(configurationKey)|\(token.uuidString)"
+	}
 
 	private var savedPresets: [ScanExportPreset] {
 		guard let data = settings.scanExportPresetsJSON.data(using: .utf8),
@@ -195,6 +200,7 @@ struct ScanExportSheet: View {
 	}
 
 	var body: some View {
+		let preparationKey = taskKey
 		NavigationView {
 			ScrollView(.vertical, showsIndicators: true) { exportContent.padding(20) }
 			.background(ScanTheme.canvas.ignoresSafeArea())
@@ -211,9 +217,10 @@ struct ScanExportSheet: View {
 			isVisible = true
 			if !quickShare, request.identityLayout == nil, resumedTask == nil { loadSettings() }
 		}
-		.task(id: taskKey) {
-			guard !cancelNextPreparation else { cancelNextPreparation = false; return }
-			await prepareCurrentRequest()
+		.task(id: preparationKey) {
+			guard !Task.isCancelled, taskKey == preparationKey, preparationKey != cancelledPreparationTaskKey else { return }
+			cancelledPreparationTaskKey = nil
+			await prepareCurrentRequest(key: preparationKey)
 		}
 		.onChange(of: configurationKey) { _ in
 			invalidateArtifact()
@@ -547,7 +554,10 @@ struct ScanExportSheet: View {
 		manualReviewConfirmed = false
 	}
 
-	private func prepareCurrentRequest() async {
+	private func prepareCurrentRequest(key generationTaskKey: String) async {
+		guard isVisible else { return }
+		let isConsumerRefresh = generationTaskKey == consumerRefreshTaskKey
+		consumerRefreshTaskKey = nil
 		let generation = UUID()
 		prepareGeneration = generation
 		isPreparing = true
@@ -556,7 +566,6 @@ struct ScanExportSheet: View {
 		status = nil
 		manualReviewRequired = false
 		defer { if prepareGeneration == generation { isPreparing = false } }
-		guard isVisible else { return }
 		if targetChoice == "custom" {
 			if workflowState.customTargetDraftIsDirty {
 				let isPositiveMB = (try? workflowState.pendingCustomTargetBytes()) != nil
@@ -583,6 +592,7 @@ struct ScanExportSheet: View {
 				accessGrant = grant
 			} else {
 				accessGrant = try await accessSession.authorize(scans: [source], reason: L10n.t("导出这份扫描件", "Export this scan"))
+				guard !Task.isCancelled, isVisible, prepareGeneration == generation, taskKey == generationTaskKey else { return }
 				try accessSession.validate(accessGrant, scans: [source])
 				grant = accessGrant
 			}
@@ -614,7 +624,7 @@ struct ScanExportSheet: View {
 				}
 				next = ordinary
 			}
-			if !quickShare, request.identityLayout == nil {
+			if !quickShare, request.identityLayout == nil, !isConsumerRefresh {
 				let liveRevisions = Dictionary(uniqueKeysWithValues: source.capturesArray.compactMap { page in page.id.map { ($0, page.contentRevision) } })
 				var checkpoint: ScanTaskCheckpoint
 				if let exportTaskID {
@@ -647,8 +657,7 @@ struct ScanExportSheet: View {
 				guard prepareGeneration == generation else { return }
 				preparationProgress = (done, total)
 			}
-			guard !Task.isCancelled, isVisible, prepareGeneration == generation else { service.release(prepared); return }
-			if let exportTaskID { try? exportTaskStore.update(exportTaskID) { $0.state = .pending } }
+			guard !Task.isCancelled, isVisible, prepareGeneration == generation, taskKey == generationTaskKey else { service.release(prepared); return }
 			if request.identityLayout != nil {
 				do {
 					identityPreviewURLs = try service.identityPreviewURLs(for: prepared, grant: accessGrant, context: context)
@@ -657,6 +666,7 @@ struct ScanExportSheet: View {
 				}
 				catch { service.release(prepared); throw error }
 			}
+			finishPreparationCheckpoint()
 			if let replaced = workflowState.publish(prepared) { service.release(replaced) }
 			if !quickShare {
 				settings.lastExportKind = kind.rawValue
@@ -667,7 +677,7 @@ struct ScanExportSheet: View {
 			}
 			if quickShare { presentQuickShare(prepared) }
 		} catch let error as ScanExportError {
-			guard prepareGeneration == generation, isVisible else { return }
+			guard prepareGeneration == generation, isVisible, taskKey == generationTaskKey else { return }
 			if let exportTaskID {
 				try? exportTaskStore.update(exportTaskID) { $0.state = error.isCancellation ? .paused : .failed }
 			}
@@ -680,13 +690,29 @@ struct ScanExportSheet: View {
 				status = L10n.t("预览文件生成失败：\(error.localizedDescription)", "Could not prepare preview: \(error.localizedDescription)")
 			}
 		} catch is CancellationError {
-			if prepareGeneration == generation, let exportTaskID { try? exportTaskStore.update(exportTaskID) { $0.state = .paused } }
-			return
+			if prepareGeneration == generation, isVisible, taskKey == generationTaskKey, let exportTaskID {
+				try? exportTaskStore.update(exportTaskID) { $0.state = .paused }
+			}
 		} catch {
+			guard !Task.isCancelled, prepareGeneration == generation, isVisible, taskKey == generationTaskKey else { return }
 			if let exportTaskID { try? exportTaskStore.update(exportTaskID) { $0.state = .failed } }
-			guard !Task.isCancelled, prepareGeneration == generation, isVisible else { return }
 			status = L10n.t("无法打开这份扫描件，请重新验证后再试。", "Could not open this scan. Authenticate again and retry.")
 		}
+	}
+
+	private func finishPreparationCheckpoint() {
+		guard let exportTaskID else { return }
+		do {
+			try exportTaskStore.remove(id: exportTaskID)
+		} catch {
+			do {
+				try exportTaskStore.update(exportTaskID) { $0.state = .completed }
+			} catch {
+				status = L10n.t("预览已生成，但导出恢复记录未能清除。可返回扫描件列表放弃该任务。", "The preview is ready, but its recovery record could not be cleared. You can discard it from the scan library.")
+				return
+			}
+		}
+		self.exportTaskID = nil
 	}
 
 	private func presentQuickShare(_ artifact: ScanExportArtifact) {
@@ -748,12 +774,13 @@ struct ScanExportSheet: View {
 
 	private func cancelPreparation() {
 		guard isPreparing else { return }
-		cancelNextPreparation = true
 		prepareGeneration = UUID()
 		isPreparing = false
 		preparationProgress = nil
 		if let exportTaskID { try? exportTaskStore.update(exportTaskID) { $0.state = .paused } }
-		restartToken = UUID()
+		let token = UUID()
+		cancelledPreparationTaskKey = preparationKey(for: token)
+		restartToken = token
 		if quickShare {
 			dismiss()
 			return
@@ -879,12 +906,12 @@ struct ScanExportSheet: View {
 	private func finishConsumer(_ id: UUID, service: ScanExportService, message: String?) {
 		guard let consumed = workflowState.finishConsumer(id) else { return }
 		service.release(consumed)
-		if let exportTaskID { try? exportTaskStore.remove(id: exportTaskID); self.exportTaskID = nil }
 		operationMessage = message
-		guard !quickShare else { return }
-		guard isVisible, workflowState.currentArtifact == nil else { return }
+		guard !quickShare, isVisible, !isPreparing, workflowState.currentArtifact == nil, exportTaskID == nil else { return }
 		resetActionConfirmations()
-		restartToken = UUID()
+		let token = UUID()
+		consumerRefreshTaskKey = preparationKey(for: token)
+		restartToken = token
 	}
 
 	private func cancelFolderSave() {

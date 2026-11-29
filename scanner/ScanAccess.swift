@@ -32,12 +32,14 @@ enum ScanPersistentProtection {
 
 struct ScanAccessGrant {
 	fileprivate let scanIDs: Set<UUID>
+	fileprivate let objectIDs: [UUID: NSManagedObjectID]
 	fileprivate let lockedStates: [UUID: Bool]
 	fileprivate let generation: Int
 	fileprivate let sessionID: UUID
 
-	fileprivate init(scanIDs: Set<UUID>, lockedStates: [UUID: Bool], generation: Int, sessionID: UUID) {
+	fileprivate init(scanIDs: Set<UUID>, objectIDs: [UUID: NSManagedObjectID], lockedStates: [UUID: Bool], generation: Int, sessionID: UUID) {
 		self.scanIDs = scanIDs
+		self.objectIDs = objectIDs
 		self.lockedStates = lockedStates
 		self.generation = generation
 		self.sessionID = sessionID
@@ -49,6 +51,60 @@ struct OCRAccessSnapshot {
 	let scanID: UUID
 	let scanObjectID: NSManagedObjectID
 	let locked: Bool
+}
+
+enum ScanTrashAction {
+	case moveToTrash, restore, permanentlyDelete
+
+	fileprivate var reason: String {
+		switch self {
+		case .moveToTrash: return L10n.t("验证后将这份扫描件移到最近删除", "Authenticate to move this scan to Recently Deleted")
+		case .restore: return L10n.t("验证后恢复这份扫描件", "Authenticate to restore this scan")
+		case .permanentlyDelete: return L10n.t("验证后彻底删除这份扫描件", "Authenticate to permanently delete this scan")
+		}
+	}
+}
+
+struct ScanTrashRequest: Identifiable {
+	let id = UUID()
+	let action: ScanTrashAction
+	let scan: Scan
+	fileprivate let objectID: NSManagedObjectID
+	private let scanID: UUID?
+	private let locked: Bool
+	private let deletedAt: Date?
+
+	init?(_ action: ScanTrashAction, scan: Scan) {
+		guard scan.managedObjectContext != nil, !scan.isDeleted, !scan.isInserted,
+		      !scan.objectID.isTemporaryID else { return nil }
+		let deletedAt = scan.deletedAt
+		guard (deletedAt == nil) == (action == .moveToTrash) else { return nil }
+		self.action = action
+		self.scan = scan
+		objectID = scan.objectID
+		scanID = scan.id
+		locked = scan.locked
+		self.deletedAt = deletedAt
+	}
+
+	fileprivate func matches(_ candidate: Scan) -> Bool {
+		guard candidate.managedObjectContext != nil, !candidate.isDeleted, !candidate.isInserted,
+		      candidate.objectID == objectID else { return false }
+		return candidate.id == scanID && candidate.locked == locked && candidate.deletedAt == deletedAt
+	}
+}
+
+final class ScanTrashGrant {
+	fileprivate let request: ScanTrashRequest
+	fileprivate let generation: Int
+	fileprivate let sessionID: UUID
+	fileprivate var didCommit = false
+
+	fileprivate init(request: ScanTrashRequest, generation: Int, sessionID: UUID) {
+		self.request = request
+		self.generation = generation
+		self.sessionID = sessionID
+	}
 }
 
 @MainActor
@@ -88,6 +144,7 @@ final class ScanAccessSession: ObservableObject {
 			  scans.allSatisfy({ !$0.isDeleted && $0.deletedAt == nil }) else {
 			throw ScanAccessError.denied
 		}
+		let objectIDs = Dictionary(uniqueKeysWithValues: zip(ids, scans.map(\.objectID)))
 		let lockedStates = Dictionary(uniqueKeysWithValues: zip(ids, scans.map(\.locked)))
 		let requestGeneration = generation
 		if !isLibraryUnlocked() || scans.contains(where: \.locked) {
@@ -104,10 +161,68 @@ final class ScanAccessSession: ObservableObject {
 		}
 		return ScanAccessGrant(
 			scanIDs: Set(ids),
+			objectIDs: objectIDs,
 			lockedStates: lockedStates,
 			generation: requestGeneration,
 			sessionID: sessionID
 		)
+	}
+
+	func authorizeTrash(_ request: ScanTrashRequest, using detailGrant: ScanAccessGrant? = nil) async throws -> ScanTrashGrant {
+		try Task.checkCancellation()
+		guard isForegroundAllowed, request.matches(request.scan) else { throw ScanAccessError.denied }
+		let requestGeneration = generation
+		if let detailGrant {
+			guard request.action == .moveToTrash, let id = request.scan.id,
+			      detailGrant.scanIDs == [id],
+			      detailGrant.objectIDs[id] == request.objectID else { throw ScanAccessError.denied }
+			try validate(detailGrant, scans: [request.scan])
+		} else if !isLibraryUnlocked() || request.scan.locked {
+			try await authenticateRequest(request.action.reason, automatic: false, generation: requestGeneration)
+			try Task.checkCancellation()
+			if SettingsStore.shared.faceIDLockApp {
+				AppState.shared.libraryUnlocked = true
+			}
+		}
+		guard isForegroundAllowed, requestGeneration == generation, isLibraryUnlocked(),
+		      request.matches(request.scan) else { throw ScanAccessError.denied }
+		return ScanTrashGrant(request: request, generation: requestGeneration, sessionID: sessionID)
+	}
+
+	func applyTrash(_ grant: ScanTrashGrant, in context: NSManagedObjectContext) throws {
+		try Task.checkCancellation()
+		let request = grant.request
+		guard isForegroundAllowed, isLibraryUnlocked(), grant.sessionID == sessionID,
+		      grant.generation == generation, !grant.didCommit, request.matches(request.scan),
+		      request.scan.managedObjectContext === context,
+		      let coordinator = context.persistentStoreCoordinator else { throw ScanAccessError.denied }
+		try ScanPageTransaction.perform(coordinator: coordinator, mergingInto: [context]) { transaction in
+			guard let scan = try? transaction.existingObject(with: request.objectID) as? Scan,
+			      request.matches(scan) else { throw ScanAccessError.denied }
+			switch request.action {
+			case .moveToTrash: scan.moveToTrash()
+			case .restore: scan.restoreFromTrash()
+			case .permanentlyDelete: scan.destroyPermanently()
+			}
+		}
+		grant.didCommit = true
+	}
+
+	func performTrash(_ request: ScanTrashRequest, using detailGrant: ScanAccessGrant? = nil, in context: NSManagedObjectContext) async -> Bool {
+		do {
+			let grant = try await authorizeTrash(request, using: detailGrant)
+			try applyTrash(grant, in: context)
+			return true
+		} catch is CancellationError {
+			return false
+		} catch ScanAccessError.authenticationInProgress {
+			return false
+		} catch {
+			if !Task.isCancelled, isForegroundAllowed {
+				AppState.shared.presentError(.trashActionFailed)
+			}
+			return false
+		}
 	}
 
 	func authorizeLibrary(reason: String, automatic: Bool = false) async throws {

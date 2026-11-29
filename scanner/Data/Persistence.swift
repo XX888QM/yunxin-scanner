@@ -13,9 +13,7 @@ enum LocalStoreState: Equatable {
 	case loading, durable, temporary, unavailable
 }
 
-/// 只把未删除、未加锁的内容交给系统搜索。
-/// 默认委托会把回收站里的、以及加了面容锁的扫描件全文索引进 Spotlight，
-/// 等于绕过 App 内的锁。
+/// 只把未删除、未加锁的非证件内容交给系统搜索。
 final class ScanSpotlightDelegate: NSCoreDataCoreSpotlightDelegate {
 	static let sharedDomainIdentifier = "com.yunxin.scanner.scans"
 	var settings = ScannerSettingsDefaults.store
@@ -24,10 +22,16 @@ final class ScanSpotlightDelegate: NSCoreDataCoreSpotlightDelegate {
 		Self.sharedDomainIdentifier
 	}
 	
+	private func canIndex(_ scan: Scan) -> Bool {
+		!settings.bool(forKey: "faceIDLockApp")
+			&& !scan.isDeleted && scan.deletedAt == nil && !scan.locked
+			&& scan.scanCategory != .identity
+	}
+
 	override func attributeSet(for object: NSManagedObject) -> CSSearchableItemAttributeSet? {
 		switch object {
 		case let scan as Scan:
-			guard !settings.bool(forKey: "faceIDLockApp"), !scan.isDeleted, scan.deletedAt == nil, !scan.locked else { return nil }
+			guard canIndex(scan) else { return nil }
 			let attributes = CSSearchableItemAttributeSet(contentType: .content)
 			attributes.title = scan.title
 			attributes.contentDescription = scan.scanCategory.title
@@ -36,10 +40,9 @@ final class ScanSpotlightDelegate: NSCoreDataCoreSpotlightDelegate {
 			guard let capture = item.parent,
 			      !item.isDeleted, !capture.isDeleted,
 			      capture.deletedAt == nil,
-		      capture.ocrRevision == capture.imageRevision,
-		      !item.isSuppressed,
-		      !settings.bool(forKey: "faceIDLockApp"),
-		      let scan = capture.parent, !scan.isDeleted, scan.deletedAt == nil, !scan.locked,
+			      capture.ocrRevision == capture.imageRevision,
+			      !item.isSuppressed,
+			      let scan = capture.parent, canIndex(scan),
 			      let text = item.effectiveText else { return nil }
 			let attributes = CSSearchableItemAttributeSet(contentType: .text)
 			attributes.title = scan.title
@@ -674,7 +677,15 @@ struct PersistenceController {
 		if failure == nil, loadError == nil, !inMemory, cloudKitEnabled, let spotlightIndexer {
 			spotlightRepair = ScanSpotlightRepair(coordinator: container.persistentStoreCoordinator, delegate: spotlightIndexer)
 			spotlightRepair?.start()
-			purgeExpiredTrash()
+			#if !WIDGET
+			Task { [self] in
+				do { try await purgeExpiredTrash() }
+				catch {
+					let failure = error as NSError
+					NSLog("[ScanTrash] Cleanup deferred (domain=%@ code=%ld)", failure.domain, failure.code)
+				}
+			}
+			#endif
 		}
 	}
 
@@ -870,23 +881,48 @@ struct PersistenceController {
 		return failure
 	}
 	
-	/// 回收站清理放到后台上下文，避免启动时在主线程遍历整库。
-	func purgeExpiredTrash() {
+	static func trashExpirationCutoff(asOf date: Date = Date()) -> Date {
+		date.addingTimeInterval(-30 * 24 * 60 * 60)
+	}
+
+	/// 保留过期单页的删除记录，防止导入恢复时重新创建已删除页。
+	func purgeExpiredTrash(asOf date: Date = Date()) async throws {
+		guard loadError == nil, localStoreState == .durable else { return }
+		let cutoff = Self.trashExpirationCutoff(asOf: date)
 		let context = container.newBackgroundContext()
-		context.perform {
+		try await context.perform {
+			context.mergePolicy = NSErrorMergePolicy
 			let request = Scan.fetchRequest()
-			let cutoff = Date().addingTimeInterval(-30 * 24 * 60 * 60)
 			request.predicate = NSPredicate(format: "deletedAt != nil AND deletedAt < %@", cutoff as NSDate)
-			guard let expired = try? context.fetch(request), !expired.isEmpty else { return }
-			expired.forEach(context.delete)
-			try? context.save()
+			try context.fetch(request).forEach(context.delete)
+			if context.hasChanges { try context.save() }
+			context.reset()
+
+			let pages = ScanCapture.fetchRequest()
+			pages.predicate = NSPredicate(
+				format: "deletedAt != nil AND deletedAt < %@ AND (imageData != nil OR thumbnailData != nil OR recognizedItems.@count > 0)", cutoff as NSDate
+			)
+			pages.fetchLimit = 32
+			while true {
+				let expiredPages = try context.fetch(pages)
+				guard !expiredPages.isEmpty else { break }
+				for page in expiredPages {
+					guard let deletedAt = page.deletedAt, deletedAt < cutoff else { continue }
+					page.imageData = nil
+					page.thumbnailData = nil
+					(page.recognizedItems as? Set<ScanRecognizedItem> ?? []).forEach(context.delete)
+				}
+				guard context.hasChanges else { break }
+				try context.save()
+				context.reset()
+			}
 		}
 	}
 	
 	func scanFromUri(_ uri: URL) -> Scan? {
 		guard let objectID = container.viewContext.persistentStoreCoordinator?.managedObjectID(forURIRepresentation: uri),
 			  let scan = try? container.viewContext.existingObject(with: objectID) as? Scan,
-			  scan.deletedAt == nil
+			  scan.deletedAt == nil, scan.scanCategory != .identity
 		else {
 			return nil
 		}
@@ -897,7 +933,7 @@ struct PersistenceController {
 		guard let objectID = container.viewContext.persistentStoreCoordinator?.managedObjectID(forURIRepresentation: uri),
 			  let item = try? container.viewContext.existingObject(with: objectID) as? ScanRecognizedItem,
 			  let scan = item.parent?.parent,
-			  scan.deletedAt == nil
+			  scan.deletedAt == nil, scan.scanCategory != .identity
 		else {
 			return nil
 		}

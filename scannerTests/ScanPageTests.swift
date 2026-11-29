@@ -448,6 +448,76 @@ final class ScanPageTests: XCTestCase {
 	}
 
 	@MainActor
+	func testExpiredPagePayloadPurgeKeepsUndoAndImportReconciliationSafe() async throws {
+		let database = try ScanTestDatabase.makeTemporarySQLite()
+		defer { database.close() }
+		let persistence = database.persistence
+		let context = persistence.container.viewContext
+		let fixture = ScanTestFixture(context: context)
+		let scan = try fixture.makeScan(pageCount: 4)
+		let pages = scan.capturesArray
+		let now = Date()
+		let expiredAt = now.addingTimeInterval(-31 * 24 * 60 * 60)
+		let scanObjectID = scan.objectID
+		let pageObjectIDs = pages.map(\.objectID)
+		let image = try XCTUnwrap(pages[0].imageData)
+		for page in pages {
+			page.thumbnailData = image
+			try fixture.setLines([("识别正文", CGRect(x: 0.1, y: 0.2, width: 0.3, height: 0.4))], on: page)
+		}
+		let taskStore = ScanTaskStore(rootURL: database.directoryURL.appendingPathComponent("tasks", isDirectory: true))
+		let task = try taskStore.createImport(existingDestinationID: XCTUnwrap(scan.id), requestedSourceCount: 1)
+		let source = try taskStore.stageData(image, for: task.id, selectionIndex: 0, fileExtension: "png")
+		pages[0].deletedAt = expiredAt
+		pages[0].contentRevision = 3
+		pages[0].setValue(task.id, forKey: "importTaskID")
+		pages[0].setValue(source.id, forKey: "importSourceID")
+		pages[0].setValue(Int32(0), forKey: "importPageIndex")
+		let originalPageID = pages[0].id
+		pages[1].deletedAt = PersistenceController.trashExpirationCutoff(asOf: now)
+		pages[2].deletedAt = expiredAt
+		pages[2].imageData = nil
+		pages[2].thumbnailData = nil
+		try context.save()
+
+		try await persistence.purgeExpiredTrash(asOf: now)
+		try await persistence.purgeExpiredTrash(asOf: now)
+		context.reset()
+		let storedScan = try XCTUnwrap(try context.existingObject(with: scanObjectID) as? Scan)
+		let storedPages = try pageObjectIDs.map { try XCTUnwrap(try context.existingObject(with: $0) as? ScanCapture) }
+		XCTAssertEqual(storedScan.capturesArray.map(\.objectID), [pageObjectIDs[3]])
+		XCTAssertEqual(storedPages[0].id, originalPageID)
+		XCTAssertEqual(storedPages[0].parent?.objectID, scanObjectID)
+		XCTAssertEqual(storedPages[0].deletedAt, expiredAt)
+		XCTAssertEqual(storedPages[0].contentRevision, 3)
+		XCTAssertEqual(storedPages[0].value(forKey: "importTaskID") as? UUID, task.id)
+		XCTAssertEqual(storedPages[0].value(forKey: "importSourceID") as? UUID, source.id)
+		XCTAssertEqual(storedPages[0].value(forKey: "importPageIndex") as? Int32, 0)
+		for page in [storedPages[0], storedPages[2]] {
+			XCTAssertNil(page.imageData)
+			XCTAssertNil(page.thumbnailData)
+			XCTAssertTrue(page.recognizedItemsArray.isEmpty)
+		}
+		XCTAssertEqual(try context.count(for: ScanRecognizedItem.fetchRequest()), 2)
+		for page in [storedPages[1], storedPages[3]] {
+			XCTAssertEqual(page.imageData, image)
+			XCTAssertEqual(page.thumbnailData, image)
+			XCTAssertEqual(page.recognizedItemsArray.first?.transcript, "识别正文")
+		}
+
+		let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
+		let grant = try await access.authorize(scans: [storedScan], reason: "test")
+		XCTAssertThrowsError(try ScanPageEdits(access: access).restore(storedPages[0], grant: grant)) { error in
+			guard case ScanPageEditError.undoExpired = error else { return XCTFail("Unexpected error: \(error)") }
+		}
+		do {
+			_ = try await ScanImport.runTask(id: task.id, store: taskStore, context: context, access: access) { _, _, _ in }
+			XCTFail("An older import checkpoint must not recreate the deleted page.")
+		} catch ScanTaskError.editedPage {}
+		XCTAssertEqual(storedScan.capturesArray.map(\.objectID), [pageObjectIDs[3]])
+	}
+
+	@MainActor
 	func testTrashRechecksLastActivePageInsideTransaction() async throws {
 		let (persistence, storeURL) = makeSQLiteController()
 		defer { removeSQLiteController(persistence, at: storeURL) }

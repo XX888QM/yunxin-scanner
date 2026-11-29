@@ -132,6 +132,7 @@ enum ScanUserError: Identifiable {
 	case cameraBusy
 	case cameraFailed(String)
 	case saveFailed
+	case trashActionFailed
 	case importFailed
 	case importPaused(Int)
 	case taskRecoveryFailed(String)
@@ -149,6 +150,7 @@ enum ScanUserError: Identifiable {
 		case .cameraBusy: return L10n.t("相机当前正忙", "Camera is busy")
 		case .cameraFailed: return L10n.t("扫描失败", "Scan failed")
 		case .saveFailed: return L10n.t("保存失败", "Couldn’t save")
+		case .trashActionFailed: return L10n.t("操作未完成", "Action couldn’t be completed")
 		case .importFailed: return L10n.t("导入失败", "Import failed")
 		case .importPaused: return L10n.t("导入已暂停", "Import paused")
 		case .taskRecoveryFailed: return L10n.t("无法恢复任务", "Couldn’t recover task")
@@ -173,6 +175,8 @@ enum ScanUserError: Identifiable {
 			)
 		case .saveFailed:
 			return L10n.t("文件没能写进资料库，请再试一次。", "The scan couldn’t be saved. Try again.")
+		case .trashActionFailed:
+			return L10n.t("扫描件未更改。请重新操作。", "The scan was unchanged. Try the action again.")
 		case .importFailed:
 			return L10n.t("选中的照片或 PDF 无法打开。", "The selected photo or PDF couldn’t be opened.")
 		case .importPaused(let saved):
@@ -873,6 +877,52 @@ extension Notification.Name {
 	static let scanOcrDidFinish = Notification.Name("scanOcrDidFinish")
 }
 
+enum ReceiptAmount {
+	static let currencySymbols = "¥$€£"
+
+	static func parse(_ value: String?) -> (text: String, decimal: Decimal)? {
+		guard var number = value?.folding(options: .widthInsensitive, locale: nil)
+			.trimmingCharacters(in: .whitespacesAndNewlines), !number.isEmpty else { return nil }
+		let hasYuanUnit = number.last == "元"
+		if hasYuanUnit {
+			number = String(number.dropLast()).trimmingCharacters(in: .whitespaces)
+		}
+		var sign = ""
+		if let first = number.first, first == "+" || first == "-" {
+			sign = String(number.removeFirst())
+		}
+		if let first = number.first, currencySymbols.contains(first) {
+			guard !hasYuanUnit || first == "¥" else { return nil }
+			number = String(number.dropFirst()).trimmingCharacters(in: .whitespaces)
+			if sign.isEmpty, let first = number.first, first == "+" || first == "-" {
+				sign = String(number.removeFirst())
+			}
+		}
+		let pattern = #"\A(?:[0-9]+(?:\.[0-9]+)?|[0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]+)?|\.[0-9]+)\z"#
+		guard number.range(of: pattern, options: .regularExpression) != nil else { return nil }
+		let text = sign + number.replacingOccurrences(of: ",", with: "")
+		guard withinDecimalRange(text),
+			let decimal = Decimal(string: text, locale: Locale(identifier: "en_US_POSIX")),
+			!NSDecimalNumber(decimal: decimal).isEqual(to: NSDecimalNumber.notANumber) else { return nil }
+		return (text, decimal)
+	}
+
+	private static func withinDecimalRange(_ value: String) -> Bool {
+		let unsigned = value.first == "-" || value.first == "+" ? String(value.dropFirst()) : value
+		let parts = unsigned.split(separator: ".", omittingEmptySubsequences: false)
+		let integer = String(parts.first ?? "")
+		let fraction = parts.count > 1 ? String(parts[1]) : ""
+		let significantDigits = integer + fraction
+		guard let firstNonZero = significantDigits.firstIndex(where: { $0 != "0" }) else { return true }
+		let coefficient = String(significantDigits[firstNonZero...])
+		let coefficientText = String(coefficient.reversed().drop(while: { $0 == "0" }).reversed())
+		guard coefficientText.count <= 38 else { return false }
+		let integerSignificant = integer.drop(while: { $0 == "0" }).count
+		let exponent = integerSignificant > 0 ? integerSignificant - 1 : -(fraction.prefix(while: { $0 == "0" }).count + 1)
+		return exponent <= 127 && (-128...127).contains(exponent - coefficientText.count + 1)
+	}
+}
+
 enum ReceiptParser {
 	struct Suggestions {
 		let merchant: String?
@@ -913,18 +963,31 @@ enum ReceiptParser {
 		return L10n.t("收据 \(date)", "Receipt \(date)")
 	}
 	
-	/// 取金额时优先找「合计 / 应付 / Total」这类关键行；
-	/// 之前的写法会把「合计 1234.56」里的 1234 截断成 234.56。
+	private static let amountLabels = [
+		#"价税合计(?:\s*\(\s*小写\s*\))?|实付(?:款(?:额)?|金额)?|实际支付(?:金额)?|grand\s+total(?:\s+(?:amount|due|payable))?|(?:amount|total)\s+paid"#,
+		#"\(\s*小写\s*\)|小写"#,
+		#"合计(?:金额)?|总计(?:金额)?|金额合计|总金额|应[付收](?:金额)?|total(?:\s+(?:amount|due|payable))?|(?:amount|balance)\s+due|due"#,
+		// 现金小票的实收可能是顾客递交的现金，优先使用应付或合计。
+		#"实收(?:款(?:额)?|金额)?"#,
+		#"金额|amount"#
+	].map { labels in
+		#"\A(?:"# + labels + #")(?![A-Za-z])(?:\s*\(\s*(?:人民币\s*)?元\s*\))?[\s:]*"#
+	}
+
 	private static func firstAmount(in text: String) -> String? {
-		let pattern = #"(?:¥|￥|\$|€|£)?\s?\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|(?:¥|￥|\$|€|£)?\s?\d+(?:\.\d{1,2})"#
-		let keywords = ["合计", "总计", "应付", "实付", "金额", "total", "amount", "due"]
-		let lines = text.components(separatedBy: .newlines)
-		let preferred = lines.filter { line in
-			keywords.contains { line.localizedCaseInsensitiveContains($0) }
+		let lines = text.components(separatedBy: .newlines).map {
+			$0.folding(options: .widthInsensitive, locale: nil).trimmingCharacters(in: .whitespaces)
 		}
-		for line in preferred + lines {
-			guard let match = line.range(of: pattern, options: .regularExpression) else { continue }
-			return String(line[match]).replacingOccurrences(of: " ", with: "")
+		for pattern in amountLabels {
+			for line in lines {
+				guard let label = line.range(of: pattern, options: [.regularExpression, .caseInsensitive]),
+					let amount = ReceiptAmount.parse(String(line[label.upperBound...])) else { continue }
+				return amount.text
+			}
+		}
+		// 无标签时只考虑单独成行的带货币符号或小数的金额，避免把订单号当金额。
+		for line in lines where line.contains(".") || line.hasSuffix("元") || line.contains(where: ReceiptAmount.currencySymbols.contains) {
+			if let amount = ReceiptAmount.parse(line) { return amount.text }
 		}
 		return nil
 	}
@@ -1257,6 +1320,66 @@ enum ScanCameraIntent {
 	case resumeImport(taskID: UUID, selectionIndex: Int)
 }
 
+struct ScanCameraPresentation {
+	fileprivate enum Phase: Equatable {
+		case authorizing, opening, displayed(ObjectIdentifier), ending, accepted
+	}
+
+	struct Request {
+		let token = UUID()
+		let intent: ScanCameraIntent
+		fileprivate var phase: Phase = .authorizing
+	}
+
+	private(set) var current: Request?
+
+	mutating func begin(_ intent: ScanCameraIntent) -> UUID? {
+		guard current == nil else { return nil }
+		let request = Request(intent: intent)
+		current = request
+		return request.token
+	}
+
+	mutating func makeReadyToPresent(_ token: UUID) -> Bool {
+		guard current?.token == token, current?.phase == .authorizing else { return false }
+		current?.phase = .opening
+		return true
+	}
+
+	func isReadyToPresent(_ token: UUID) -> Bool {
+		current?.token == token && current?.phase == .opening
+	}
+
+	mutating func setDisplayed(_ controller: ObjectIdentifier, token: UUID) -> Bool {
+		guard isReadyToPresent(token) else { return false }
+		current?.phase = .displayed(controller)
+		return true
+	}
+
+	mutating func retryPresentation(_ controller: ObjectIdentifier, token: UUID) {
+		guard current?.token == token, current?.phase == .displayed(controller) else { return }
+		current?.phase = .opening
+	}
+
+	mutating func claimDelegate(_ controller: ObjectIdentifier, acceptingScan: Bool) -> Request? {
+		guard current?.phase == .displayed(controller) else { return nil }
+		current?.phase = acceptingScan ? .accepted : .ending
+		return current
+	}
+
+	mutating func cancelPending() -> Request? {
+		guard let request = current, request.phase != .accepted else { return nil }
+		current = nil
+		return request
+	}
+
+	mutating func finishAccepted(_ token: UUID) -> Request? {
+		guard let request = current, request.token == token, request.phase == .accepted else { return nil }
+		current = nil
+		return request
+	}
+}
+
 struct ScanCameraTaskProgress {
 	var label: String
 	var handled: Int
@@ -1269,11 +1392,14 @@ final class CameraScanViewModel: NSObject, ObservableObject, VNDocumentCameraVie
 	static let shared = CameraScanViewModel()
 	@Published private(set) var taskProgress: ScanCameraTaskProgress?
 	
-	private var intent: ScanCameraIntent = .create(.office, packageOperation: nil, onSaved: nil, onCancelled: nil)
-	private var isPresenting = false
-	private var presentationToken = UUID()
-	private var displayedControllerID: ObjectIdentifier?
+	private var presentation = ScanCameraPresentation()
+	private weak var displayedCamera: VNDocumentCameraViewController?
+	private weak var interruptedCamera: VNDocumentCameraViewController?
+	private weak var cameraScene: UIWindowScene?
 	private var importTask: Task<Void, Never>?
+	private var isStaging = false
+	private var pauseAfterStaging = false
+	private var stagingBackgroundTask: UIBackgroundTaskIdentifier = .invalid
 
 	#if DEBUG && targetEnvironment(simulator) && !WIDGET
 	private var isBusyForUITest: Bool {
@@ -1282,54 +1408,114 @@ final class CameraScanViewModel: NSObject, ObservableObject, VNDocumentCameraVie
 	}
 	#endif
 
-	func cancelImportTask() { importTask?.cancel() }
+	private override init() {
+		super.init()
+		// The native camera can cover the SwiftUI scene when UIKit reports the transition.
+		let notifications = NotificationCenter.default
+		notifications.addObserver(self, selector: #selector(applicationDidEnterBackground(_:)), name: UIApplication.didEnterBackgroundNotification, object: nil)
+		notifications.addObserver(self, selector: #selector(applicationDidBecomeActive(_:)), name: UIApplication.didBecomeActiveNotification, object: nil)
+		notifications.addObserver(self, selector: #selector(sceneDidEnterBackground(_:)), name: UIScene.didEnterBackgroundNotification, object: nil)
+		notifications.addObserver(self, selector: #selector(sceneDidActivate(_:)), name: UIScene.didActivateNotification, object: nil)
+	}
 
-	func sceneDidChange(_ phase: ScenePhase) {
-		if phase == .background { importTask?.cancel() }
+	@objc private func applicationDidEnterBackground(_ notification: Notification) {
+		willDismissModals(pausingImport: true)
+	}
+
+	@objc private func applicationDidBecomeActive(_ notification: Notification) {
+		resumeAfterInterruption()
+	}
+
+	@objc private func sceneDidEnterBackground(_ notification: Notification) {
+		guard let scene = notification.object as? UIWindowScene else { return }
+		if let cameraScene {
+			guard cameraScene === scene else { return }
+		} else {
+			guard UIApplication.shared.applicationState == .background else { return }
+		}
+		willDismissModals(pausingImport: true)
+	}
+
+	@objc private func sceneDidActivate(_ notification: Notification) {
+		guard let scene = notification.object as? UIWindowScene,
+			cameraScene == nil || cameraScene === scene else { return }
+		resumeAfterInterruption()
+	}
+
+	private func resumeAfterInterruption() {
+		guard let camera = interruptedCamera else { return }
+		dismissInterruptedCamera()
+		DispatchQueue.main.async { [weak self, weak camera] in
+			guard let self, let camera, self.interruptedCamera === camera else { return }
+			self.dismissInterruptedCamera()
+		}
+	}
+
+	func cancelImportTask() {
+		// VisionKit pages remain in memory until their checkpoint files are written.
+		if isStaging { pauseAfterStaging = true }
+		else { importTask?.cancel() }
+	}
+
+	func willDismissModals(pausingImport: Bool) {
+		if pausingImport { cancelImportTask() }
+		let cancelled = presentation.cancelPending()
+		if let displayedCamera {
+			interruptedCamera = displayedCamera
+			self.displayedCamera = nil
+		}
+		dismissInterruptedCamera()
+		if let cancelled { finishCreateNavigation(for: cancelled.intent) }
+	}
+
+	private func dismissInterruptedCamera() {
+		guard let camera = interruptedCamera, let presenter = camera.presentingViewController else {
+			interruptedCamera = nil
+			return
+		}
+		guard presenter.presentedViewController === camera else { return }
+		presenter.dismiss(animated: false)
 	}
 	
 	@discardableResult
 	func present(_ intent: ScanCameraIntent) -> Bool {
 		#if DEBUG && targetEnvironment(simulator) && !WIDGET
-		guard !isPresenting, !isBusyForUITest else { return false }
-		#else
-		guard !isPresenting else { return false }
+		guard !isBusyForUITest else { return false }
 		#endif
-		isPresenting = true
-		let token = UUID()
-		presentationToken = token
-		self.intent = intent
-		#if !WIDGET
+		guard let token = presentation.begin(intent) else { return false }
+		cameraScene = nil
 		switch AVCaptureDevice.authorizationStatus(for: .video) {
 		case .denied, .restricted:
-			isPresenting = false
-			AppState.shared.presentError(.cameraDenied)
-			finishCreateNavigation(for: intent)
+			finishAuthorization(token: token, granted: false)
 		case .notDetermined:
 			AVCaptureDevice.requestAccess(for: .video) { granted in
 				DispatchQueue.main.async {
-					guard self.presentationToken == token, self.isPresenting else { return }
-					if granted {
-						self.showCamera(token: token)
-					} else {
-						self.isPresenting = false
-						AppState.shared.presentError(.cameraDenied)
-						self.finishCreateNavigation(for: intent)
-					}
+					self.finishAuthorization(token: token, granted: granted)
 				}
 			}
 		default:
-			showCamera(token: token)
+			finishAuthorization(token: token, granted: true)
 		}
-		#endif
 		return true
 	}
 	
-	func cancelPresentation() {
-		let cancelledIntent = intent
-		isPresenting = false
-		presentationToken = UUID()
-		finishCreateNavigation(for: cancelledIntent)
+	func cancelClassicPresentation() {
+		guard let request = presentation.current, case .create(_, _, nil, _) = request.intent else {
+			AppState.shared.finishScanning(open: nil)
+			return
+		}
+		if let cancelled = presentation.cancelPending() {
+			finishCreateNavigation(for: cancelled.intent)
+		}
+	}
+
+	private func finishAuthorization(token: UUID, granted: Bool) {
+		guard presentation.makeReadyToPresent(token) else { return }
+		if granted { showCamera(token: token) }
+		else if let denied = presentation.cancelPending() {
+			AppState.shared.presentError(.cameraDenied)
+			finishCreateNavigation(for: denied.intent)
+		}
 	}
 
 	private func finishCreateNavigation(for intent: ScanCameraIntent) {
@@ -1340,76 +1526,79 @@ final class CameraScanViewModel: NSObject, ObservableObject, VNDocumentCameraVie
 	}
 
 	private func showCamera(token: UUID) {
-		#if !WIDGET
-		guard isPresenting, presentationToken == token else { return }
 		let controller = VNDocumentCameraViewController()
 		controller.delegate = self
-		if SharePresenter.present(controller) {
-			displayedControllerID = ObjectIdentifier(controller)
-			return
-		}
+		if presentCamera(controller, token: token) { return }
 		DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
-			guard self.isPresenting, self.presentationToken == token else { return }
-			if SharePresenter.present(controller) {
-				self.displayedControllerID = ObjectIdentifier(controller)
-				return
-			}
-			self.isPresenting = false
+			guard self.presentation.isReadyToPresent(token), !self.presentCamera(controller, token: token),
+				let failed = self.presentation.cancelPending() else { return }
 			AppState.shared.presentError(.cameraFailed(L10n.t("没能打开相机，请再试一次。", "The camera couldn’t open. Try again.")))
-			self.finishCreateNavigation(for: self.intent)
+			self.finishCreateNavigation(for: failed.intent)
 		}
-		#endif
+	}
+
+	private func presentCamera(_ controller: VNDocumentCameraViewController, token: UUID) -> Bool {
+		if interruptedCamera?.presentingViewController != nil {
+			dismissInterruptedCamera()
+			return false
+		}
+		interruptedCamera = nil
+		let controllerID = ObjectIdentifier(controller)
+		guard presentation.setDisplayed(controllerID, token: token) else { return false }
+		displayedCamera = controller
+		cameraScene = SharePresenter.topViewController()?.viewIfLoaded?.window?.windowScene
+		if SharePresenter.present(controller, completion: { [weak self, weak controller] in
+			guard let self, let controller, self.displayedCamera === controller else { return }
+			self.cameraScene = controller.viewIfLoaded?.window?.windowScene ?? self.cameraScene
+		}) { return true }
+		displayedCamera = nil
+		presentation.retryPresentation(controllerID, token: token)
+		return false
 	}
 	
 	func documentCameraViewControllerDidCancel(_ controller: VNDocumentCameraViewController) {
-		guard displayedControllerID == ObjectIdentifier(controller) else { return }
-		let cancelledIntent = intent
-		let token = presentationToken
-		controller.dismiss(animated: true) {
-			guard self.presentationToken == token, self.displayedControllerID == ObjectIdentifier(controller) else { return }
-			self.displayedControllerID = nil
-			self.isPresenting = false
-			self.finishCreateNavigation(for: cancelledIntent)
-		}
+		endCamera(controller, error: nil)
 	}
 	
 	func documentCameraViewController(_ controller: VNDocumentCameraViewController, didFailWithError error: Error) {
-		guard displayedControllerID == ObjectIdentifier(controller) else { return }
-		let failedIntent = intent
-		let token = presentationToken
+		endCamera(controller, error: error)
+	}
+
+	private func endCamera(_ controller: VNDocumentCameraViewController, error: Error?) {
+		guard let request = presentation.claimDelegate(ObjectIdentifier(controller), acceptingScan: false) else { return }
 		controller.dismiss(animated: true) {
-			guard self.presentationToken == token, self.displayedControllerID == ObjectIdentifier(controller) else { return }
-			self.displayedControllerID = nil
-			self.isPresenting = false
-			AppState.shared.presentError(.cameraFailed(error.localizedDescription))
-			self.finishCreateNavigation(for: failedIntent)
+			guard self.presentation.current?.token == request.token,
+				let ended = self.presentation.cancelPending() else { return }
+			if let error { AppState.shared.presentError(.cameraFailed(error.localizedDescription)) }
+			self.finishCreateNavigation(for: ended.intent)
 		}
 	}
 	
 	func documentCameraViewController(_ controller: VNDocumentCameraViewController, didFinishWith scan: VNDocumentCameraScan) {
-		guard displayedControllerID == ObjectIdentifier(controller) else { return }
-		let completedIntent = intent
-		let token = presentationToken
+		guard let request = presentation.claimDelegate(ObjectIdentifier(controller), acceptingScan: true) else { return }
+		let completedIntent = request.intent
+		let token = request.token
+		controller.dismiss(animated: true)
 		let context = PersistenceController.shared.container.viewContext
 		switch completedIntent {
 		case .create(let category, let packageOperation, _, _):
 			guard scan.pageCount > 0 else {
-				finishCameraScan(controller, token: token, intent: completedIntent, opened: nil, error: nil, missingPages: 0)
+				finishCameraScan(token: token, opened: nil, error: nil, missingPages: 0)
 				return
 			}
-			startCameraImport(scan, controller: controller, token: token, intent: completedIntent, category: category, destination: nil, grant: nil, packageOperation: packageOperation, context: context)
+			startCameraImport(scan, token: token, setTitleFromFirstPage: true, category: category, destination: nil, grant: nil, packageOperation: packageOperation, context: context)
 			return
 		case .append(let existing, let grant):
 			do {
 				try ScanAccessSession.shared.validate(grant, scans: [existing])
 				guard scan.pageCount > 0 else {
-					finishCameraScan(controller, token: token, intent: completedIntent, opened: existing, error: nil, missingPages: 0)
+					finishCameraScan(token: token, opened: existing, error: nil, missingPages: 0)
 					return
 				}
-				startCameraImport(scan, controller: controller, token: token, intent: completedIntent, category: existing.scanCategory, destination: existing.id, grant: grant, packageOperation: nil, context: context)
+				startCameraImport(scan, token: token, setTitleFromFirstPage: false, category: existing.scanCategory, destination: existing.id, grant: grant, packageOperation: nil, context: context)
 				return
 			} catch {
-				finishCameraScan(controller, token: token, intent: completedIntent, opened: nil, error: error, missingPages: 0)
+				finishCameraScan(token: token, opened: nil, error: error, missingPages: 0)
 				return
 			}
 		case .replace(let capture, let grant):
@@ -1424,23 +1613,38 @@ final class CameraScanViewModel: NSObject, ObservableObject, VNDocumentCameraVie
 					failure = error
 				}
 			}
-			finishCameraScan(controller, token: token, intent: completedIntent, opened: opened, error: failure, missingPages: 0)
+			finishCameraScan(token: token, opened: opened, error: failure, missingPages: 0)
 			return
 		case .resumeImport(let taskID, let selectionIndex):
 			guard scan.pageCount > 0 else {
-				finishCameraScan(controller, token: token, intent: completedIntent, opened: nil, error: ScanTaskError.unsupportedSource, missingPages: 1)
+				finishCameraScan(token: token, opened: nil, error: ScanTaskError.unsupportedSource, missingPages: 1)
 				return
 			}
-			startCameraMissingImport(scan, controller: controller, token: token, intent: completedIntent, taskID: taskID, selectionIndex: selectionIndex, context: context)
+			startCameraMissingImport(scan, token: token, taskID: taskID, selectionIndex: selectionIndex, context: context)
 			return
 		}
 	}
 
+	private func beginStaging(token: UUID) {
+		isStaging = true
+		stagingBackgroundTask = UIApplication.shared.beginBackgroundTask(withName: "ScanCameraStaging") { [weak self] in
+			guard let self, self.isStaging, self.presentation.current?.token == token else { return }
+			self.importTask?.cancel()
+			self.endStaging()
+		}
+	}
+
+	private func endStaging() {
+		isStaging = false
+		let task = stagingBackgroundTask
+		stagingBackgroundTask = .invalid
+		if task != .invalid { UIApplication.shared.endBackgroundTask(task) }
+	}
+
 	private func startCameraImport(
 		_ cameraScan: VNDocumentCameraScan,
-		controller: VNDocumentCameraViewController,
 		token: UUID,
-		intent: ScanCameraIntent,
+		setTitleFromFirstPage: Bool,
 		category: ScanCategory,
 		destination: UUID?,
 		grant: ScanAccessGrant?,
@@ -1457,20 +1661,16 @@ final class CameraScanViewModel: NSObject, ObservableObject, VNDocumentCameraVie
 			checkpoint.acquisitionKind = "camera"
 			try store.save(checkpoint)
 		} catch {
-			finishCameraScan(controller, token: token, intent: intent, opened: nil, error: error, missingPages: cameraScan.pageCount)
+			finishCameraScan(token: token, opened: nil, error: error, missingPages: cameraScan.pageCount)
 			return
 		}
 		let taskID = checkpoint.id
 		taskProgress = ScanCameraTaskProgress(label: L10n.t("正在保留相机页面", "Saving camera pages"), handled: 0, total: cameraScan.pageCount, saved: 0)
-		controller.dismiss(animated: true) {
-			Task { @MainActor in
-				guard self.presentationToken == token, self.displayedControllerID == ObjectIdentifier(controller) else { return }
-				self.displayedControllerID = nil
-				self.importTask = Task {
+		importTask = Task {
 			var staged = 0
 			var missing = 0
 			for index in 0..<cameraScan.pageCount {
-				guard self.presentationToken == token, !Task.isCancelled else { missing += cameraScan.pageCount - index; break }
+				guard !Task.isCancelled else { missing += cameraScan.pageCount - index; break }
 				self.taskProgress = ScanCameraTaskProgress(label: L10n.t("正在保留相机页面", "Saving camera pages"), handled: index, total: cameraScan.pageCount, saved: 0)
 				let image = cameraScan.imageOfPage(at: index)
 				do {
@@ -1481,18 +1681,22 @@ final class CameraScanViewModel: NSObject, ObservableObject, VNDocumentCameraVie
 				} catch { missing += 1 }
 				self.taskProgress = ScanCameraTaskProgress(label: L10n.t("已保留相机页面", "Camera pages saved"), handled: index + 1, total: cameraScan.pageCount, saved: staged)
 			}
-			do { _ = try store.finishAcquisition(taskID) }
-			catch {
-				self.finishCameraScan(controller, token: token, intent: intent, opened: nil, error: error, missingPages: missing, savedPages: 0, alreadyDismissed: true)
+			let shouldPause = Task.isCancelled || self.pauseAfterStaging
+			do {
+				let acquired = try store.finishAcquisition(taskID)
+				if shouldPause, acquired.state != .paused { try store.update(taskID) { $0.state = .paused } }
+			} catch {
+				self.finishCameraScan(token: token, opened: nil, error: error, missingPages: missing, savedPages: 0)
 				return
 			}
-			if Task.isCancelled {
-				self.finishCameraScan(controller, token: token, intent: intent, opened: nil, error: CancellationError(), missingPages: missing, savedPages: 0, alreadyDismissed: true)
+			self.endStaging()
+			if shouldPause {
+				self.finishCameraScan(token: token, opened: nil, error: CancellationError(), missingPages: missing, savedPages: 0)
 				return
 			}
 			guard staged > 0 else {
 				try? store.update(taskID) { $0.state = .failed }
-				self.finishCameraScan(controller, token: token, intent: intent, opened: nil, error: ScanTaskError.unsupportedSource, missingPages: missing, alreadyDismissed: true)
+				self.finishCameraScan(token: token, opened: nil, error: ScanTaskError.unsupportedSource, missingPages: missing)
 				return
 			}
 			do {
@@ -1504,95 +1708,71 @@ final class CameraScanViewModel: NSObject, ObservableObject, VNDocumentCameraVie
 				request.predicate = NSPredicate(format: "id == %@", scanID as NSUUID)
 				request.fetchLimit = 1
 				guard let opened = try context.fetch(request).first else { throw ScanTaskError.missingDestination }
-				let create = { if case .create = intent { return true }; return false }()
-				OcrQueue.shared.enqueue(opened, setTitleFromFirstPage: create, grant: grant)
+				OcrQueue.shared.enqueue(opened, setTitleFromFirstPage: setTitleFromFirstPage, grant: grant)
 				let missingTotal = result.droppedPages + result.droppedSources + result.skippedOverLimit + result.missingAcquisitionCount
-				self.finishCameraScan(controller, token: token, intent: intent, opened: opened, error: nil, missingPages: missingTotal, alreadyDismissed: true)
+				self.finishCameraScan(token: token, opened: opened, error: nil, missingPages: missingTotal)
 			} catch {
 				try? store.update(taskID) { $0.state = error is CancellationError ? .paused : .failed }
 				let saved = (try? store.checkpoint(id: taskID).orderedPageReferences.count) ?? 0
-				self.finishCameraScan(controller, token: token, intent: intent, opened: nil, error: error, missingPages: missing, savedPages: saved, alreadyDismissed: true)
-			}
-				}
+				self.finishCameraScan(token: token, opened: nil, error: error, missingPages: missing, savedPages: saved)
 			}
 		}
+		beginStaging(token: token)
 	}
 
 	private func startCameraMissingImport(
 		_ cameraScan: VNDocumentCameraScan,
-		controller: VNDocumentCameraViewController,
 		token: UUID,
-		intent: ScanCameraIntent,
 		taskID: UUID,
 		selectionIndex: Int,
 		context: NSManagedObjectContext
 	) {
 		let store = ScanTaskStore()
 		taskProgress = ScanCameraTaskProgress(label: L10n.t("正在保留补拍页面", "Saving recaptured page"), handled: 0, total: 1, saved: 0)
-		controller.dismiss(animated: true) {
-			Task { @MainActor in
-				guard self.presentationToken == token, self.displayedControllerID == ObjectIdentifier(controller) else { return }
-				self.displayedControllerID = nil
-				self.importTask = Task {
-					let extras = max(0, cameraScan.pageCount - 1)
-					do {
-						let image = cameraScan.imageOfPage(at: 0)
-						_ = try await Task.detached(priority: .utility) {
-							try store.stageRecoveredImage(image, for: taskID, selectionIndex: selectionIndex)
-						}.value
-						guard !Task.isCancelled else { throw CancellationError() }
-						self.taskProgress = ScanCameraTaskProgress(label: L10n.t("正在继续导入", "Continuing import"), handled: 0, total: 1, saved: 0)
-						let result = try await ScanImport.runTask(id: taskID, store: store, context: context, access: .shared) { handled, total, saved in
-							self.taskProgress = ScanCameraTaskProgress(label: L10n.t("正在继续导入", "Continuing import"), handled: handled, total: total ?? 1, saved: saved)
-						}
-						guard let scanID = result.scanID else { throw ScanTaskError.missingDestination }
-						let request = NSFetchRequest<Scan>(entityName: "Scan")
-						request.predicate = NSPredicate(format: "id == %@", scanID as NSUUID)
-						request.fetchLimit = 1
-						guard let opened = try context.fetch(request).first else { throw ScanTaskError.missingDestination }
-						OcrQueue.shared.enqueue(opened, setTitleFromFirstPage: false, grant: nil)
-						self.finishCameraScan(controller, token: token, intent: intent, opened: opened, error: nil, missingPages: extras, alreadyDismissed: true)
-					} catch {
-						try? store.update(taskID) { $0.state = self.isPausedImportError(error) ? .paused : .failed }
-						let checkpoint = try? store.checkpoint(id: taskID)
-						let saved = checkpoint?.orderedPageReferences.count ?? 0
-						let missing = max(extras, checkpoint?.missingSelectionIndices?.count ?? 0)
-						self.finishCameraScan(controller, token: token, intent: intent, opened: nil, error: error, missingPages: missing, savedPages: saved, alreadyDismissed: true)
-					}
+		importTask = Task {
+			let extras = max(0, cameraScan.pageCount - 1)
+			do {
+				let image = cameraScan.imageOfPage(at: 0)
+				_ = try await Task.detached(priority: .utility) {
+					try store.stageRecoveredImage(image, for: taskID, selectionIndex: selectionIndex)
+				}.value
+				guard !Task.isCancelled, !self.pauseAfterStaging else { throw CancellationError() }
+				self.endStaging()
+				self.taskProgress = ScanCameraTaskProgress(label: L10n.t("正在继续导入", "Continuing import"), handled: 0, total: 1, saved: 0)
+				let result = try await ScanImport.runTask(id: taskID, store: store, context: context, access: .shared) { handled, total, saved in
+					self.taskProgress = ScanCameraTaskProgress(label: L10n.t("正在继续导入", "Continuing import"), handled: handled, total: total ?? 1, saved: saved)
 				}
+				guard let scanID = result.scanID else { throw ScanTaskError.missingDestination }
+				let request = NSFetchRequest<Scan>(entityName: "Scan")
+				request.predicate = NSPredicate(format: "id == %@", scanID as NSUUID)
+				request.fetchLimit = 1
+				guard let opened = try context.fetch(request).first else { throw ScanTaskError.missingDestination }
+				OcrQueue.shared.enqueue(opened, setTitleFromFirstPage: false, grant: nil)
+				self.finishCameraScan(token: token, opened: opened, error: nil, missingPages: extras)
+			} catch {
+				try? store.update(taskID) { $0.state = self.isPausedImportError(error) ? .paused : .failed }
+				let checkpoint = try? store.checkpoint(id: taskID)
+				let saved = checkpoint?.orderedPageReferences.count ?? 0
+				let missing = max(extras, checkpoint?.missingSelectionIndices?.count ?? 0)
+				self.finishCameraScan(token: token, opened: nil, error: error, missingPages: missing, savedPages: saved)
 			}
 		}
+		beginStaging(token: token)
 	}
 
 	private func finishCameraScan(
-		_ controller: VNDocumentCameraViewController,
 		token: UUID,
-		intent completedIntent: ScanCameraIntent,
 		opened: Scan?,
 		error: Error?,
 		missingPages: Int,
-		savedPages: Int = 0,
-		alreadyDismissed: Bool = false
+		savedPages: Int = 0
 	) {
-		guard self.presentationToken == token else { return }
-		if alreadyDismissed {
-			guard displayedControllerID == nil else { return }
-			completeCameraScan(intent: completedIntent, opened: opened, error: error, missingPages: missingPages, savedPages: savedPages)
-			return
-		}
-		guard displayedControllerID == ObjectIdentifier(controller) else { return }
-		controller.dismiss(animated: true) {
-			guard self.presentationToken == token, self.displayedControllerID == ObjectIdentifier(controller) else { return }
-			self.displayedControllerID = nil
-			self.completeCameraScan(intent: completedIntent, opened: opened, error: error, missingPages: missingPages, savedPages: savedPages)
-		}
-	}
-
-	private func completeCameraScan(intent completedIntent: ScanCameraIntent, opened: Scan?, error: Error?, missingPages: Int, savedPages: Int) {
-		isPresenting = false
+		guard let completed = presentation.finishAccepted(token) else { return }
 		importTask = nil
+		endStaging()
+		pauseAfterStaging = false
 		taskProgress = nil
-		if case .create(_, _, let onSaved, let onCancelled) = completedIntent {
+		if case .create(_, _, let onSaved, let onCancelled) = completed.intent {
 			if let onSaved {
 				if let opened, !opened.objectID.isTemporaryID { onSaved(opened.objectID) }
 				else { onCancelled?() }
@@ -1707,13 +1887,29 @@ enum ScanImageFX {
 		}
 	}
 	
-	/// 判断一行文字是否像证件号 / 银行卡号：去掉空格和连字符后是不是一长串数字。
+	/// 只在证件字段后合并分组数字，避免把同一行其他字段的数字拼在一起。
+	private static let identityNumberCandidates = try? NSRegularExpression(
+		pattern: #"(?:公民\h*身份\h*号码|身份\h*证\h*号码?|证件\h*号码?)\h*:?\h*([0-9]+(?:[\h\p{Pd}]+[0-9]+)*(?:[\h\p{Pd}]*[Xx])?[\p{Latin}\p{N}]*(?:\h*\p{Pd}\h*[0-9]+)*)|(?<![\p{Latin}\p{N}])[0-9]{17}[0-9Xx](?![\p{Latin}\p{N}])"#
+	)
+
+	/// 识别独立的长数字串，以及和字段名称一起识别出的居民身份证号。
 	static func looksLikeSensitiveNumber(_ text: String) -> Bool {
 		let compact = text.filter { !$0.isWhitespace && $0 != "-" }
 		guard compact.count >= 12 else { return false }
 		let digits = compact.filter(\.isNumber).count
-		// 身份证末位可能是 X，允许极少量非数字字符。
-		return digits >= 12 && Double(digits) / Double(compact.count) >= 0.9
+		if digits >= 12 && Double(digits) / Double(compact.count) >= 0.9 { return true }
+		guard digits >= 17 else { return false }
+
+		let normalized = text.folding(options: .widthInsensitive, locale: nil)
+		let matches = identityNumberCandidates?.matches(in: normalized, range: NSRange(normalized.startIndex..., in: normalized)) ?? []
+		return matches.contains { match in
+			let groupedRange = match.range(at: 1)
+			// 没有捕获组时，正则已匹配到独立的连续号码。
+			guard groupedRange.location != NSNotFound else { return true }
+			guard let range = Range(groupedRange, in: normalized) else { return false }
+			let candidate = normalized[range].replacingOccurrences(of: #"[\h\p{Pd}]"#, with: "", options: .regularExpression)
+			return candidate.range(of: #"\A[0-9]{17}[0-9Xx]\z"#, options: .regularExpression) != nil
+		}
 	}
 	
 	/// Vision 的归一化坐标（左下原点），图片遮挡与 PDF 文字过滤必须使用同一区域。

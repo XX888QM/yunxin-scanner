@@ -10,7 +10,23 @@ struct ScanReceiptDraft {
 	var openedState: ScanReceiptConfirmationBaseline? = nil
 }
 
-struct ScanReceiptConfirmationBaseline {
+struct ScanReceiptConfirmationBaseline: Equatable {
+	struct OriginalPage: Equatable {
+		let objectID: NSManagedObjectID
+		let id: UUID?
+		let contentRevision: Int32
+		let imageRevision: Int32
+		let ocrRevision: Int32
+
+		init(_ page: ScanCapture) {
+			objectID = page.objectID
+			id = page.id
+			contentRevision = page.contentRevision
+			imageRevision = page.imageRevision
+			ocrRevision = page.ocrRevision
+		}
+	}
+
 	let id: UUID
 	let locked: Bool
 	let wasConfirmed: Bool
@@ -20,6 +36,12 @@ struct ScanReceiptConfirmationBaseline {
 	let currency: String?
 	let confirmedAt: Date?
 	let reimbursement: String?
+	var originalPages: [OriginalPage]? = nil
+
+	func matchesOriginalPages(of scan: Scan) -> Bool {
+		guard let originalPages else { return true }
+		return scan.capturesArray.map(OriginalPage.init) == originalPages
+	}
 }
 
 struct ScanReceiptBusinessSnapshot: Equatable {
@@ -47,9 +69,9 @@ final class ScanReceipts {
 	init() { access = .shared }
 	init(access: ScanAccessSession) { self.access = access }
 
-	func confirmationBaseline(for scan: Scan) throws -> ScanReceiptConfirmationBaseline {
+	func confirmationBaseline(for scan: Scan, includeOriginalPages: Bool = false) throws -> ScanReceiptConfirmationBaseline {
 		guard let id = scan.id, scan.scanCategory == .receipt, !scan.isDeleted, scan.deletedAt == nil else { throw ScanExportError.unavailablePage }
-		return ScanReceiptConfirmationBaseline(id: id, locked: scan.locked, wasConfirmed: scan.receiptConfirmedAt != nil, merchant: scan.merchant, amountText: scan.amountText, date: scan.receiptDate, currency: scan.receiptCurrency, confirmedAt: scan.receiptConfirmedAt, reimbursement: scan.reimbursementRaw)
+		return ScanReceiptConfirmationBaseline(id: id, locked: scan.locked, wasConfirmed: scan.receiptConfirmedAt != nil, merchant: scan.merchant, amountText: scan.amountText, date: scan.receiptDate, currency: scan.receiptCurrency, confirmedAt: scan.receiptConfirmedAt, reimbursement: scan.reimbursementRaw, originalPages: includeOriginalPages ? scan.capturesArray.map(ScanReceiptConfirmationBaseline.OriginalPage.init) : nil)
 	}
 
 	func confirm(_ draft: ScanReceiptDraft, for scan: Scan, grant: ScanAccessGrant) throws {
@@ -60,6 +82,7 @@ final class ScanReceipts {
 		try access.validate(grant, scans: [scan])
 		guard !scan.objectID.isTemporaryID, let scanID = scan.id, scanID == baseline.id,
 			let coordinator = scan.managedObjectContext?.persistentStoreCoordinator else { throw ScanExportError.unavailablePage }
+		guard baseline.matchesOriginalPages(of: scan) else { throw ScanExportError.stale }
 		let amountText = try Self.amountText(draft.amount)
 		let merchant = draft.merchant.trimmingCharacters(in: .whitespacesAndNewlines)
 		let currency = draft.currency.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
@@ -69,7 +92,7 @@ final class ScanReceipts {
 		try ScanPageTransaction.perform(coordinator: coordinator, mergingInto: contexts) { context in
 			guard let local = try? context.existingObject(with: objectID) as? Scan,
 				local.id == scanID, !local.isDeleted, local.deletedAt == nil, local.locked == baseline.locked,
-				local.scanCategory == .receipt else { throw ScanExportError.stale }
+				local.scanCategory == .receipt, baseline.matchesOriginalPages(of: local) else { throw ScanExportError.stale }
 			if baseline.wasConfirmed {
 				guard local.receiptConfirmedAt == baseline.confirmedAt, local.merchant == baseline.merchant,
 					local.amountText == baseline.amountText, local.receiptDate == baseline.date,
@@ -144,8 +167,8 @@ final class ScanReceipts {
 			])
 		}
 		let text = lines.map { $0.map(Self.csvField).joined(separator: ",") }.joined(separator: "\r\n") + "\r\n"
-		guard let data = text.data(using: .utf8) else { throw ScanExportError.invalidRequest }
-		return data
+		// Excel 直接打开 CSV 时，用 UTF-8 BOM 标识中文内容。
+		return Data(("\u{FEFF}" + text).utf8)
 	}
 
 	func prepareExport(scans: [Scan], month: Date, calendar: Calendar, grant: ScanAccessGrant, context: NSManagedObjectContext, service: ScanExportService, selectedIDs: Set<UUID>? = nil, progress: @escaping (Int, Int) -> Void = { _, _ in }) async throws -> ScanExportBatch {
@@ -253,27 +276,7 @@ final class ScanReceipts {
 	}
 
 	static func decimal(from value: String?) -> Decimal? {
-		guard let value = trimmed(value), !value.isEmpty,
-			value.range(of: #"\A[+-]?(?:\d+(?:\.\d+)?|\.\d+)\z"#, options: .regularExpression) != nil,
-			withinDecimalRange(value),
-			let decimal = Decimal(string: value, locale: Locale(identifier: "en_US_POSIX")),
-			!NSDecimalNumber(decimal: decimal).isEqual(to: NSDecimalNumber.notANumber) else { return nil }
-		return decimal
-	}
-
-	private static func withinDecimalRange(_ value: String) -> Bool {
-		let unsigned = value.first == "-" || value.first == "+" ? String(value.dropFirst()) : value
-		let parts = unsigned.split(separator: ".", omittingEmptySubsequences: false)
-		let integer = String(parts.first ?? "")
-		let fraction = parts.count > 1 ? String(parts[1]) : ""
-		let significantDigits = integer + fraction
-		guard let firstNonZero = significantDigits.firstIndex(where: { $0 != "0" }) else { return true }
-		let coefficient = String(significantDigits[firstNonZero...])
-		let coefficientText = String(coefficient.reversed().drop(while: { $0 == "0" }).reversed())
-		guard coefficientText.count <= 38 else { return false }
-		let integerSignificant = integer.drop(while: { $0 == "0" }).count
-		let exponent = integerSignificant > 0 ? integerSignificant - 1 : -(fraction.prefix(while: { $0 == "0" }).count + 1)
-		return exponent <= 127 && (-128...127).contains(exponent - coefficientText.count + 1)
+		ReceiptAmount.parse(value)?.decimal
 	}
 
 	static func monthItems(scans: [Scan], month: Date, calendar: Calendar) -> [Scan] {

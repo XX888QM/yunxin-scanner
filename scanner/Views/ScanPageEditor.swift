@@ -4,12 +4,10 @@ import UniformTypeIdentifiers
 
 struct ScanPageEditorView: View {
 	@Environment(\.managedObjectContext) private var context
-	@Environment(\.scenePhase) private var scenePhase
 	@ObservedObject var scan: Scan
 	let initialMatch: ScanSearchMatch?
-	let initialRescanPageID: UUID?
-	let initialRescanTaskID: UUID?
 	@ObservedObject private var accessSession = ScanAccessSession.shared
+	@EnvironmentObject private var editorPresentation: ScanEditorPresentation
 	@ObservedObject private var ocr = OcrQueue.shared
 	@FetchRequest(sortDescriptors: [NSSortDescriptor(keyPath: \Scan.timestamp, ascending: false)]) private var libraryScans: FetchedResults<Scan>
 	@State private var grant: ScanAccessGrant?
@@ -21,25 +19,23 @@ struct ScanPageEditorView: View {
 	@State private var undoPage: ScanCapture?
 	@State private var quality: [NSManagedObjectID: [ScanQualityIssue]] = [:]
 	@State private var ignoredQuality = Set<NSManagedObjectID>()
-	@State private var editingPage: ScanCapture?
 	@State private var showingExport = false
 	@State private var showingCopyName = false
 	@State private var copyTitle = ""
 	@State private var showingRescanConfirmation = false
 	@State private var rescanPage: ScanCapture?
-	@State private var rescanConfirmedRevision: Int32?
+	@State private var rescanConfirmedRevisions: (content: Int32, image: Int32)?
+	@State private var rescanRecovery: ScanOCRRecoveryIntent?
 	@State private var actionError: String?
 	@State private var retryAction: (() -> Void)?
 
-	init(scan: Scan, initialMatch: ScanSearchMatch?, initialRescanPageID: UUID? = nil, initialRescanTaskID: UUID? = nil) {
+	init(scan: Scan, initialMatch: ScanSearchMatch?) {
 		_scan = ObservedObject(wrappedValue: scan)
 		self.initialMatch = initialMatch
-		self.initialRescanPageID = initialRescanPageID
-		self.initialRescanTaskID = initialRescanTaskID
 	}
 
 	private var hasAccess: Bool {
-		guard let grant else { return false }
+		guard editorPresentation.isForegroundActive, let grant else { return false }
 		do { try accessSession.validate(grant, scans: [scan]); return true } catch { return false }
 	}
 	private var orderedPages: [ScanCapture] { scan.capturesArray }
@@ -126,34 +122,44 @@ struct ScanPageEditorView: View {
 		.background(ScanTheme.canvas.ignoresSafeArea())
 		.task {
 			await authorize()
-			guard hasAccess, let initialRescanPageID,
-				AppState.shared.pendingOCRConfirmationPageID == initialRescanPageID,
-				let page = orderedPages.first(where: { $0.id == initialRescanPageID }) else { return }
-			AppState.shared.pendingOCRConfirmationPageID = nil
-			AppState.shared.pendingOCRConfirmationTaskID = nil
-			requestRescan(page)
+			presentPendingRescanIfNeeded()
 		}
-		.onChange(of: scenePhase) { phase in
-			accessSession.sceneDidChange(phase)
+		.onChange(of: hasAccess) { authorized in
+			if authorized { presentPendingRescanIfNeeded() }
+		}
+		.onChange(of: editorPresentation.applicationPhase) { phase in
 			if phase != .active { clearProtectedState() }
 			else { Task { await authorize() } }
 		}
-		.onChange(of: accessSession.generation) { _ in clearProtectedState() }
-		.onChange(of: scan.locked) { _ in clearProtectedState() }
-		.onDisappear { clearProtectedState() }
-		.sheet(isPresented: $showingExport) { exportSheet }
-		.sheet(isPresented: Binding(get: { editingPage != nil }, set: { if !$0 { editingPage = nil } })) {
-			if let page = editingPage { OCRPageEditorSheet(page: page, grant: grant, access: accessSession) }
+		.onChange(of: accessSession.generation) { _ in
+			guard !hasAccess else { return }
+			clearProtectedState()
+			Task { await authorize() }
 		}
+		.onChange(of: scan.locked) { _ in clearProtectedState() }
+		.onChange(of: editorPresentation.item?.id) { id in
+			if id == nil && !hasAccess { Task { await authorize() } }
+		}
+		.onDisappear {
+			if let recovery = AppState.shared.pendingOCRRecovery(for: scan) { AppState.shared.discardOCRRecovery(recovery) }
+			clearProtectedState()
+		}
+		.sheet(isPresented: $showingExport) { exportSheet }
 		.alert(L10n.t("另存为扫描件", "Save as scan"), isPresented: $showingCopyName) {
 			TextField(L10n.t("标题", "Title"), text: $copyTitle).accessibilityIdentifier("pages.copy.title")
 			Button(L10n.t("取消", "Cancel"), role: .cancel) {}.accessibilityIdentifier("pages.copy.cancel")
 			Button(L10n.t("另存", "Save copy")) { makeCopy() }.accessibilityIdentifier("pages.copy.confirm")
 		} message: { Text(L10n.t("所选页面将按原图字节另存。", "Selected pages are copied with their original image bytes.")) }
 		.alert(L10n.t("重新识别文字？", "Recognize this page again?"), isPresented: $showingRescanConfirmation) {
-			Button(L10n.t("取消", "Cancel"), role: .cancel) { rescanPage = nil; rescanConfirmedRevision = nil }
+			Button(L10n.t("取消", "Cancel"), role: .cancel) { clearRescanRequest() }
 			Button(L10n.t("重新识别", "Recognize again")) { confirmRescan() }
-		} message: { Text(L10n.t("本页已有手动修订或抑制记录；重新识别会替换这些记录。", "This page has corrected or hidden OCR. Re-recognition replaces those edits.")) }
+		} message: {
+			if rescanRecovery != nil {
+				Text(L10n.t("继续此任务会重新识别这一页，并替换现有的文字识别结果。", "Continuing this task recognizes the page again and replaces its existing OCR results."))
+			} else {
+				Text(L10n.t("本页已有手动修订或抑制记录；重新识别会替换这些记录。", "This page has corrected or hidden OCR. Re-recognition replaces those edits."))
+			}
+		}
 		.alert(L10n.t("操作未保存", "Could not save"), isPresented: Binding(get: { actionError != nil }, set: { if !$0 { actionError = nil } })) {
 			Button(L10n.t("取消", "Cancel"), role: .cancel) { retryAction = nil }
 			if retryAction != nil { Button(L10n.t("重试", "Retry")) { let action = retryAction; retryAction = nil; action?() } }
@@ -182,7 +188,10 @@ struct ScanPageEditorView: View {
 						Text(current.snippet).font(.caption).foregroundColor(ScanTheme.gold).lineLimit(2)
 					}
 					HStack {
-						Button(L10n.t("OCR 编辑", "Edit OCR")) { editingPage = page }
+						Button(L10n.t("OCR 编辑", "Edit OCR")) {
+							guard hasAccess, let grant else { return }
+							editorPresentation.openOCR(page, of: scan, grant: grant)
+						}
 							.buttonStyle(.borderless).accessibilityIdentifier("pages.ocr.edit.\(Int(page.order) + 1)")
 						Button(L10n.t("重识别", "Rescan")) { requestRescan(page) }
 							.buttonStyle(.borderless).accessibilityIdentifier("pages.rescan.\(Int(page.order) + 1)")
@@ -234,10 +243,12 @@ struct ScanPageEditorView: View {
 	}
 
 	private func authorize() async {
-		guard !isAuthorizing, scenePhase == .active else { return }
+		guard !isAuthorizing, !hasAccess, editorPresentation.isForegroundActive, editorPresentation.item == nil else { return }
+		let recovery = AppState.shared.pendingOCRRecovery(for: scan)
 		isAuthorizing = true; defer { isAuthorizing = false }
 		do { let newGrant = try await accessSession.authorize(scans: [scan], reason: L10n.t("整理扫描页面", "Edit scan pages")); try accessSession.validate(newGrant, scans: [scan]); grant = newGrant }
 		catch {
+			if let recovery { AppState.shared.discardOCRRecovery(recovery) }
 			grant = nil
 			authorizationError = L10n.t("验证已取消或未成功。你可以重试，或返回扫描件。", "Authentication was canceled or did not complete. You can retry or go back to Scans.")
 		}
@@ -291,8 +302,15 @@ struct ScanPageEditorView: View {
 
 	private func restore(_ page: ScanCapture) {
 		guard hasAccess else { return }
-		do { try ScanPageEdits(access: accessSession).restore(page, grant: grant!); undoPage = nil }
-		catch { presentError(error, retry: { self.restore(page) }) }
+		do {
+			try ScanPageEdits(access: accessSession).restore(page, grant: grant!)
+			undoPage = nil
+		} catch ScanPageEditError.undoExpired {
+			undoPage = nil
+			presentError(ScanPageEditError.undoExpired)
+		} catch {
+			presentError(error, retry: { self.restore(page) })
+		}
 	}
 
 	private func makeCopy() {
@@ -319,19 +337,50 @@ struct ScanPageEditorView: View {
 		}
 		showingExport = true
 	}
-	private func requestRescan(_ page: ScanCapture) {
+	private func presentPendingRescanIfNeeded() {
+		let appState = AppState.shared
+		guard hasAccess, let recovery = appState.pendingOCRRecovery(for: scan) else { return }
+		appState.discardOCRRecovery(recovery)
+		guard let page = orderedPages.first(where: { recovery.matches($0, of: scan) }) else {
+			presentError(ScanTaskError.editedPage)
+			return
+		}
+		requestRescan(page, recovery: recovery)
+	}
+
+	private func requestRescan(_ page: ScanCapture, recovery: ScanOCRRecoveryIntent? = nil) {
 		guard hasAccess else { return }
 		rescanPage = page
-		rescanConfirmedRevision = page.contentRevision
-		if page.currentOCRItems.contains(where: { $0.correctedText != nil || $0.isSuppressed }) { showingRescanConfirmation = true }
+		rescanConfirmedRevisions = (page.contentRevision, page.imageRevision)
+		rescanRecovery = recovery
+		if recovery != nil || page.currentOCRItems.contains(where: { $0.correctedText != nil || $0.isSuppressed }) { showingRescanConfirmation = true }
 		else { confirmRescan() }
 	}
 	private func confirmRescan() {
-		guard let page = rescanPage, let confirmedRevision = rescanConfirmedRevision, let grant, hasAccess else { return }
-		let accepted = ocr.enqueueConfirmedReRecognition(capture: page, confirmedContentRevision: confirmedRevision, access: accessSession, grant: grant)
+		defer { clearRescanRequest() }
+		guard let page = rescanPage, let revisions = rescanConfirmedRevisions, let grant, hasAccess else { return }
+		guard page.contentRevision == revisions.content, page.imageRevision == revisions.image else {
+			presentError(ScanPageEditError.stale)
+			return
+		}
+		let store = ScanTaskStore()
+		if let recovery = rescanRecovery {
+			guard recovery.matches(page, of: scan),
+				  let checkpoint = try? store.checkpoint(id: recovery.taskID), recovery.matches(checkpoint) else {
+				presentError(ScanTaskError.editedPage)
+				return
+			}
+		}
+		let accepted = ocr.enqueueConfirmedReRecognition(capture: page, confirmedContentRevision: revisions.content, access: accessSession, grant: grant)
 		if !accepted { presentError(ScanPageEditError.stale) }
-		else if let initialRescanTaskID { try? ScanTaskStore().remove(id: initialRescanTaskID) }
-		rescanPage = nil; rescanConfirmedRevision = nil; showingRescanConfirmation = false
+		else if let recovery = rescanRecovery { try? store.discardOCRRecovery(recovery) }
+	}
+
+	private func clearRescanRequest() {
+		rescanPage = nil
+		rescanConfirmedRevisions = nil
+		rescanRecovery = nil
+		showingRescanConfirmation = false
 	}
 	private func authorizeSource(_ source: Scan) {
 		Task {
@@ -354,9 +403,10 @@ struct ScanPageEditorView: View {
 		}
 	}
 	private func clearProtectedState() {
-		grant = nil; sourceGrants.removeAll(); selectedIDs.removeAll(); editingPage = nil
-		showingExport = false; showingCopyName = false; showingRescanConfirmation = false
-		rescanPage = nil; rescanConfirmedRevision = nil; draggingID = nil
+		grant = nil; sourceGrants.removeAll(); selectedIDs.removeAll()
+		showingExport = false; showingCopyName = false
+		clearRescanRequest()
+		draggingID = nil
 	}
 	private func presentError(_ error: Error) { presentError(error, retry: nil) }
 	private func presentError(_ error: Error, retry: (() -> Void)?) {
@@ -382,29 +432,71 @@ private struct ScanPageDropDelegate: DropDelegate {
 	func performDrop(info: DropInfo) -> Bool { draggingID = nil; return true }
 }
 
-private struct OCRPageEditorSheet: View {
-	@Environment(\.dismiss) private var dismiss
+@MainActor
+final class ScanOCRPageDraft: ObservableObject {
+	let contentRevision: Int32
+	private let pageID: UUID
+	private let pageObjectID: NSManagedObjectID
+	private let parentID: UUID
+	private let parentObjectID: NSManagedObjectID
+	private let parentLocked: Bool
+	private let imageRevision: Int32
+	private let ocrRevision: Int32
+	private let itemObjectIDs: Set<NSManagedObjectID>
+	@Published var texts: [UUID: String] = [:]
+	@Published var suppressed = Set<UUID>()
+	@Published var selectedItemID: UUID?
+
+	init?(page: ScanCapture, scan: Scan) {
+		guard let pageID = page.id, !page.isDeleted, page.deletedAt == nil,
+			  let parentID = scan.id, page.parent?.objectID == scan.objectID else { return nil }
+		self.pageID = pageID
+		pageObjectID = page.objectID
+		self.parentID = parentID
+		parentObjectID = scan.objectID
+		parentLocked = scan.locked
+		contentRevision = page.contentRevision
+		imageRevision = page.imageRevision
+		ocrRevision = page.ocrRevision
+		let items = page.currentOCRItems
+		itemObjectIDs = Set(items.map(\.objectID))
+		for item in items {
+			guard let id = item.id else { continue }
+			texts[id] = item.correctedText ?? item.transcript ?? ""
+			if item.isSuppressed { suppressed.insert(id) }
+		}
+		selectedItemID = items.first?.id
+	}
+
+	func matches(_ page: ScanCapture, of scan: Scan) -> Bool {
+		!page.isDeleted && page.deletedAt == nil && page.id == pageID && page.objectID == pageObjectID
+			&& scan.id == parentID && scan.objectID == parentObjectID && page.parent?.objectID == parentObjectID
+			&& scan.locked == parentLocked && page.contentRevision == contentRevision
+			&& page.imageRevision == imageRevision && page.ocrRevision == ocrRevision
+			&& Set(page.currentOCRItems.map(\.objectID)) == itemObjectIDs
+	}
+}
+
+struct OCRPageEditorSheet: View {
 	@Environment(\.managedObjectContext) private var context
-	@Environment(\.scenePhase) private var scenePhase
 	@ObservedObject var page: ScanCapture
-	let grant: ScanAccessGrant?
-	@ObservedObject var access: ScanAccessSession
+	@ObservedObject var scan: Scan
+	@ObservedObject var draft: ScanOCRPageDraft
+	let grant: ScanAccessGrant
+	@ObservedObject var presentation: ScanEditorPresentation
+	let onClose: () -> Void
+	@ObservedObject private var access = ScanAccessSession.shared
 	#if DEBUG && targetEnvironment(simulator) && !WIDGET
 	@ObservedObject private var revisionRaceGate = ScannerOCRRevisionRaceGate.shared
 	#endif
-	@State private var texts: [UUID: String] = [:]
-	@State private var suppressed = Set<UUID>()
-	@State private var selectedItemID: UUID?
-	@State private var openedItemIDs = Set<UUID>()
-	@State private var openedContentRevision: Int32?
 	@State private var errorText: String?
 
+	private var isAuthorized: Bool {
+		presentation.isForegroundActive && (try? access.validate(grant, scans: [scan])) != nil
+	}
+
 	private var hasCurrentAccess: Bool {
-		guard scenePhase == .active, !page.isDeleted, page.deletedAt == nil,
-		      let grant, let scan = page.parent, let openedContentRevision,
-		      (try? access.validate(grant, scans: [scan])) != nil,
-		      page.contentRevision == openedContentRevision else { return false }
-		return Set(page.currentOCRItems.compactMap(\.id)) == openedItemIDs
+		isAuthorized && draft.matches(page, of: scan)
 	}
 
 	var body: some View {
@@ -413,24 +505,25 @@ private struct OCRPageEditorSheet: View {
 				Group {
 				if hasCurrentAccess {
 				VStack(spacing: 0) {
-					OCRPageCanvas(page: page, selectedItemID: $selectedItemID).frame(height: 190)
+					OCRPageCanvas(page: page, selectedItemID: $draft.selectedItemID).frame(height: 190)
 					List {
 						ForEach(page.currentOCRItems, id: \.objectID) { item in
 							if let id = item.id {
+								let isSelected = draft.selectedItemID == id
 								VStack(alignment: .leading, spacing: 7) {
-									Button { selectedItemID = id } label: {
-										Label(L10n.t("第 \(Int(item.order) + 1) 行 · 点按定位", "Line \(Int(item.order) + 1) · Tap to locate"), systemImage: selectedItemID == id ? "scope" : "text.viewfinder")
-											.font(.caption).foregroundColor(selectedItemID == id ? ScanTheme.gold : ScanTheme.muted)
+									Button { draft.selectedItemID = id } label: {
+										Label(L10n.t("第 \(Int(item.order) + 1) 行 · 点按定位", "Line \(Int(item.order) + 1) · Tap to locate"), systemImage: isSelected ? "scope" : "text.viewfinder")
+											.font(.caption).foregroundColor(isSelected ? ScanTheme.gold : ScanTheme.muted)
 									}.buttonStyle(.borderless)
 									Text(L10n.t("原文：\(item.transcript ?? "")", "Original: \(item.transcript ?? "")"))
 										.font(.caption).foregroundColor(ScanTheme.muted)
 									HStack(alignment: .firstTextBaseline) {
 										Text(L10n.t("修订：", "Edited:" )).font(.caption).foregroundColor(ScanTheme.muted)
-										TextField(L10n.t("修订文字", "Corrected text"), text: Binding(get: { texts[id] ?? "" }, set: { texts[id] = $0 }))
+										TextField(L10n.t("修订文字", "Corrected text"), text: Binding(get: { draft.texts[id] ?? "" }, set: { draft.texts[id] = $0 }))
 											.accessibilityIdentifier("pages.ocr.corrected.\(Int(page.order) + 1).\(id.uuidString.lowercased())")
 									}
-									Toggle(L10n.t("抑制此行", "Hide this line"), isOn: Binding(get: { suppressed.contains(id) }, set: { value in
-										if value { suppressed.insert(id) } else { suppressed.remove(id) }
+									Toggle(L10n.t("抑制此行", "Hide this line"), isOn: Binding(get: { draft.suppressed.contains(id) }, set: { value in
+										if value { draft.suppressed.insert(id) } else { draft.suppressed.remove(id) }
 									}))
 								}
 								.id(id)
@@ -450,7 +543,7 @@ private struct OCRPageEditorSheet: View {
 				}
 				.navigationTitle(L10n.t("OCR 纠错", "Edit OCR"))
 				.toolbar {
-					ToolbarItem(placement: .cancellationAction) { Button(L10n.t("取消", "Cancel")) { dismiss() } }
+					ToolbarItem(placement: .cancellationAction) { Button(L10n.t("取消", "Cancel"), action: onClose) }
 					ToolbarItemGroup(placement: .confirmationAction) {
 						Button(L10n.t("保存", "Save")) { save() }
 							.disabled(!hasCurrentAccess || page.currentOCRItems.isEmpty)
@@ -465,30 +558,17 @@ private struct OCRPageEditorSheet: View {
 					}
 				}
 				.alert(L10n.t("保存失败", "Save failed"), isPresented: Binding(get: { errorText != nil }, set: { if !$0 { errorText = nil } })) { Button("OK", role: .cancel) {} } message: { Text(errorText ?? "") }
-				.onAppear {
-					openedContentRevision = page.contentRevision
-					openedItemIDs = Set(page.currentOCRItems.compactMap(\.id))
-					for item in page.currentOCRItems {
-						guard let id = item.id else { continue }
-						texts[id] = item.correctedText ?? item.transcript ?? ""
-						if item.isSuppressed { suppressed.insert(id) }
-					}
-					selectedItemID = page.currentOCRItems.first?.id
-				}
-				.onChange(of: selectedItemID) { id in if let id { withAnimation { proxy.scrollTo(id, anchor: .center) } } }
-				.onChange(of: page.contentRevision) { revision in
-					if let openedContentRevision, revision != openedContentRevision { invalidateDraft() }
-				}
-				.onChange(of: access.generation) { _ in invalidateDraft() }
-				.onChange(of: scenePhase) { phase in if phase != .active { invalidateDraft() } }
+				.onAppear(perform: closeIfStale)
+				.onChange(of: draft.selectedItemID) { id in if let id { withAnimation { proxy.scrollTo(id, anchor: .center) } } }
+				.onChange(of: hasCurrentAccess) { _ in closeIfStale() }
 				.onReceive(NotificationCenter.default.publisher(for: .NSManagedObjectContextObjectsDidChange, object: context)) { _ in
-					if openedContentRevision != nil && !hasCurrentAccess { invalidateDraft() }
+					closeIfStale()
 				}
 			}
 		}
 		#if DEBUG && targetEnvironment(simulator) && !WIDGET
 		.safeAreaInset(edge: .top, spacing: 0) {
-			if revisionRaceGate.isEnabled && revisionRaceGate.isWaiting {
+			if hasCurrentAccess && revisionRaceGate.isEnabled && revisionRaceGate.isWaiting {
 				VStack(spacing: 6) {
 					Text("真实 OCR 已暂停，当前草稿仍可编辑")
 					Button("继续真实 OCR") { revisionRaceGate.release() }
@@ -505,31 +585,24 @@ private struct OCRPageEditorSheet: View {
 		#endif
 	}
 
-	private func invalidateDraft() {
-		openedContentRevision = nil
-		openedItemIDs.removeAll()
-		texts.removeAll()
-		suppressed.removeAll()
-		selectedItemID = nil
-		dismiss()
+	private func closeIfStale() {
+		if isAuthorized && !draft.matches(page, of: scan) { onClose() }
 	}
 
 	private func copy(preserveLineBreaks: Bool) {
 		guard hasCurrentAccess else { return }
-		UIPasteboard.general.string = ScanTextCopy.text(from: ScanTextCopy.drafts(from: page.currentOCRItems, textOverrides: texts, suppressedIDs: suppressed), preserveLineBreaks: preserveLineBreaks)
+		UIPasteboard.general.string = ScanTextCopy.text(from: ScanTextCopy.drafts(from: page.currentOCRItems, textOverrides: draft.texts, suppressedIDs: draft.suppressed), preserveLineBreaks: preserveLineBreaks)
 	}
 
 	private func save() {
-		guard hasCurrentAccess, let grant, let openedContentRevision else { errorText = L10n.t("页面或访问已变化，请重新打开。", "Page or access changed. Reopen it."); return }
+		guard hasCurrentAccess else { errorText = L10n.t("页面或访问已变化，请重新打开。", "Page or access changed. Reopen it."); return }
 		do {
-			let items = page.currentOCRItems
-			guard Set(items.compactMap(\.id)) == openedItemIDs else { throw ScanPageEditError.stale }
-			let changes = items.compactMap { item -> (item: ScanRecognizedItem, text: String?, suppressed: Bool)? in
-				guard let id = item.id, let text = texts[id] else { return nil }
-				return (item, text == item.transcript ? nil : text, suppressed.contains(id))
+			let changes = page.currentOCRItems.compactMap { item -> (item: ScanRecognizedItem, text: String?, suppressed: Bool)? in
+				guard let id = item.id, let text = draft.texts[id] else { return nil }
+				return (item, text == item.transcript ? nil : text, draft.suppressed.contains(id))
 			}
-			try ScanPageEdits(access: access).correct(changes, on: page, expectedContentRevision: openedContentRevision, grant: grant)
-			dismiss()
+			try ScanPageEdits(access: access).correct(changes, on: page, expectedContentRevision: draft.contentRevision, grant: grant)
+			onClose()
 		} catch { errorText = error.localizedDescription }
 	}
 }

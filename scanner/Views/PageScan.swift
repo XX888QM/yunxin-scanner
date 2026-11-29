@@ -7,6 +7,7 @@ import SwiftUI
 
 struct PageScan: View {
 	@ObservedObject private var navigationManager = NavigationManager.shared
+	@State private var didRequestCamera = false
 	
 	var body: some View {
 		ZStack {
@@ -16,7 +17,7 @@ struct PageScan: View {
 					.font(.system(size: 16))
 					.foregroundColor(ScanTheme.muted)
 				Button {
-					CameraScanViewModel.shared.cancelPresentation()
+					CameraScanViewModel.shared.cancelClassicPresentation()
 				} label: {
 					Text(L10n.t("返回", "Back"))
 						.font(.system(size: 16, weight: .semibold))
@@ -29,10 +30,17 @@ struct PageScan: View {
 			}
 		}
 		.onAppear {
-			CameraScanViewModel.shared.present(.create(AppState.shared.pendingCategory, packageOperation: nil, onSaved: nil, onCancelled: nil))
+			guard !didRequestCamera else { return }
+			requestCamera()
 		}
 		.onChange(of: navigationManager.scanRequestID) { _ in
-			CameraScanViewModel.shared.present(.create(AppState.shared.pendingCategory, packageOperation: nil, onSaved: nil, onCancelled: nil))
+			requestCamera()
 		}
+	}
+
+	private func requestCamera() {
+		guard AppState.shared.viewState == .Page else { return }
+		didRequestCamera = true
+		CameraScanViewModel.shared.present(.create(AppState.shared.pendingCategory, packageOperation: nil, onSaved: nil, onCancelled: nil))
 	}
 }

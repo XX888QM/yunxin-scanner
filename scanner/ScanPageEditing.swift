@@ -10,8 +10,13 @@ enum ScanDetailPageOrdering {
 	}
 }
 
-enum ScanPageEditError: Error {
-	case missingPage, missingScan, overflow, lastPage, invalidInput, stale
+enum ScanPageEditError: LocalizedError {
+	case missingPage, missingScan, overflow, lastPage, invalidInput, stale, undoExpired
+
+	var errorDescription: String? {
+		guard case .undoExpired = self else { return nil }
+		return L10n.t("此页已无法撤销删除。", "This page can no longer be restored.")
+	}
 }
 
 enum ScanPageTransaction {
@@ -150,6 +155,8 @@ final class ScanPageEdits {
 		try transact(activePages + [page]) { context in
 			guard let local = try? context.existingObject(with: page.objectID) as? ScanCapture,
 			      let localScan = try? context.existingObject(with: scan.objectID) as? Scan else { throw ScanPageEditError.missingPage }
+			guard let deletedAt = local.deletedAt, deletedAt >= PersistenceController.trashExpirationCutoff(),
+			      local.imageData != nil else { throw ScanPageEditError.undoExpired }
 			guard Set(localScan.activeCaptures.map(\.objectID)) == activeIDs else { throw ScanPageEditError.stale }
 			local.deletedAt = nil
 			for (index, capture) in localScan.activeCaptures.enumerated() {

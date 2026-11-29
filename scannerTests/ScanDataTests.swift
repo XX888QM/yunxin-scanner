@@ -1641,6 +1641,50 @@ final class ScanDataTests: XCTestCase {
 	}
 
 	@MainActor
+	func testIdentitySpotlightAttributesAndURIsFollowScanCategory() throws {
+		let database = try ScanTestDatabase.makeTemporarySQLite()
+		defer { database.close() }
+		let persistence = database.persistence
+		let description = try XCTUnwrap(persistence.container.persistentStoreDescriptions.first)
+		let indexer = ScanSpotlightDelegate(forStoreWith: description, coordinator: persistence.container.persistentStoreCoordinator)
+		let suiteName = "com.yunxin.scanner.spotlight-identity-\(UUID().uuidString)"
+		let settings = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+		settings.set(false, forKey: "faceIDLockApp")
+		defer { settings.removePersistentDomain(forName: suiteName) }
+		indexer.settings = settings
+
+		let context = persistence.container.viewContext
+		let fixture = ScanTestFixture(context: context)
+		let scan = try fixture.makeScan(pageCount: 1)
+		scan.title = "证件标题测试"
+		let capture = try XCTUnwrap(scan.capturesArray.first)
+		let text = "证件 OCR 测试"
+		try fixture.setLines([(text, .zero)], on: capture)
+		let item = try XCTUnwrap(capture.currentOCRItems.first)
+		let scanURI = scan.objectID.uriRepresentation()
+		let itemURI = item.objectID.uriRepresentation()
+
+		XCTAssertEqual(indexer.attributeSet(for: scan)?.title, scan.title)
+		XCTAssertEqual(indexer.attributeSet(for: item)?.contentDescription, text)
+		XCTAssertEqual(persistence.scanFromUri(scanURI), scan)
+		XCTAssertEqual(persistence.recognizedItemFromUri(itemURI), item)
+
+		scan.scanCategory = .identity
+		try context.save()
+		XCTAssertNil(indexer.attributeSet(for: scan))
+		XCTAssertNil(indexer.attributeSet(for: item))
+		XCTAssertNil(persistence.scanFromUri(scanURI))
+		XCTAssertNil(persistence.recognizedItemFromUri(itemURI))
+		XCTAssertEqual(scan.title, "证件标题测试")
+		XCTAssertEqual(item.effectiveText, text)
+
+		scan.scanCategory = .office
+		try context.save()
+		XCTAssertEqual(indexer.attributeSet(for: scan)?.title, scan.title)
+		XCTAssertEqual(indexer.attributeSet(for: item)?.contentDescription, text)
+	}
+
+	@MainActor
 	func testSpotlightRepairFollowsSavedChangesAutomatically() async throws {
 		let database = try ScanTestDatabase.makeTemporarySQLite()
 		var databaseCanClose = true
@@ -1657,9 +1701,11 @@ final class ScanDataTests: XCTestCase {
 		let correctedToken = "spotlight-auto-new-\(UUID().uuidString)"
 		let trashedPageToken = "spotlight-auto-page-trash-\(UUID().uuidString)"
 		let sentinelToken = "spotlight-auto-sentinel-\(UUID().uuidString)"
+		let targetTitle = "spotlight-auto-target-title-\(UUID().uuidString)"
 		let context = persistence.container.viewContext
 		let fixture = ScanTestFixture(context: context)
 		let scan = try fixture.makeScan(pageCount: 2)
+		scan.title = targetTitle
 		let capture = try XCTUnwrap(scan.capturesArray.first)
 		let secondCapture = try XCTUnwrap(scan.capturesArray.last)
 		let sentinelScan = try fixture.makeScan(pageCount: 1)
@@ -1668,12 +1714,13 @@ final class ScanDataTests: XCTestCase {
 		try fixture.setLines([(trashedPageToken, .zero)], on: secondCapture)
 		try fixture.setLines([(sentinelToken, .zero)], on: sentinelCapture)
 		let target = try XCTUnwrap(capture.currentOCRItems.first(where: { $0.transcript == targetToken }))
+		let scanID = scan.objectID.uriRepresentation().absoluteString
 		let targetID = target.objectID.uriRepresentation().absoluteString
 		let trashedPageItem = try XCTUnwrap(secondCapture.currentOCRItems.first)
 		let trashedPageID = trashedPageItem.objectID.uriRepresentation().absoluteString
 		let sentinel = try XCTUnwrap(sentinelCapture.currentOCRItems.first(where: { $0.transcript == sentinelToken }))
 		let sentinelID = sentinel.objectID.uriRepresentation().absoluteString
-		var cleanupIdentifiers = [targetID, trashedPageID, sentinelID]
+		var cleanupIdentifiers = [scanID, targetID, trashedPageID, sentinelID]
 		let storeUUID = try XCTUnwrap(coordinator.persistentStores.first?.metadata[NSStoreUUIDKey] as? String)
 		let appDomain = "com.yunxin.scanner.search.\(storeUUID)"
 		let appIndex = CSSearchableIndex(name: appDomain)
@@ -1742,6 +1789,53 @@ final class ScanDataTests: XCTestCase {
 		try context.save()
 		let matchingOCRRestored = try await spotlightProbeWaitForPresence(correctedToken, identifier: targetID)
 		XCTAssertTrue(matchingOCRRestored, "Restoring the matching OCR revision must restore the current text")
+
+		// Core Spotlight can replace an item when the same URI is inserted into another index.
+		// Confirm the owned title before replacing its URI with the legacy fixture.
+		let titleIndexed = try await spotlightProbeWaitForPresence(targetTitle, identifier: scanID, matchingTitle: true)
+		XCTAssertTrue(titleIndexed, "The office scan title must be searchable before seeding its legacy item")
+
+		let legacyTitleAttributes = CSSearchableItemAttributeSet(contentType: .text)
+		let legacyTitleToken = "spotlight-auto-identity-legacy-title-\(UUID().uuidString)"
+		let legacyOCRToken = "spotlight-auto-identity-legacy-ocr-\(UUID().uuidString)"
+		legacyTitleAttributes.title = legacyTitleToken
+		legacyAttributes.contentDescription = legacyOCRToken
+		let sharedDomain = indexer.domainIdentifier()
+		try await indexSpotlightItems([
+			CSSearchableItem(uniqueIdentifier: scanID, domainIdentifier: sharedDomain, attributeSet: legacyTitleAttributes),
+			CSSearchableItem(uniqueIdentifier: targetID, domainIdentifier: sharedDomain, attributeSet: legacyAttributes)
+		])
+		let legacyTitleIndexed = try await spotlightProbeWaitForPresence(legacyTitleToken, identifier: scanID, matchingTitle: true)
+		let legacyOCRIndexed = try await spotlightProbeWaitForPresence(legacyOCRToken, identifier: targetID)
+		XCTAssertTrue(legacyTitleIndexed)
+		XCTAssertTrue(legacyOCRIndexed)
+
+		// Updating an unrelated OCR row in the same save provides a positive signal that
+		// the new owned-domain snapshot has already been published.
+		let sentinelAfterIdentityToken = "spotlight-auto-sentinel-updated-\(UUID().uuidString)"
+		scan.scanCategory = .identity
+		sentinel.correctedText = sentinelAfterIdentityToken
+		try context.save()
+		let sentinelUpdated = try await spotlightProbeWaitForPresence(sentinelAfterIdentityToken, identifier: sentinelID)
+		XCTAssertTrue(sentinelUpdated, "Changing a scan category must still rebuild unrelated searchable OCR")
+		for token in [targetTitle, legacyTitleToken] {
+			let isAbsent = try await spotlightProbeWaitForAbsence(token, identifier: scanID, matchingTitle: true)
+			XCTAssertTrue(isAbsent, "An active identity scan's title must be removed from both Spotlight domains")
+		}
+		for token in [correctedToken, legacyOCRToken] {
+			let isAbsent = try await spotlightProbeWaitForAbsence(token, identifier: targetID)
+			XCTAssertTrue(isAbsent, "An active identity scan's OCR must be removed from both Spotlight domains")
+		}
+		let identityDomain = try await spotlightProbeEnumerateDomain(appDomain, protectionClasses: [.complete, .completeUnlessOpen, .completeUntilFirstUserAuthentication])
+		XCTAssertFalse(identityDomain.items.contains { [scanID, targetID, trashedPageID].contains($0.identifier) })
+
+		scan.scanCategory = .office
+		sentinel.correctedText = nil
+		try context.save()
+		let titleRestored = try await spotlightProbeWaitForPresence(targetTitle, identifier: scanID, matchingTitle: true)
+		let ocrRestored = try await spotlightProbeWaitForPresence(correctedToken, identifier: targetID)
+		XCTAssertTrue(titleRestored)
+		XCTAssertTrue(ocrRestored)
 
 		scan.deletedAt = Date()
 		try context.save()
@@ -1832,11 +1926,11 @@ final class ScanDataTests: XCTestCase {
 	}
 
 	@MainActor
-	private func spotlightProbeWaitForAbsence(_ token: String, identifier: String, timeout: TimeInterval = 8) async throws -> Bool {
+	private func spotlightProbeWaitForAbsence(_ token: String, identifier: String, timeout: TimeInterval = 8, matchingTitle: Bool = false) async throws -> Bool {
 		let deadline = ProcessInfo.processInfo.systemUptime + timeout
 		var values: [String] = []
 		repeat {
-			values = try await spotlightProbeQuery(token)
+			values = try await spotlightProbeQuery(token, matchingTitle: matchingTitle)
 			if !values.contains(where: { $0.contains("id=\(identifier);") }) { return true }
 			try await Task.sleep(nanoseconds: 200_000_000)
 		} while ProcessInfo.processInfo.systemUptime < deadline
@@ -1844,11 +1938,11 @@ final class ScanDataTests: XCTestCase {
 	}
 
 	@MainActor
-	private func spotlightProbeWaitForPresence(_ token: String, identifier: String, timeout: TimeInterval = 8) async throws -> Bool {
+	private func spotlightProbeWaitForPresence(_ token: String, identifier: String, timeout: TimeInterval = 8, matchingTitle: Bool = false) async throws -> Bool {
 		let deadline = ProcessInfo.processInfo.systemUptime + timeout
 		var values: [String] = []
 		repeat {
-			values = try await spotlightProbeQuery(token)
+			values = try await spotlightProbeQuery(token, matchingTitle: matchingTitle)
 			if values.contains(where: { $0.contains("id=\(identifier);") }) { return true }
 			try await Task.sleep(nanoseconds: 200_000_000)
 		} while ProcessInfo.processInfo.systemUptime < deadline
@@ -2269,11 +2363,12 @@ final class ScanDataTests: XCTestCase {
 	}
 
 	@MainActor
-	private func spotlightProbeQuery(_ token: String) async throws -> [String] {
+	private func spotlightProbeQuery(_ token: String, matchingTitle: Bool = false) async throws -> [String] {
 		try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<[String], Error>) in
 			let queryContext = CSSearchQueryContext()
 			queryContext.fetchAttributes = ["kMDItemTitle", "kMDItemDescription"]
-			let predicate = "kMDItemDescription == \"*\(token)*\""
+			let field = matchingTitle ? "kMDItemTitle" : "kMDItemDescription"
+			let predicate = "\(field) == \"*\(token)*\""
 			let query = CSSearchQuery(queryString: predicate, queryContext: queryContext)
 			var values: [String] = []
 			var finished = false

@@ -33,8 +33,9 @@ struct HomeView: View {
 	@State private var photoItems: [PhotosPickerItem] = []
 	@State private var showPhotoPicker = false
 	@State private var showFileImporter = false
-	@State private var pendingDelete: Scan?
-	@State private var undoScan: Scan?
+	@State private var pendingDelete: ScanTrashRequest?
+	@State private var trashAction: ScanTrashRequest?
+	@State private var undoRequest: ScanTrashRequest?
 	@State private var isImporting = false
 	@State private var showingLibraryTools = false
 	@State private var selectedFolderID: UUID?
@@ -54,7 +55,10 @@ struct HomeView: View {
 	@State private var taskStore = ScanTaskStore()
 	@State private var importTaskHandle: Task<Void, Never>?
 	@State private var pendingImportTasks: [ScanTaskCheckpoint] = []
+	@State private var quarantinedTaskIDs: Set<UUID> = []
+	@State private var quarantineToDiscard: Set<UUID>?
 	@State private var selectedPendingImportTaskID: UUID?
+	@State private var exportTaskToDiscard: ScanTaskCheckpoint?
 	@State private var importProgressHandled = 0
 	@State private var importProgressTotal: Int?
 	@State private var importProgressLabel = ""
@@ -130,17 +134,16 @@ struct HomeView: View {
 			
 			VStack {
 				Spacer()
-				if let undoScan {
+				if let undoRequest {
 					HStack {
 						Text(L10n.t("已移到最近删除", "Moved to Recently Deleted"))
 							.font(.system(size: 14, weight: .medium))
 							.foregroundColor(ScanTheme.ink)
 						Spacer()
 						Button(L10n.t("撤销", "Undo")) {
-							undoScan.restoreFromTrash()
-							ScanSave.context(viewContext)
-							self.undoScan = nil
+							trashAction = undoRequest
 						}
+						.disabled(trashAction != nil)
 						.font(.system(size: 14, weight: .semibold))
 						.foregroundColor(ScanTheme.ink)
 					}
@@ -247,20 +250,17 @@ struct HomeView: View {
 		.confirmationDialog(
 			L10n.t("移到最近删除？", "Move to Recently Deleted?"),
 			isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }),
-			titleVisibility: .visible
-		) {
+			titleVisibility: .visible,
+			presenting: pendingDelete
+		) { request in
 			Button(L10n.t("删除", "Delete"), role: .destructive) {
-				if let scan = pendingDelete {
-					scan.moveToTrash()
-					ScanSave.context(viewContext)
-					undoScan = scan
-				}
+				trashAction = request
 				pendingDelete = nil
 			}
 			Button(L10n.t("取消", "Cancel"), role: .cancel) {
 				pendingDelete = nil
 			}
-		} message: {
+		} message: { _ in
 			Text(L10n.t("30 天内可在设置里找回。", "You can restore it from Settings within 30 days."))
 		}
 		.confirmationDialog(
@@ -286,16 +286,27 @@ struct HomeView: View {
 		}
 		.ios16toolbarBackground(ScanTheme.canvas)
 		.ignoresSafeArea(edges: .bottom)
-		.onChange(of: undoScan?.objectID) { id in
+		.onChange(of: undoRequest?.id) { id in
 			guard let id else { return }
 			DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
-				if undoScan?.objectID == id {
-					undoScan = nil
+				if undoRequest?.id == id {
+					undoRequest = nil
 				}
 			}
 		}
+		.task(id: trashAction?.id) { [trashAction] in
+			guard let trashAction, self.trashAction?.id == trashAction.id else { return }
+			defer {
+				if self.trashAction?.id == trashAction.id { self.trashAction = nil }
+			}
+			guard await accessSession.performTrash(trashAction, in: viewContext) else { return }
+			if trashAction.action == .moveToTrash {
+				undoRequest = ScanTrashRequest(.restore, scan: trashAction.scan)
+			} else if undoRequest?.id == trashAction.id {
+				undoRequest = nil
+			}
+		}
 		.onChange(of: scenePhase) { phase in
-			accessSession.sceneDidChange(phase)
 			if phase == .background { importTaskHandle?.cancel() }
 		}
 		.task {
@@ -305,6 +316,9 @@ struct HomeView: View {
 		}
 		.onReceive(NotificationCenter.default.publisher(for: .scanTaskDidChange)) { _ in
 			Task { await refreshPendingImports() }
+		}
+		.onReceive(NotificationCenter.default.publisher(for: .scanTaskDidQuarantineCorruptCheckpoint)) { notification in
+			if notification.object as? URL == taskStore.rootURL { refreshQuarantinedTasks() }
 		}
 		.onChange(of: accessSession.generation) { _ in
 			accessGrants.removeAll()
@@ -345,6 +359,36 @@ struct HomeView: View {
 	@ViewBuilder
 	private var otherTaskRecoveryCards: some View {
 		VStack(spacing: 12) {
+			if !quarantinedTaskIDs.isEmpty {
+				VStack(alignment: .leading, spacing: 10) {
+					Text(L10n.t("有损坏任务已隔离。可以清理它们的暂存文件来释放空间。", "Damaged tasks were quarantined. Clear their staged files to free up space."))
+						.font(.system(size: 14))
+						.foregroundColor(ScanTheme.ink)
+						.frame(maxWidth: .infinity, alignment: .leading)
+						.accessibilityIdentifier("library.task.quarantine.notice")
+					Button(L10n.t("清理暂存…", "Clear staged files…"), role: .destructive) {
+						quarantineToDiscard = quarantinedTaskIDs
+					}
+					.buttonStyle(.bordered)
+					.accessibilityIdentifier("library.task.quarantine.discard")
+				}
+				.padding(16)
+				.background(ScanTheme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+				.confirmationDialog(
+					L10n.t("清理隔离任务的暂存文件？", "Clear quarantined task files?"),
+					isPresented: Binding(get: { quarantineToDiscard != nil }, set: { if !$0 { quarantineToDiscard = nil } }),
+					titleVisibility: .visible, presenting: quarantineToDiscard
+				) { ids in
+					Button(L10n.t("清理暂存", "Clear staged files"), role: .destructive) {
+						discardQuarantinedTasks(ids)
+					}
+					.accessibilityIdentifier("library.task.quarantine.discard.confirm")
+					Button(L10n.t("取消", "Cancel"), role: .cancel) { quarantineToDiscard = nil }
+						.accessibilityIdentifier("library.task.quarantine.discard.cancel")
+				} message: { _ in
+					Text(L10n.t("此操作会永久删除隔离任务的暂存文件，包括只存于任务中的未入库扫描页。", "This permanently deletes quarantined files, including captured pages that were staged but never saved to the library."))
+				}
+			}
 			if let pendingOCR = pendingImportTasks.first(where: { $0.kind == .ocr && $0.state != .running }),
 				!isImporting, let scanID = pendingOCR.destinationScanID,
 				let scan = scans.first(where: { $0.id == scanID }) {
@@ -356,10 +400,12 @@ struct HomeView: View {
 					Text(L10n.t("已完成 \(pendingOCR.completedPageIDs.count)/\(pendingOCR.orderedPageReferences.count) 页", "Completed \(pendingOCR.completedPageIDs.count)/\(pendingOCR.orderedPageReferences.count) pages"))
 						.font(.system(size: 13)).foregroundColor(ScanTheme.muted).accessibilityIdentifier("library.task.ocr.status")
 					Button(pendingOCR.requiresFreshOCRConfirmation == true ? L10n.t("打开后重新确认", "Open and confirm again") : L10n.t("继续识别", "Continue recognition")) {
-						if pendingOCR.requiresFreshOCRConfirmation == true, let pageID = pendingOCR.orderedPageReferences.first?.pageID {
-							appState.pendingOCRConfirmationPageID = pageID
-							appState.pendingOCRConfirmationTaskID = pendingOCR.id
-							appState.openScan = scan
+						if pendingOCR.requiresFreshOCRConfirmation == true {
+							guard let intent = ScanOCRRecoveryIntent(scan: scan, checkpoint: pendingOCR) else {
+								appState.presentError(.taskRecoveryFailed(ScanTaskError.invalidCheckpoint.localizedDescription))
+								return
+							}
+							appState.openOCRRecovery(intent, scan: scan)
 						} else { Task { await resumeOCR(pendingOCR, scan: scan) } }
 					}
 						.buttonStyle(.borderedProminent).tint(ScanTheme.cta)
@@ -369,24 +415,50 @@ struct HomeView: View {
 				.background(ScanTheme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
 				.overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(ScanTheme.line, lineWidth: 1))
 			}
-			if let pendingExport = pendingImportTasks.first(where: { $0.kind == .export && $0.state != .running }),
-				!isImporting, let scanID = pendingExport.destinationScanID,
-				let scan = scans.first(where: { $0.id == scanID }) {
+			if !isImporting, let pendingExport = pendingImportTasks.first(where: { $0.kind == .export && $0.state != .running }) {
+				let scan = pendingExport.destinationScanID.flatMap { id in scans.first(where: { $0.id == id }) }
+				let recoveryProblem = exportRecoveryProblem(pendingExport, scan: scan)
 				VStack(alignment: .leading, spacing: 10) {
-					Text(L10n.t("有待继续的普通导出", "An ordinary export is waiting to continue"))
+					Text(recoveryProblem == nil
+						? L10n.t("有待继续的普通导出", "An ordinary export is waiting to continue")
+						: L10n.t("普通导出无法继续", "Ordinary export cannot continue"))
 						.font(.system(size: 15, weight: .semibold))
-					Text(L10n.t("导出参数已保留；隐私确认和访问授权不会恢复。", "Export parameters were saved; privacy confirmations and access grants are not restored."))
+					Text(recoveryProblem ?? L10n.t("已保留导出参数，继续时需要重新验证访问和隐私确认。", "Export settings were saved. Access and privacy confirmations will be checked again when you continue."))
 						.font(.system(size: 13)).foregroundColor(ScanTheme.muted)
-					Button(L10n.t("继续导出", "Continue export")) {
-						appState.pendingExportTask = pendingExport
-						appState.openScan = scan
+					HStack(spacing: 8) {
+						if let scan, recoveryProblem == nil {
+							Button(L10n.t("继续导出", "Continue export")) {
+								if let problem = exportRecoveryProblem(pendingExport, scan: scan) {
+									appState.presentError(.taskRecoveryFailed(problem))
+									return
+								}
+								appState.pendingExportTask = pendingExport
+								appState.openScan = scan
+							}
+							.buttonStyle(.borderedProminent).tint(ScanTheme.cta)
+							.accessibilityIdentifier("library.task.export.resume")
+						}
+						Button(L10n.t("放弃导出…", "Discard export…"), role: .destructive) {
+							exportTaskToDiscard = pendingExport
+						}
+						.buttonStyle(.bordered)
+						.accessibilityIdentifier("library.task.export.discard")
 					}
-					.buttonStyle(.borderedProminent).tint(ScanTheme.cta)
-					.accessibilityIdentifier("library.task.export.resume")
 				}
 				.padding(16).frame(maxWidth: .infinity, alignment: .leading)
 				.background(ScanTheme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
 				.overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(ScanTheme.line, lineWidth: 1))
+				.confirmationDialog(
+					L10n.t("放弃这次导出任务？", "Discard this export task?"),
+					isPresented: Binding(get: { exportTaskToDiscard != nil }, set: { if !$0 { exportTaskToDiscard = nil } }),
+					titleVisibility: .visible, presenting: exportTaskToDiscard
+				) { task in
+					Button(L10n.t("放弃导出", "Discard export"), role: .destructive) { discardExport(task) }
+						.accessibilityIdentifier("library.task.export.discard.confirm")
+					Button(L10n.t("取消", "Cancel"), role: .cancel) { exportTaskToDiscard = nil }
+				} message: { _ in
+					Text(L10n.t("只清除本次保留的导出参数，原扫描件会保留。", "This clears the saved export settings. The original scan stays in the library."))
+				}
 			}
 		}
 	}
@@ -593,10 +665,11 @@ struct HomeView: View {
 									Label(scan.pinned ? L10n.t("取消置顶", "Unpin") : L10n.t("置顶", "Pin"), systemImage: scan.pinned ? "pin.slash" : "pin")
 								}
 								Button(role: .destructive) {
-									pendingDelete = scan
+									pendingDelete = ScanTrashRequest(.moveToTrash, scan: scan)
 								} label: {
 									Label(L10n.t("删除", "Delete"), systemImage: "trash")
 								}
+								.disabled(trashAction != nil)
 								}
 							}
 						}
@@ -1148,7 +1221,33 @@ struct HomeView: View {
 		await refreshPendingImports()
 	}
 
+	private func exportRecoveryProblem(_ task: ScanTaskCheckpoint, scan: Scan?) -> String? {
+		guard let scan, !scan.isDeleted, scan.deletedAt == nil else {
+			return L10n.t("原扫描件暂不可用，可以放弃本次导出任务。", "The original scan is unavailable. You can discard this export task.")
+		}
+		guard scan.scanCategory != .identity else {
+			return L10n.t("原扫描件已改为证件，请从扫描件详情发起证件导出。", "The scan is now an identity document. Start a new identity export from its details.")
+		}
+		let revisions = Dictionary(scan.capturesArray.compactMap { page in page.id.map { ($0, page.contentRevision) } }, uniquingKeysWith: { first, _ in first })
+		guard (try? taskStore.validateExportResume(task, liveContentRevisions: revisions)) != nil else {
+			return L10n.t("原扫描页已变化或缺失，请从扫描件详情重新导出。", "An original page changed or is missing. Start a new export from the scan details.")
+		}
+		return nil
+	}
+
+	private func discardExport(_ task: ScanTaskCheckpoint) {
+		exportTaskToDiscard = nil
+		do {
+			try taskStore.remove(id: task.id)
+			if appState.pendingExportTask?.id == task.id { appState.pendingExportTask = nil }
+			pendingImportTasks.removeAll { $0.id == task.id }
+		} catch {
+			appState.presentError(.taskRecoveryFailed(L10n.t("没能放弃导出任务，请稍后重试。", "The export task could not be discarded. Try again later.")))
+		}
+	}
+
 	private func refreshPendingImports() async {
+		defer { refreshQuarantinedTasks() }
 		do {
 			pendingImportTasks = try taskStore.loadPending()
 			let imports = pendingImportChoices
@@ -1161,6 +1260,16 @@ struct HomeView: View {
 			selectedPendingImportTaskID = nil
 			appState.presentError(.taskRecoveryFailed(error.localizedDescription))
 		}
+	}
+
+	private func refreshQuarantinedTasks() {
+		quarantinedTaskIDs = (try? taskStore.quarantinedTaskIDs()) ?? []
+	}
+
+	private func discardQuarantinedTasks(_ ids: Set<UUID>) {
+		defer { refreshQuarantinedTasks() }
+		do { try taskStore.discardQuarantinedTasks(ids) }
+		catch { appState.presentError(.taskRecoveryFailed(error.localizedDescription)) }
 	}
 
 	private func findScan(_ id: UUID) throws -> Scan? {
