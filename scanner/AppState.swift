@@ -13,7 +13,7 @@ import SwiftUI
 import UIKit
 
 enum AppBrand {
-	static let displayName = "云鑫全能扫描"
+	static var displayName: String { L10n.t("云鑫全能扫描", "Yunxin Scanner") }
 	static let supportEmail = "yunxin@yunxinzc.com"
 	static let urlScheme = "yunxinscanner"
 	static let scanDeepLink = URL(string: "yunxinscanner://scan/classic")!
@@ -23,13 +23,13 @@ enum AppBrand {
 		components.scheme = "mailto"
 		components.path = supportEmail
 		components.queryItems = [
-			URLQueryItem(name: "subject", value: "\(displayName) 使用帮助"),
-			URLQueryItem(name: "body", value: "\n\n\n----------\n请在此分割线上方写下你的问题。")
+			URLQueryItem(name: "subject", value: L10n.t("\(displayName) 使用帮助", "\(displayName) Help")),
+			URLQueryItem(name: "body", value: L10n.t("\n\n\n----------\n请在此分割线上方写下你的问题。", "\n\n\n----------\nPlease write your question above this line."))
 		]
 		return components.url ?? URL(string: "mailto:\(supportEmail)")!
 	}
 	
-	static let legalEffectiveDate = "2026年8月16日"
+	static var legalEffectiveDate: String { L10n.t("2026年8月16日", "August 16, 2026") }
 	
 	static var versionText: String {
 		let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
@@ -55,7 +55,7 @@ enum AppLanguage: String, CaseIterable, Identifiable {
 
 #if DEBUG && targetEnvironment(simulator) && !WIDGET
 enum ScannerUITestFixture: String {
-	case empty, export, exportVariants, exportCancellation, pages, identity, search, packages, receipts, taskRecovery, corruptTaskRecovery, cameraBusy, ocrRecovery, ocrRevisionRace, ocrCancellation, quality, libraryTools, bulkArchive
+	case empty, export, exportVariants, exportCancellation, pages, identity, search, packages, packagePhotos, receipts, taskRecovery, corruptTaskRecovery, cameraBusy, ocrRecovery, ocrRevisionRace, ocrCancellation, quality, libraryTools, bulkArchive, appLock
 }
 
 final class ScannerOCRRevisionRaceGate: ObservableObject {
@@ -91,6 +91,25 @@ final class ScannerOCRRevisionRaceGate: ObservableObject {
 		released = true
 		condition.signal()
 		condition.unlock()
+	}
+}
+
+enum ScannerUITestHold {
+	static func isActive(_ fixture: ScannerUITestFixture, in configuration: ScannerUITestLaunch.Configuration = ScannerUITestLaunch.configuration) -> Bool {
+		if case .test(let run) = configuration { return run.fixture == fixture }
+		return false
+	}
+
+	static func untilCancelled(_ fixture: ScannerUITestFixture, in configuration: ScannerUITestLaunch.Configuration = ScannerUITestLaunch.configuration, timeout: TimeInterval = 300) async throws {
+		guard isActive(fixture, in: configuration) else { return }
+		let deadline = Date().addingTimeInterval(timeout)
+		while Date() < deadline { try await Task.sleep(nanoseconds: 50_000_000) }
+	}
+
+	static func whileCurrent(_ fixture: ScannerUITestFixture, in configuration: ScannerUITestLaunch.Configuration = ScannerUITestLaunch.configuration, timeout: TimeInterval = 300, _ isCurrent: () -> Bool) {
+		guard isActive(fixture, in: configuration) else { return }
+		let deadline = Date().addingTimeInterval(timeout)
+		while isCurrent(), Date() < deadline { Thread.sleep(forTimeInterval: 0.05) }
 	}
 }
 
@@ -223,11 +242,26 @@ final class SettingsStore: ObservableObject {
 			return Locale.preferredLanguages.first?.hasPrefix("zh") ?? true
 		}
 	}
+	
+	var locale: Locale {
+		switch language {
+		case .system:
+			return .current
+		case .zhHans:
+			return Locale(identifier: "zh_Hans_CN")
+		case .en:
+			return Locale(identifier: "en_US")
+		}
+	}
 }
 
 enum L10n {
 	static func t(_ zh: String, _ en: String) -> String {
 		SettingsStore.shared.usesChinese ? zh : en
+	}
+
+	static func count(_ value: Int, _ noun: String) -> String {
+		value == 1 ? "1 \(noun)" : "\(value) \(noun)s"
 	}
 }
 

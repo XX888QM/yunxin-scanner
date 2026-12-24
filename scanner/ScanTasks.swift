@@ -175,7 +175,7 @@ struct ScanOCRRecoveryIntent {
 }
 
 enum ScanTaskError: LocalizedError {
-	case invalidCheckpoint, invalidPath, missingSource, changedSource, unsupportedSource, sourceTooLarge, tooManySources, taskStorageLimit, rootStorageLimit, insufficientDiskSpace, missingDestination, destinationRecoveryUncertain, editedPage, duplicatePage, notDurableStore, acquisitionIncomplete
+	case invalidCheckpoint, invalidPath, missingSource, changedSource, unsupportedSource, lockedPDF, sourceTooLarge, tooManySources, taskStorageLimit, rootStorageLimit, insufficientDiskSpace, missingDestination, destinationRecoveryUncertain, editedPage, duplicatePage, notDurableStore, acquisitionIncomplete
 
 	var isStorageLimit: Bool {
 		switch self {
@@ -198,6 +198,7 @@ enum ScanTaskError: LocalizedError {
 		case .missingSource: return L10n.t("任务来源文件缺失，请重新选择。", "A task source is missing. Select it again to continue.")
 		case .changedSource: return L10n.t("任务来源内容已变化，请重新选择相同文件后再继续。", "The task source has changed. Select the same original file to continue.")
 		case .unsupportedSource: return L10n.t("无法读取该任务来源。", "This task source could not be read.")
+		case .lockedPDF: return L10n.t("这份 PDF 有密码保护，无法导入。请先去掉密码，再重新导入。", "This PDF is password-protected and can’t be imported. Remove the password, then import it again.")
 		case .sourceTooLarge: return L10n.t("单个来源不能超过 128 MB，请先压缩或拆分文件。", "Each source must be at most 128 MB. Compress or split the file first.")
 		case .tooManySources: return L10n.t("一次最多导入 100 个来源；请分批选择。", "Select at most 100 sources per import.")
 		case .taskStorageLimit: return L10n.t("此导入暂存最多 512 MiB；已有来源和扫描页已保留，请分批继续。", "One import can stage at most 512 MiB. Existing sources and saved pages were kept; continue in smaller batches.")
@@ -267,6 +268,7 @@ final class ScanTaskStore: @unchecked Sendable {
 	private static let storageLock = NSRecursiveLock()
 	private static let quarantinePrefix = ".corrupt-"
 	private var lock: NSRecursiveLock { Self.storageLock }
+	private static var liveTaskIDs = Set<UUID>()
 	static let maximumSourceBytes = 128 * 1024 * 1024
 	#if DEBUG
 	var beforeSaveForTesting: (() throws -> Void)?
@@ -338,6 +340,18 @@ final class ScanTaskStore: @unchecked Sendable {
 		}
 	}
 
+	static func setLive(_ ids: Set<UUID>, _ live: Bool) {
+		guard !ids.isEmpty else { return }
+		storageLock.withLock {
+			if live { liveTaskIDs.formUnion(ids) } else { liveTaskIDs.subtract(ids) }
+		}
+		NotificationCenter.default.post(name: .scanTaskDidChange, object: nil)
+	}
+
+	static func isLive(_ id: UUID) -> Bool {
+		storageLock.withLock { liveTaskIDs.contains(id) }
+	}
+
 	func loadPending() throws -> [ScanTaskCheckpoint] {
 		try lock.withLock {
 			try ensureRoot()
@@ -349,7 +363,7 @@ final class ScanTaskStore: @unchecked Sendable {
 				}
 				// Older builds marked completion before associating the package item.
 				// Keep those sources so a resume can finish that last operation.
-				if checkpoint.state == .running || checkpoint.state == .completed {
+				if (checkpoint.state == .running && !Self.liveTaskIDs.contains(checkpoint.id)) || checkpoint.state == .completed {
 					checkpoint.state = .paused
 					try save(checkpoint)
 				}
@@ -369,7 +383,7 @@ final class ScanTaskStore: @unchecked Sendable {
 				guard name.hasPrefix(Self.quarantinePrefix) else { return nil }
 				let identifier = String(name.dropFirst(Self.quarantinePrefix.count))
 				guard let id = UUID(uuidString: identifier), id.uuidString == identifier,
-					try isOwnedDirectoryPresent(directory) else { return nil }
+					try isOwnedDirectoryPresent(directory), (try? directoryByteCount(directory)) != nil else { return nil }
 				return id
 			}
 			return Set(ids)
@@ -614,14 +628,15 @@ final class ScanTaskStore: @unchecked Sendable {
 			let name = directory.lastPathComponent
 			let isQuarantined = name.hasPrefix(Self.quarantinePrefix)
 			let identifier = isQuarantined ? String(name.dropFirst(Self.quarantinePrefix.count)) : name
-			guard let id = UUID(uuidString: identifier), id.uuidString == identifier,
-				try isOwnedDirectoryPresent(directory) else { throw ScanTaskError.invalidPath }
+			guard let id = UUID(uuidString: identifier), id.uuidString == identifier else { continue }
+			do { guard try isOwnedDirectoryPresent(directory) else { continue } }
+			catch ScanTaskError.invalidPath { continue }
 
 			var checkpointError: ScanTaskError?
+			var checkpoint: ScanTaskCheckpoint?
 			if !isQuarantined {
 				do {
-					let checkpoint = try readCheckpoint(in: directory, taskID: id)
-					if includeCheckpoints { checkpoints.append(checkpoint) }
+					checkpoint = try readCheckpoint(in: directory, taskID: id)
 				} catch let error as ScanTaskError where error == .invalidCheckpoint || error == .invalidPath {
 					checkpointError = error
 				}
@@ -631,13 +646,19 @@ final class ScanTaskStore: @unchecked Sendable {
 			do {
 				currentBytes = try directoryByteCount(directory)
 			} catch ScanTaskError.invalidPath {
-				// Report the original checkpoint problem when an unsafe directory cannot be isolated.
-				throw checkpointError ?? ScanTaskError.invalidPath
+				if isQuarantined { continue }
+				do { try quarantine(directory, taskID: id) }
+				catch {
+					// Report the original checkpoint problem when an unsafe directory cannot be isolated.
+					throw checkpointError ?? ScanTaskError.invalidPath
+				}
+				continue
 			}
 			if checkpointError != nil {
 				try quarantine(directory, taskID: id)
 			} else if !isQuarantined {
 				taskBytes[id] = currentBytes
+				if includeCheckpoints, let checkpoint { checkpoints.append(checkpoint) }
 			}
 			totalBytes = try Self.adding(totalBytes, currentBytes, error: .rootStorageLimit)
 		}
@@ -1030,7 +1051,11 @@ extension ScanImport {
 	) async throws -> ScanTaskRunResult {
 		guard !runningTaskIDs.contains(id) else { throw CancellationError() }
 		runningTaskIDs.insert(id)
-		defer { runningTaskIDs.remove(id) }
+		ScanTaskStore.setLive([id], true)
+		defer {
+			runningTaskIDs.remove(id)
+			ScanTaskStore.setLive([id], false)
+		}
 		guard PersistenceController.canDurablySave(context) else { throw ScanTaskError.notDurableStore }
 		var checkpoint = try store.checkpoint(id: id)
 		guard checkpoint.kind == .importFiles,
@@ -1067,6 +1092,7 @@ extension ScanImport {
 		var skippedOverLimit = 0
 		var totalCount = 0
 		var droppedSourceIndices = Set(checkpoint.skippedSourceIndices ?? [])
+		var lockedSources = 0
 		for source in checkpoint.sources {
 			if droppedSourceIndices.contains(source.selectionIndex) {
 				totalCount += 1
@@ -1079,6 +1105,7 @@ extension ScanImport {
 				guard pageCount > 0 else { throw ScanTaskError.unsupportedSource }
 			} catch is CancellationError { throw CancellationError() }
 			catch {
+				if case ScanTaskError.lockedPDF = error { lockedSources += 1 }
 				try store.update(id) { task in
 					var skipped = Set(task.skippedSourceIndices ?? [])
 					skipped.insert(source.selectionIndex)
@@ -1188,7 +1215,13 @@ extension ScanImport {
 				}
 			}
 		}
-		guard importedCount > 0 else { throw ScanTaskError.unsupportedSource }
+		guard importedCount > 0 else {
+			guard lockedSources > 0 else { throw ScanTaskError.unsupportedSource }
+			if lockedSources == checkpoint.sources.count, checkpoint.orderedPageReferences.isEmpty, !checkpoint.firstPageCommitInFlight {
+				try? store.remove(id: id)
+			}
+			throw ScanTaskError.lockedPDF
+		}
 		var associationSucceeded: Bool?
 		if let packageItemID = checkpoint.packageItemID {
 			guard let targetScan = try findScan(destinationScanID, in: context) else { throw ScanTaskError.missingDestination }
@@ -1333,7 +1366,9 @@ extension ScanImport {
 	private static func detachedPageCount(at url: URL, source: ScanImportSource) async throws -> Int {
 		if let pageCount = source.pageCount { return pageCount }
 		let task = Task.detached(priority: .utility) { () throws -> Int in
-			let count = isPDF(url) ? PDFDocument(url: url)?.pageCount ?? 0 : (boundedImageSource(at: url) == nil ? 0 : 1)
+			let document = isPDF(url) ? PDFDocument(url: url) : nil
+			if document?.isLocked == true { throw ScanTaskError.lockedPDF }
+			let count = isPDF(url) ? document?.pageCount ?? 0 : (boundedImageSource(at: url) == nil ? 0 : 1)
 			guard count > 0 else { throw ScanTaskError.unsupportedSource }
 			return count
 		}
@@ -1362,7 +1397,7 @@ extension ScanImport {
 		autoreleasepool {
 			let image: UIImage?
 			if isPDF(sourceURL) {
-				guard let document = PDFDocument(url: sourceURL), let page = document.page(at: index) else { return nil }
+				guard let document = PDFDocument(url: sourceURL), !document.isLocked, let page = document.page(at: index) else { return nil }
 				image = ScanImport.image(from: page)
 			} else {
 				guard index == 0, let source = boundedImageSource(at: sourceURL),

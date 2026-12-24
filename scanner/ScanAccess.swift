@@ -1,9 +1,16 @@
 import CoreData
 import SwiftUI
 
-enum ScanAccessError: Error {
+enum ScanAccessError: LocalizedError {
 	case denied
 	case authenticationInProgress
+
+	var errorDescription: String? {
+		switch self {
+		case .denied: return L10n.t("没有通过验证，或扫描件已经变化，这次没有改动资料库。", "Authentication didn’t pass or the scan changed, so the library was not modified.")
+		case .authenticationInProgress: return L10n.t("正在进行验证，请先完成当前验证。", "Authentication is already in progress. Finish it first.")
+		}
+	}
 }
 
 @MainActor
@@ -168,6 +175,11 @@ final class ScanAccessSession: ObservableObject {
 		)
 	}
 
+	func renew(_ grant: ScanAccessGrant, scans: [Scan], reason: String) async throws -> ScanAccessGrant {
+		if (try? validate(grant, scans: scans)) != nil { return grant }
+		return try await authorize(scans: scans, reason: reason)
+	}
+
 	func authorizeTrash(_ request: ScanTrashRequest, using detailGrant: ScanAccessGrant? = nil) async throws -> ScanTrashGrant {
 		try Task.checkCancellation()
 		guard isForegroundAllowed, request.matches(request.scan) else { throw ScanAccessError.denied }
@@ -233,6 +245,20 @@ final class ScanAccessSession: ObservableObject {
 		if SettingsStore.shared.faceIDLockApp {
 			AppState.shared.libraryUnlocked = true
 		}
+		ocrQueue.continueInterrupted(access: self)
+	}
+
+	func reauthenticate(reason: String) async throws {
+		guard isForegroundAllowed else { throw ScanAccessError.denied }
+		try await authenticateRequest(reason, automatic: false, generation: generation)
+	}
+
+	func toggle(_ flag: ReferenceWritableKeyPath<Scan, Bool>, of scan: Scan, reason: String) async throws {
+		if scan.locked {
+			let grant = try await authorize(scans: [scan], reason: reason)
+			try validate(grant, scans: [scan])
+		}
+		scan[keyPath: flag].toggle()
 	}
 
 	private func authenticateRequest(_ reason: String, automatic: Bool, generation requestGeneration: Int) async throws {
@@ -285,6 +311,7 @@ final class ScanAccessSession: ObservableObject {
 	func sceneDidChange(_ phase: ScenePhase) {
 		if phase == .active {
 			isForegroundAllowed = true
+			ocrQueue.continueInterrupted(access: self)
 		} else if Self.shouldRevokeAccess(phase: phase, ignoringSceneLock: ScanAuth.shouldIgnoreSceneLock) {
 			revokeForegroundAccess()
 		}

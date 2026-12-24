@@ -148,7 +148,7 @@ final class ScanWorkflowTests: XCTestCase {
 		let moved = sandbox.appendingPathComponent("moved-task", isDirectory: true)
 		try manager.moveItem(at: original, to: moved)
 		try manager.createSymbolicLink(at: original, withDestinationURL: moved)
-		XCTAssertThrowsError(try store.loadPending())
+		XCTAssertTrue(try store.loadPending().isEmpty)
 		XCTAssertThrowsError(try store.checkpoint(id: task.id))
 		XCTAssertTrue(manager.fileExists(atPath: moved.appendingPathComponent("manifest.json").path))
 	}
@@ -166,6 +166,7 @@ final class ScanWorkflowTests: XCTestCase {
 		defer { try? FileManager.default.removeItem(at: outside) }
 		try FileManager.default.removeItem(at: sourcePath)
 		try FileManager.default.createSymbolicLink(at: sourcePath, withDestinationURL: outside)
+		try FileManager.default.createDirectory(at: root.appendingPathComponent(".corrupt-\(task.id.uuidString)", isDirectory: true), withIntermediateDirectories: false)
 		XCTAssertThrowsError(try store.loadPending()) { error in
 			XCTAssertEqual((error as? ScanTaskError)?.errorDescription, ScanTaskError.invalidPath.errorDescription)
 		}
@@ -2070,6 +2071,179 @@ final class ScanWorkflowTests: XCTestCase {
 		XCTAssertEqual(snapshot.rotation, 0)
 		XCTAssertTrue(snapshot.masks.isEmpty)
 		XCTAssertTrue(snapshot.automatic.isEmpty)
+	}
+
+	func testSystemPermissionPromptSuspendsSceneLockOnlyWhileItIsOpen() {
+		ScanLockGate.resetForTests()
+		defer { ScanLockGate.resetForTests() }
+		XCTAssertFalse(ScanLockGate.shouldIgnoreSceneLock)
+		ScanLockGate.beginPermissionPrompt()
+		XCTAssertTrue(ScanAuth.shouldIgnoreSceneLock)
+		XCTAssertFalse(ScanAccessSession.shouldRevokeAccess(phase: .inactive, ignoringSceneLock: ScanAuth.shouldIgnoreSceneLock))
+		XCTAssertTrue(ScanAccessSession.shouldRevokeAccess(phase: .background, ignoringSceneLock: ScanAuth.shouldIgnoreSceneLock))
+		ScanLockGate.endPermissionPrompt()
+		XCTAssertFalse(ScanLockGate.shouldIgnoreSceneLock)
+		XCTAssertTrue(ScanAccessSession.shouldRevokeAccess(phase: .inactive, ignoringSceneLock: ScanAuth.shouldIgnoreSceneLock))
+		ScanLockGate.endPermissionPrompt()
+		ScanLockGate.beginPermissionPrompt()
+		XCTAssertTrue(ScanLockGate.shouldIgnoreSceneLock)
+	}
+
+	func testStaleCameraGrantRenewsSilentlyForOpenScansAndAuthenticatesForLockedOnes() async throws {
+		ScanLockGate.resetForTests()
+		defer { ScanLockGate.resetForTests() }
+		let persistence = PersistenceController(inMemory: true, cloudKitEnabled: false)
+		let fixture = ScanTestFixture(context: persistence.container.viewContext)
+		let open = try fixture.makeScan(pageCount: 1)
+		let locked = try fixture.makeScan(pageCount: 1, locked: true)
+		var prompts = 0
+		var allow = true
+		let access = ScanAccessSession(authenticate: { _ in
+			prompts += 1
+			return allow
+		}, isLibraryUnlocked: { true })
+		let openGrant = try await access.authorize(scans: [open], reason: "add page")
+		let lockedGrant = try await access.authorize(scans: [locked], reason: "add page")
+		XCTAssertEqual(prompts, 1)
+		let unchanged = try await access.renew(lockedGrant, scans: [locked], reason: "save pages")
+		XCTAssertNoThrow(try access.validate(unchanged, scans: [locked]))
+		XCTAssertEqual(prompts, 1)
+
+		access.sceneDidChange(.inactive)
+		access.sceneDidChange(.active)
+		XCTAssertThrowsError(try access.validate(openGrant, scans: [open]))
+		let renewedOpen = try await access.renew(openGrant, scans: [open], reason: "save pages")
+		XCTAssertNoThrow(try access.validate(renewedOpen, scans: [open]))
+		XCTAssertEqual(prompts, 1)
+		let renewedLocked = try await access.renew(lockedGrant, scans: [locked], reason: "save pages")
+		XCTAssertNoThrow(try access.validate(renewedLocked, scans: [locked]))
+		XCTAssertEqual(prompts, 2)
+
+		access.sceneDidChange(.inactive)
+		access.sceneDidChange(.active)
+		allow = false
+		do {
+			_ = try await access.renew(renewedLocked, scans: [locked], reason: "save pages")
+			XCTFail("A locked scan must not be written without authentication")
+		} catch {}
+		XCTAssertEqual(prompts, 3)
+		withExtendedLifetime(persistence) {}
+	}
+
+	func testCameraClosesOnLeaveOnlyWhenTheAppOrTargetScanIsLocked() async throws {
+		let persistence = PersistenceController(inMemory: true, cloudKitEnabled: false)
+		let fixture = ScanTestFixture(context: persistence.container.viewContext)
+		let open = try fixture.makeScan(pageCount: 1)
+		let locked = try fixture.makeScan(pageCount: 1, locked: true)
+		let lockedPage = try XCTUnwrap(locked.capturesArray.first)
+		let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
+		let grant = try await access.authorize(scans: [open, locked], reason: "camera")
+		XCTAssertTrue(ScanCameraPresentation().closesOnLeave(appLock: false))
+		let cases: [(ScanCameraIntent, Bool)] = [
+			(.create(.office, packageOperation: nil, onSaved: nil, onCancelled: nil), false),
+			(.append(open, grant), false),
+			(.append(locked, grant), true),
+			(.replace(lockedPage, grant), true),
+			(.resumeImport(taskID: UUID(), selectionIndex: 0), true)
+		]
+		for (intent, closes) in cases {
+			var presentation = ScanCameraPresentation()
+			XCTAssertNotNil(presentation.begin(intent))
+			XCTAssertEqual(presentation.closesOnLeave(appLock: false), closes)
+			XCTAssertTrue(presentation.closesOnLeave(appLock: true))
+		}
+		withExtendedLifetime(persistence) {}
+	}
+
+	func testCameraSurvivesBackgroundWhenNothingIsLockedAndOpensAgainAfterCancel() throws {
+		let firstCamera = NSObject()
+		let secondCamera = NSObject()
+		let newScan = ScanCameraIntent.create(.office, packageOperation: nil, onSaved: nil, onCancelled: nil)
+		var presentation = ScanCameraPresentation()
+		let firstToken = try XCTUnwrap(presentation.begin(newScan))
+		XCTAssertTrue(presentation.makeReadyToPresent(firstToken))
+		XCTAssertTrue(presentation.setDisplayed(ObjectIdentifier(firstCamera), token: firstToken))
+
+		XCTAssertFalse(presentation.closesOnLeave(appLock: false), "With nothing locked, a background trip must leave the open camera alone.")
+		XCTAssertEqual(presentation.current?.token, firstToken)
+		XCTAssertNil(presentation.begin(newScan), "The camera that stayed open still owns the session after the app returns.")
+
+		XCTAssertEqual(presentation.claimDelegate(ObjectIdentifier(firstCamera), acceptingScan: false)?.token, firstToken)
+		XCTAssertEqual(presentation.cancelPending()?.token, firstToken)
+		let secondToken = try XCTUnwrap(presentation.begin(newScan), "Cancel must free the session so the camera can open again.")
+		XCTAssertTrue(presentation.makeReadyToPresent(secondToken))
+		XCTAssertTrue(presentation.setDisplayed(ObjectIdentifier(secondCamera), token: secondToken))
+		XCTAssertNil(presentation.claimDelegate(ObjectIdentifier(firstCamera), acceptingScan: false), "The first camera must not be able to end the second session.")
+		XCTAssertEqual(presentation.claimDelegate(ObjectIdentifier(secondCamera), acceptingScan: false)?.token, secondToken)
+		XCTAssertEqual(presentation.cancelPending()?.token, secondToken)
+		XCTAssertNil(presentation.current)
+	}
+
+	func testNewScanRequestTakesOverCameraKeptOpenForAnotherDocument() async throws {
+		let persistence = PersistenceController(inMemory: true, cloudKitEnabled: false)
+		let scan = try ScanTestFixture(context: persistence.container.viewContext).makeScan(pageCount: 1)
+		let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
+		let grant = try await access.authorize(scans: [scan], reason: "camera")
+		let newScan = ScanCameraIntent.create(.office, packageOperation: nil, onSaved: nil, onCancelled: nil)
+		let appendCamera = NSObject()
+		let newCamera = NSObject()
+		var presentation = ScanCameraPresentation()
+		let appendToken = try XCTUnwrap(presentation.begin(.append(scan, grant)))
+		XCTAssertFalse(presentation.canSupersede(with: newScan))
+		XCTAssertNil(presentation.supersede(with: newScan), "A camera that is not on screen yet has nothing to take over.")
+		XCTAssertTrue(presentation.makeReadyToPresent(appendToken))
+		XCTAssertTrue(presentation.setDisplayed(ObjectIdentifier(appendCamera), token: appendToken))
+		XCTAssertNil(presentation.supersede(with: .resumeImport(taskID: UUID(), selectionIndex: 0)), "Only a new-scan request may take over an open camera.")
+		XCTAssertNil(presentation.begin(newScan))
+
+		XCTAssertFalse(presentation.canSupersede(with: .resumeImport(taskID: UUID(), selectionIndex: 0)))
+		XCTAssertTrue(presentation.canSupersede(with: newScan), "A scan link that arrives under an open camera must be able to take it over without waiting for the screen below.")
+		XCTAssertEqual(presentation.current?.token, appendToken, "Asking must not end the open session.")
+		XCTAssertEqual(presentation.supersede(with: newScan)?.token, appendToken)
+		let newToken = try XCTUnwrap(presentation.begin(newScan))
+		XCTAssertTrue(presentation.makeReadyToPresent(newToken))
+		XCTAssertTrue(presentation.setDisplayed(ObjectIdentifier(newCamera), token: newToken))
+		XCTAssertNil(presentation.claimDelegate(ObjectIdentifier(appendCamera), acceptingScan: true), "Pages for the new scan must never reach the document the old camera was opened for.")
+		XCTAssertFalse(presentation.canSupersede(with: newScan))
+		XCTAssertNil(presentation.supersede(with: newScan), "A new-scan camera keeps its session when another new-scan request arrives.")
+		let accepted = try XCTUnwrap(presentation.claimDelegate(ObjectIdentifier(newCamera), acceptingScan: true))
+		XCTAssertEqual(accepted.token, newToken)
+		XCTAssertTrue(accepted.intent.startsNewScan)
+		XCTAssertNotNil(presentation.finishAccepted(newToken))
+
+		let savingCamera = NSObject()
+		let savingToken = try XCTUnwrap(presentation.begin(.append(scan, grant)))
+		XCTAssertTrue(presentation.makeReadyToPresent(savingToken))
+		XCTAssertTrue(presentation.setDisplayed(ObjectIdentifier(savingCamera), token: savingToken))
+		XCTAssertNotNil(presentation.claimDelegate(ObjectIdentifier(savingCamera), acceptingScan: true))
+		XCTAssertFalse(presentation.canSupersede(with: newScan))
+		XCTAssertNil(presentation.supersede(with: newScan), "Pages already handed over for saving must not be dropped by a new-scan request.")
+		XCTAssertEqual(presentation.current?.token, savingToken)
+		withExtendedLifetime(persistence) {}
+	}
+
+	func testScanCompletionRaisesOneAlertThatStatesTheRealCause() {
+		XCTAssertNil(CameraScanViewModel.completionAlert(error: nil, missingPages: 0, savedPages: 0, keptForResume: false))
+		guard case .partialImport(2)? = CameraScanViewModel.completionAlert(error: nil, missingPages: 2, savedPages: 0, keptForResume: false) else {
+			return XCTFail("Missing pages after a successful import are reported as a partial import")
+		}
+		guard case .importPaused(3)? = CameraScanViewModel.completionAlert(error: CancellationError(), missingPages: 2, savedPages: 3, keptForResume: true) else {
+			return XCTFail("A paused import must not be replaced by the partial import alert")
+		}
+		guard case .cameraFailed(let reason)? = CameraScanViewModel.completionAlert(error: ScanAccessError.denied, missingPages: 4, savedPages: 0, keptForResume: false) else {
+			return XCTFail("A failed import must not claim that the rest was imported")
+		}
+		XCTAssertEqual(reason, ScanAccessError.denied.errorDescription)
+		XCTAssertEqual(ScanUserError.cameraFailed(reason).message, reason)
+		XCTAssertFalse(ScanUserError.cameraFailed("").message.isEmpty)
+		let diskFull = ScanTaskError.insufficientDiskSpace.localizedDescription
+		guard case .cameraFailed(let kept)? = CameraScanViewModel.completionAlert(error: ScanTaskError.insufficientDiskSpace, missingPages: 0, savedPages: 0, keptForResume: true) else {
+			return XCTFail("A storage failure is reported with its own reason")
+		}
+		XCTAssertTrue(kept.hasPrefix(diskFull))
+		XCTAssertGreaterThan(kept.count, diskFull.count)
+		XCTAssertEqual(ScanPageEditError.lastPage.localizedDescription, ScanPageEditError.lastPage.errorDescription)
+		XCTAssertNotNil(ScanPageEditError.stale.errorDescription)
 	}
 
 	private func assertRect(_ actual: CGRect, equals expected: CGRect, message: String, file: StaticString = #filePath, line: UInt = #line) {

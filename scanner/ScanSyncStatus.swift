@@ -37,13 +37,48 @@ struct ScanCloudEventSnapshot: Equatable {
 		startDate = event.startDate
 		endDate = event.endDate
 		succeeded = event.succeeded
-		let error = event.error as NSError?
+		let error = (event.error as NSError?).map(Self.rootCause)
 		errorDomain = error.map { String($0.domain.prefix(80)) }
 		errorCode = error?.code
 	}
 
+	static func rootCause(of error: NSError) -> NSError {
+		if error.domain == CKErrorDomain, error.code == CKError.Code.partialFailure.rawValue,
+			let causes = (error.userInfo[CKPartialErrorsByItemIDKey] as? NSDictionary)?.allValues.compactMap({ $0 as? NSError }) {
+			let relevant = causes.filter { !($0.domain == CKErrorDomain && $0.code == CKError.Code.batchRequestFailed.rawValue) }
+			return relevant.first { $0.domain == CKErrorDomain && $0.code == CKError.Code.quotaExceeded.rawValue } ?? relevant.first ?? error
+		}
+		if error.domain != CKErrorDomain, let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError, underlying.domain == CKErrorDomain {
+			return rootCause(of: underlying)
+		}
+		return error
+	}
+
 	var isTerminal: Bool { endDate != nil }
 	var isSuccessful: Bool { isTerminal && succeeded && errorDomain == nil }
+	var isQuotaFailure: Bool { errorDomain == CKErrorDomain && errorCode == CKError.Code.quotaExceeded.rawValue }
+
+	var failureReason: String? {
+		guard let errorCode else { return nil }
+		if errorDomain == CKErrorDomain {
+			switch CKError.Code(rawValue: errorCode) {
+			case .quotaExceeded?:
+				return L10n.t("iCloud 储存空间已满，清理空间或升级容量后会自动继续", "iCloud storage is full; sync resumes after you free up space or upgrade your plan")
+			case .notAuthenticated?, .accountTemporarilyUnavailable?:
+				return L10n.t("未登录 iCloud，或需要在系统设置里重新验证 Apple 账户", "not signed in to iCloud, or the Apple Account needs to be verified again in Settings")
+			case .networkUnavailable?, .networkFailure?:
+				return L10n.t("没有连上网络，联网后会自动重试", "no network connection; it retries automatically once you are online")
+			case .serviceUnavailable?, .requestRateLimited?, .zoneBusy?:
+				return L10n.t("iCloud 服务暂时繁忙，稍后会自动重试", "iCloud is busy right now; it retries automatically later")
+			default:
+				break
+			}
+		}
+		if errorDomain == NSCocoaErrorDomain, errorCode == 134400 {
+			return L10n.t("未登录 iCloud 账户", "no iCloud account is signed in")
+		}
+		return L10n.t("错误代码 \(errorDomain ?? "CloudKit"):\(errorCode)", "error code \(errorDomain ?? "CloudKit"):\(errorCode)")
+	}
 }
 
 struct ScanSyncReducer {
@@ -118,6 +153,7 @@ final class ScanSyncStatus: ObservableObject {
 	@Published private(set) var latestSetupText = L10n.t("本次观察期间尚未观察到准备结果", "No setup result observed during this observation")
 	@Published private(set) var latestImportText = L10n.t("本次观察期间尚未观察到导入结果", "No import result observed during this observation")
 	@Published private(set) var latestExportText = L10n.t("本次观察期间尚未观察到导出结果", "No export result observed during this observation")
+	@Published private(set) var syncWarning: String?
 
 	var localStoreText: String {
 		switch localStoreState {
@@ -142,6 +178,24 @@ final class ScanSyncStatus: ObservableObject {
 	private var reducer = ScanSyncReducer()
 	private var accountRequest = 0
 	private var accountEpoch = 0
+	private var knownAccountStatus: CKAccountStatus?
+	private var pendingTrashPurge: (container: NSPersistentCloudKitContainer, run: () -> Void)?
+
+	static func remoteStateAllowsTrashPurge(hasSuccessfulImport: Bool, accountStatus: CKAccountStatus?) -> Bool {
+		hasSuccessfulImport || accountStatus == .noAccount || accountStatus == .restricted
+	}
+
+	func purgeTrashWhenRemoteStateIsKnown(for container: NSPersistentCloudKitContainer, _ run: @escaping () -> Void) {
+		pendingTrashPurge = (container, run)
+		runPendingTrashPurge()
+	}
+
+	private func runPendingTrashPurge() {
+		guard let pending = pendingTrashPurge, pending.container === activeContainer,
+			Self.remoteStateAllowsTrashPurge(hasSuccessfulImport: reducer.lastSuccessfulImport != nil, accountStatus: knownAccountStatus) else { return }
+		pendingTrashPurge = nil
+		pending.run()
+	}
 
 	func start(container: NSPersistentCloudKitContainer) {
 		let coordinator = container.persistentStoreCoordinator
@@ -207,6 +261,7 @@ final class ScanSyncStatus: ObservableObject {
 		activeCoordinator = nil
 		activeStoreIDs.removeAll()
 		cloudContainer = nil
+		knownAccountStatus = nil
 		observationStarted = false
 		reducer.beginObservation()
 		publishEvents()
@@ -217,6 +272,7 @@ final class ScanSyncStatus: ObservableObject {
 		accountRequest += 1
 		let requestID = accountRequest
 		let epoch = accountEpoch
+		knownAccountStatus = nil
 		accountStatus = L10n.t("正在检查 iCloud 账户…", "Checking iCloud account…")
 		accountError = nil
 		let value = await withCheckedContinuation { continuation in
@@ -228,6 +284,8 @@ final class ScanSyncStatus: ObservableObject {
 			accountError = L10n.t("账户检查失败", "Account check failed") + " (\(error.domain):\(error.code))"
 			return
 		}
+		knownAccountStatus = value.0
+		runPendingTrashPurge()
 		switch value.0 {
 		case .available:
 			accountStatus = L10n.t("iCloud 账户可用，等待系统同步", "iCloud account is available; waiting for system sync")
@@ -246,6 +304,7 @@ final class ScanSyncStatus: ObservableObject {
 
 	func accountDidChange(at boundary: Date = Date()) async {
 		accountEpoch += 1
+		knownAccountStatus = nil
 		reducer.beginAccountEpoch(at: boundary)
 		accountRequest += 1
 		accountError = nil
@@ -308,6 +367,10 @@ final class ScanSyncStatus: ObservableObject {
 		latestImportText = describe(reducer.latestImport, successDate: lastSuccessfulImport, label: L10n.t("导入", "Import"))
 		latestExportText = describe(reducer.latestExport, successDate: lastSuccessfulExport, label: L10n.t("导出", "Export"))
 		latestSetupText = describe(reducer.latestSetup, successDate: nil, label: L10n.t("准备", "Setup"))
+		syncWarning = reducer.latestExport?.isQuotaFailure == true
+			? L10n.t("iCloud 储存空间已满，新扫描件目前只保存在这台设备上，还没有传到 iCloud。", "iCloud storage is full. New scans are saved on this device only and have not been uploaded to iCloud.")
+			: nil
+		runPendingTrashPurge()
 	}
 
 	private func describe(_ event: ScanCloudEventSnapshot?, successDate: Date?, label: String) -> String {
@@ -319,8 +382,25 @@ final class ScanSyncStatus: ObservableObject {
 			return L10n.t("本次观察期间已完成 iCloud 准备", "iCloud setup completed during this observation")
 		}
 		let failure = L10n.t("最近\(label)失败", "Latest \(label.lowercased()) failed")
-		let details = event.errorCode.map { "\(failure) (\(event.errorDomain ?? "CloudKit"):\($0))" } ?? failure
+		let details = event.failureReason.map { L10n.t("\(failure)：\($0)", "\(failure): \($0)") } ?? failure
 		guard let successDate else { return details }
 		return details + L10n.t("；此前本次观察期间成功：\(ScanDateFormat.label(successDate))", "; previous success during this observation: \(ScanDateFormat.label(successDate))")
+	}
+}
+
+struct ScanSyncWarningCard: View {
+	@ObservedObject private var status = ScanSyncStatus.shared
+
+	var body: some View {
+		if let warning = status.syncWarning {
+			Label(warning, systemImage: "exclamationmark.icloud")
+				.font(.system(size: 14))
+				.foregroundColor(ScanTheme.ink)
+				.frame(maxWidth: .infinity, alignment: .leading)
+				.padding(16)
+				.background(ScanTheme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+				.overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(ScanTheme.line, lineWidth: 1))
+				.accessibilityIdentifier("library.sync.warning")
+		}
 	}
 }

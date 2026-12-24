@@ -1,0 +1,3 @@
+"NSCameraUsageDescription" = "Used to capture and scan paper documents, receipts, and notes";
+"NSFaceIDUsageDescription" = "Used to lock your library and important scans";
+"NSPhotoLibraryAddUsageDescription" = "Used to save scans to your photo library";

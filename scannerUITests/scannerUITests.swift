@@ -11,12 +11,13 @@ final class scannerUITests: XCTestCase {
 		#endif
 	}
 
-	private func launch(fixture: String, largeText: Bool = false) -> UUID {
+	private func launch(fixture: String, largeText: Bool = false, expectsLibrary: Bool = true) -> UUID {
 		app = XCUIApplication()
 		let id = UUID()
 		app.launchArguments += [
 			"--scanner-ui-test-run", id.uuidString,
-			"--scanner-ui-test-fixture", fixture
+			"--scanner-ui-test-fixture", fixture,
+			"-AppleLanguages", "(zh-Hans)"
 		]
 		if largeText {
 			app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
@@ -27,6 +28,7 @@ final class scannerUITests: XCTestCase {
 		let diagnostics = consent.value as? String ?? ""
 		XCTAssertTrue(diagnostics.contains("sqlite=") && diagnostics.contains("tasks=") && diagnostics.contains("defaults=") && diagnostics.contains("cloudKitDisabled=true") && diagnostics.contains("setupError=none"), "Isolation diagnostic missing: \(diagnostics)")
 		consent.tap()
+		guard expectsLibrary else { return id }
 		if fixture == "empty" {
 			XCTAssertTrue(app.staticTexts["library.empty.title"].waitForExistence(timeout: 10), "Consent must lead to the empty-library entry screen.")
 		} else {
@@ -304,30 +306,36 @@ final class scannerUITests: XCTestCase {
 		XCTAssertEqual(app.staticTexts["scan.pageCount"].label, "1 页")
 	}
 
-	#if SCANNER_QA_FIXTURE_HOST
-	func testDocumentCameraOpensAgainAfterBackground() throws {
-		_ = launch(fixture: "empty")
-		let start = app.buttons["library.scan.start"]
-		let cancel = app.buttons.matching(NSPredicate(format: "label IN %@", ["取消", "Cancel"])).firstMatch
-		start.tap()
-		let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
-		let allow = springboard.buttons.matching(NSPredicate(format: "label IN %@", ["允许", "好", "Allow", "OK"])).firstMatch
-		if allow.waitForExistence(timeout: 3) { allow.tap() }
-		XCTAssertTrue(cancel.waitForExistence(timeout: 10), "The first native document camera must open.")
+	func testAppLockGateCoversLibraryAtLaunchAfterBackgroundAndOnDeepLink() {
+		let id = launch(fixture: "appLock", expectsLibrary: false)
+		let gate = app.staticTexts["资料库已锁定"]
+		let library = app.descendants(matching: .any).matching(NSPredicate(format: "identifier IN %@", ["library.search", "library.scan.start", "library.scan.\(id.uuidString.lowercased())"]))
+		XCTAssertTrue(gate.waitForExistence(timeout: 10), "With App Lock on, accepting the privacy notice must lead to the lock screen.")
+		XCTAssertEqual(library.count, 0, "The locked library must not be in the view tree at launch.")
+		attachScreenshot(named: "App Lock Gate At Launch")
+
 		XCUIDevice.shared.press(.home)
 		let background = XCTNSPredicateExpectation(predicate: NSPredicate { [weak self] _, _ in
 			guard let self else { return false }
 			return self.app.state == .runningBackground || self.app.state == .runningBackgroundSuspended
 		}, object: nil)
-		XCTAssertEqual(XCTWaiter.wait(for: [background], timeout: 5), .completed)
+		XCTAssertEqual(XCTWaiter.wait(for: [background], timeout: 10), .completed)
 		app.activate()
-		XCTAssertTrue(start.waitForExistence(timeout: 10) && start.isHittable, "Camera dismissal must restore the library without tapping Back.")
-		start.tap()
-		XCTAssertTrue(cancel.waitForExistence(timeout: 10), "The second native document camera must open.")
-		cancel.tap()
-		XCTAssertTrue(start.waitForExistence(timeout: 10), "Cancel must return to the normal library.")
+		XCTAssertTrue(gate.waitForExistence(timeout: 10), "Returning from the background must show the lock screen again.")
+		XCTAssertEqual(library.count, 0, "Returning from the background must not reveal the library.")
+
+		app.terminate()
+		app.launch()
+		XCTAssertTrue(gate.waitForExistence(timeout: 10), "A relaunch with App Lock on must start locked.")
+		XCTAssertEqual(library.count, 0, "A relaunch must not reveal the library.")
+
+		if #available(iOS 16.4, *) {
+			app.open(URL(string: "yunxinscanner://scan/classic")!)
+			XCTAssertTrue(gate.waitForExistence(timeout: 10), "A scan deep link must stay behind the lock screen.")
+			XCTAssertEqual(library.count, 0, "A scan deep link must not reveal the library or open the camera while locked.")
+			attachScreenshot(named: "App Lock Gate After Deep Link")
+		}
 	}
-	#endif
 
 	func testQuickPDFShareRequiresStandardScan() {
 		let identity = launch(fixture: "identity")
@@ -876,7 +884,17 @@ final class scannerUITests: XCTestCase {
 	}
 
 	func testPackagePhotosSelectionBindsToChecklistItemAndPickerCanBeCancelledOnReentry() {
-		let id = launch(fixture: "packages")
+		let allowLabels = ["允许", "好", "Allow", "OK"]
+		let photosPermission = addUIInterruptionMonitor(withDescription: "Photos add permission") { alert in
+			let allow = alert.buttons.matching(NSPredicate(format: "label IN %@", allowLabels)).firstMatch
+			guard allow.exists else { return false }
+			allow.tap()
+			return true
+		}
+		defer { removeUIInterruptionMonitor(photosPermission) }
+		let id = launch(fixture: "packagePhotos")
+		let systemAllow = XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons.matching(NSPredicate(format: "label IN %@", allowLabels)).firstMatch
+		if systemAllow.waitForExistence(timeout: 3) { systemAllow.tap() }
 		app.buttons["办事材料包"].tap()
 		app.buttons["packages.open.\(id.uuidString.lowercased())"].tap()
 		XCTAssertTrue(app.scrollViews["packages.detail"].waitForExistence(timeout: 10))
@@ -895,15 +913,15 @@ final class scannerUITests: XCTestCase {
 		}
 
 		openPhotosPicker()
-		let firstPhoto = app.images.matching(identifier: "PXGGridLayout-Info").firstMatch
-		let hasPhoto = firstPhoto.waitForExistence(timeout: 10)
+		let newestPhoto = app.images.matching(identifier: "PXGGridLayout-Info").firstMatch
+		let hasPhoto = newestPhoto.waitForExistence(timeout: 10)
 		let pickerTree = XCTAttachment(string: app.debugDescription)
 		pickerTree.name = "Package Photos Picker Accessibility Tree"
 		pickerTree.lifetime = .keepAlways
 		add(pickerTree)
 		attachScreenshot(named: "Package Photos Picker Synthetic Selection")
-		XCTAssertTrue(hasPhoto, "The owned simulator must contain a synthetic image in the real system Photos picker.")
-		firstPhoto.tap()
+		XCTAssertTrue(hasPhoto, "The packagePhotos fixture must have saved its synthetic image into the simulator's Photos library before the picker opens.")
+		newestPhoto.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
 		let done = app.buttons.matching(NSPredicate(format: "label IN %@", ["Done", "完成"])).firstMatch
 		XCTAssertTrue(done.waitForExistence(timeout: 5), "Selecting the synthetic image must expose the native Done action.")
 		done.tap()
@@ -1069,9 +1087,7 @@ final class scannerUITests: XCTestCase {
 		XCTAssertTrue(recognize.waitForExistence(timeout: 5))
 		recognize.tap()
 		let committedProgress = app.staticTexts.matching(NSPredicate(format: "identifier == %@ AND label MATCHES %@", "ocr.progress.count", ".*成功保存 [1-9][0-9]* 页.*")).firstMatch
-		guard committedProgress.waitForExistence(timeout: 45) else {
-			throw XCTSkip("Vision completed or did not reach a committed page before the natural pause window; no timing delay was injected.")
-		}
+		XCTAssertTrue(committedProgress.waitForExistence(timeout: 45), "The ocrCancellation fixture holds recognition after its first committed page, so the pause window must always be reached.")
 		let cancel = app.buttons["ocr.progress.cancel"]
 		XCTAssertTrue(cancel.isHittable, "Pause is offered while actual multi-page recognition is running.")
 		let progressBeforeCancel = committedProgress.label
@@ -1104,10 +1120,10 @@ final class scannerUITests: XCTestCase {
 		resume.tap()
 		openScan(id.uuidString)
 		let completed = app.staticTexts["ocr.progress.completed"]
-		let completedThirty = NSPredicate(format: "label CONTAINS %@ OR label CONTAINS %@", "成功保存 30/30", "committed 30/30")
+		let completedThirty = NSPredicate(format: "label CONTAINS %@ OR label CONTAINS %@", "成功保存 30/30", "saved 30/30")
 		expectation(for: completedThirty, evaluatedWith: completed)
 		waitForExpectations(timeout: 120)
-		XCTAssertTrue(completed.label.contains("成功保存 30/30") || completed.label.contains("committed 30/30"), "The resumed OCR task must process and durably commit every source page: \(completed.label)")
+		XCTAssertTrue(completed.label.contains("成功保存 30/30") || completed.label.contains("saved 30/30"), "The resumed OCR task must process and durably commit every source page: \(completed.label)")
 		XCTAssertTrue(app.staticTexts["OCR PAGE 30"].exists, "Completion must include freshly recognized text from the last page, not only a terminal counter.")
 	}
 
@@ -1116,15 +1132,8 @@ final class scannerUITests: XCTestCase {
 		openScan(id.uuidString)
 		openExportFromDetail()
 		XCTAssertTrue(app.navigationBars["预览与导出"].waitForExistence(timeout: 10) || app.navigationBars["Preview and Export"].waitForExistence(timeout: 3), "The real export sheet must open before measuring progress.")
-		let actualSize = app.staticTexts["export.actualSize"]
 		let cancel = app.buttons["export.progress.cancel"]
-		if !cancel.waitForExistence(timeout: 15) {
-			if actualSize.exists || actualSize.waitForExistence(timeout: 2) {
-				throw XCTSkip("The generated artifact and actualSize were visible before automation could cancel; the run completed naturally.")
-			}
-			XCTFail("The real export sheet showed neither its in-flight cancel control nor a completed actualSize.")
-			return
-		}
+		XCTAssertTrue(cancel.waitForExistence(timeout: 15), "The exportCancellation fixture holds preparation after its first page, so the in-flight cancel control must always appear.")
 		for _ in 0..<8 where !cancel.isHittable { app.scrollViews.firstMatch.swipeUp() }
 		XCTAssertTrue(cancel.isHittable, "Cancel is available during actual multi-page preparation.")
 		attachScreenshot(named: "Task12 Export Preparation In Flight")
@@ -1367,7 +1376,6 @@ final class scannerUITests: XCTestCase {
 		XCTAssertTrue(edit.waitForExistence(timeout: 5))
 	}
 
-	#if SCANNER_QA_FIXTURE_HOST
 	func testControlCenterKeepsUnsavedOCRCorrection() {
 		let id = launch(fixture: "pages")
 		openScan(id.uuidString)
@@ -1418,7 +1426,6 @@ final class scannerUITests: XCTestCase {
 		let destination = springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.47))
 		bottom.press(forDuration: 0.05, thenDragTo: destination)
 	}
-	#endif
 
 	func testOCRRevisionDuringOpenEditorDismissesOnlyTheStaleDraft() throws {
 		launch(fixture: "ocrRevisionRace")

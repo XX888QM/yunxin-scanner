@@ -48,6 +48,8 @@ struct ScanIdentityExportView: View {
 	private let identityMode: ScanIdentityExportMode
 	private let sourceCategory: ScanCategory
 	@State private var observedSourceObjectIDs: Set<NSManagedObjectID>
+	@State private var pageImageRevisions: [UUID: Int32]
+	@State private var pageContentRevisions: [UUID: [Int32]]
 
 	init(scan: Scan, seed: ScanExportRequest? = nil, layout: ScanIdentityLayout = .pages, onDone: (() -> Void)? = nil, initialPurpose: String? = nil, packagePDFOnly: Bool = false, onConfirmedRequest: ((ScanIdentityConfirmedRequest) -> Void)? = nil) {
 		self.scan = scan
@@ -62,6 +64,9 @@ struct ScanIdentityExportView: View {
 			observedObjectIDs.formUnion(page.recognizedItemsArray.map(\.objectID))
 		}
 		_observedSourceObjectIDs = State(initialValue: observedObjectIDs)
+		let revisions = Self.pageRevisions(scan)
+		_pageImageRevisions = State(initialValue: revisions.image)
+		_pageContentRevisions = State(initialValue: revisions.content)
 		let mode: ScanIdentityExportMode = packagePDFOnly ? .package : .ordinary
 		self.identityMode = mode
 		_kind = State(initialValue: mode.initialKind(seed: seed))
@@ -105,7 +110,41 @@ struct ScanIdentityExportView: View {
 		 turns.sorted { $0.key.uuidString < $1.key.uuidString }.map { "\($0.key):\($0.value)" }.joined(),
 		 masks.sorted { $0.key.uuidString < $1.key.uuidString }.map { "\($0.key):\($0.value)" }.joined(),
 		 excludedAutomatic.sorted { $0.key.uuidString < $1.key.uuidString }.map { "\($0.key):\($0.value.sorted { $0.uuidString < $1.uuidString })" }.joined(),
-		 purpose, recipient, dateText, copyTitle, kind.rawValue, quality.rawValue, filter.rawValue, paper.rawValue, targetChoice, targetWorkflow.customTargetText, String(targetWorkflow.customTargetDraftIsDirty), String(targetBytes ?? 0), String(searchable)].joined(separator: "|")
+		 purpose, recipient, dateText].joined(separator: "|")
+	}
+
+	private static func pageRevisions(_ scan: Scan) -> (image: [UUID: Int32], content: [UUID: [Int32]]) {
+		var image: [UUID: Int32] = [:]
+		var content: [UUID: [Int32]] = [:]
+		for page in scan.capturesArray {
+			guard let id = page.id else { continue }
+			image[id] = page.imageRevision
+			content[id] = [page.contentRevision, page.imageRevision, page.ocrRevision]
+		}
+		return (image, content)
+	}
+
+	private var prepareBlocker: String? {
+		guard !readyToConfirm else { return nil }
+		if pages.isEmpty { return L10n.t("请至少选择一页。", "Select at least one page.") }
+		if layout == .frontBack, pages.count != 2 { return L10n.t("正反合页需要恰好选中两页。", "Front and back needs exactly two selected pages.") }
+		if [purpose, recipient, dateText].contains(where: { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+			return L10n.t("请填写用途、接收方和日期。", "Fill in the purpose, recipient and date.")
+		}
+		if !reviewState.watermarkConfirmed {
+			return L10n.t("还需点「确认本次用途和水印」。离开 App 或改动用途、页面、遮挡、旋转后，都要重新确认。", "Tap “Confirm this purpose and watermark”. Confirm again after leaving the app or changing the purpose, pages, masks or rotation.")
+		}
+		if targetChoice == "custom", !targetWorkflow.hasAppliedCustomTarget(targetBytes) {
+			return L10n.t("请先输入并应用自定义文件大小目标。", "Enter and apply the custom size target first.")
+		}
+		let unmasked = pages.first { page in
+			guard page.ocrRevision != page.imageRevision, let id = page.id else { return false }
+			return (masks[id] ?? []).isEmpty
+		}
+		if let unmasked {
+			return L10n.t("第 \(unmasked.pageNumber) 页还没有可用的文字识别结果，请先在这一页手动添加遮挡。", "Page \(unmasked.pageNumber) has no current text recognition. Add a manual mask on it first.")
+		}
+		return L10n.t("还需点「我已核对所有所选页面」。离开 App 或改动页面、遮挡、旋转后，都要重新核对。", "Tap “I reviewed every selected page”. Review again after leaving the app or changing pages, masks or rotation.")
 	}
 
 	private var hasCurrentAccess: Bool {
@@ -149,12 +188,12 @@ struct ScanIdentityExportView: View {
 							}
 							ForEach(scan.capturesArray, id: \.objectID) { page in
 								if let id = page.id {
-									Toggle(L10n.t("选择第 \(Int(page.order) + 1) 页", "Include page \(Int(page.order) + 1)"), isOn: Binding(get: { selected.contains(id) }, set: { include in
+									Toggle(L10n.t("选择第 \(page.pageNumber) 页", "Include page \(page.pageNumber)"), isOn: Binding(get: { selected.contains(id) }, set: { include in
 										if include { selected.insert(id) } else { selected.remove(id) }
 									})).accessibilityIdentifier("identity.page.\(Int(page.order) + 1)")
 								}
 							}
-							Text(layout == .frontBack ? L10n.t("需恰好选中两页；其他原件页不会被删除。当前：\(pages.count) 页。", "Select exactly two pages; other source pages remain unchanged. Selected: \(pages.count).") : L10n.t("按所选顺序逐页输出，共 \(pages.count) 页。", "Output each selected page in order: \(pages.count) pages."))
+							Text(layout == .frontBack ? L10n.t("需恰好选中两页；其他原件页不会被删除。当前：\(pages.count) 页。", "Select exactly two pages; other source pages remain unchanged. Selected: \(pages.count).") : L10n.t("按所选顺序逐页输出，共 \(pages.count) 页。", "Output each selected page in order: \(L10n.count(pages.count, "page"))."))
 								.font(.system(size: 13)).foregroundColor(ScanTheme.muted)
 						}
 						section(L10n.t("逐页检查遮挡", "Review masks page by page")) {
@@ -191,6 +230,11 @@ struct ScanIdentityExportView: View {
 						Button(L10n.t("核对并生成预览", "Review and prepare preview"), action: confirmAndPrepare)
 							.buttonStyle(SettingsPressStyle()).disabled(!readyToConfirm)
 							.accessibilityIdentifier("identity.prepare")
+						if let prepareBlocker {
+							Text(prepareBlocker).font(.system(size: 13)).foregroundColor(ScanTheme.gold)
+								.fixedSize(horizontal: false, vertical: true)
+								.accessibilityIdentifier("identity.prepareBlocker")
+						}
 					} else {
 						if grant == nil {
 							ProgressView(L10n.t("正在验证扫描件…", "Verifying scan access…"))
@@ -261,11 +305,17 @@ struct ScanIdentityExportView: View {
 
 	private func invalidateReviewState() {
 		reviewState.invalidate()
-		masks = [:]
-		excludedAutomatic = [:]
-		turns = [:]
 		clearZoomPreview()
 		resultPresentation = nil
+	}
+
+	private func dropEditsForChangedPages() {
+		let revisions = Self.pageRevisions(scan)
+		masks = ScanIdentityReviewState.retaining(masks, previous: pageImageRevisions, current: revisions.image)
+		turns = ScanIdentityReviewState.retaining(turns, previous: pageImageRevisions, current: revisions.image)
+		excludedAutomatic = ScanIdentityReviewState.retaining(excludedAutomatic, previous: pageContentRevisions, current: revisions.content)
+		pageImageRevisions = revisions.image
+		pageContentRevisions = revisions.content
 	}
 
 	private func revokeForSourceAccessChange() {
@@ -293,7 +343,10 @@ struct ScanIdentityExportView: View {
 			observedSourceObjectIDs.formUnion(page.recognizedItemsArray.map(\.objectID))
 		}
 		if touchesScan && !hasCurrentAccess { revokeForSourceAccessChange() }
-		if touchesPage { invalidateReviewState() }
+		if touchesPage {
+			dropEditsForChangedPages()
+			invalidateReviewState()
+		}
 	}
 
 	@ViewBuilder
@@ -310,7 +363,7 @@ struct ScanIdentityExportView: View {
 		let rotation = Int16(((Int(page.rotationQuarterTurns) + Int(turns[id] ?? 0)) % 4 + 4) % 4)
 		VStack(alignment: .leading, spacing: 10) {
 			HStack {
-				Text(L10n.t("第 \(Int(page.order) + 1) 页", "Page \(Int(page.order) + 1)"))
+				Text(L10n.t("第 \(page.pageNumber) 页", "Page \(page.pageNumber)"))
 				Spacer()
 				if let preview = previewImage(for: page, extraTurns: turns[id] ?? 0) {
 					Button(L10n.t("放大核对", "Zoom to review")) { zoomPreview = ScanIdentityZoomState(image: preview, rotation: rotation, masks: masks[id] ?? [], automatic: visibleAutomaticBoxes); showZoomPreview = true }
@@ -501,6 +554,13 @@ struct ScanIdentityReviewState {
 		manualReviewRevisions = Dictionary(uniqueKeysWithValues: revisions)
 	}
 	mutating func invalidate() { watermarkConfirmed = false; manualReviewRevisions = [:] }
+
+	static func retaining<Value, Revision: Equatable>(_ edits: [UUID: Value], previous: [UUID: Revision], current: [UUID: Revision]) -> [UUID: Value] {
+		edits.filter { entry in
+			guard let before = previous[entry.key] else { return false }
+			return current[entry.key] == before
+		}
+	}
 }
 
 struct ScanIdentityZoomState {

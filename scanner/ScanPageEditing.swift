@@ -14,8 +14,15 @@ enum ScanPageEditError: LocalizedError {
 	case missingPage, missingScan, overflow, lastPage, invalidInput, stale, undoExpired
 
 	var errorDescription: String? {
-		guard case .undoExpired = self else { return nil }
-		return L10n.t("此页已无法撤销删除。", "This page can no longer be restored.")
+		switch self {
+		case .missingPage: return L10n.t("这一页已经不在了，可能已被删除。", "This page is no longer available. It may have been deleted.")
+		case .missingScan: return L10n.t("这份扫描件已经不在了，可能已被删除。", "This scan is no longer available. It may have been deleted.")
+		case .overflow: return L10n.t("这一页改动次数已到上限，无法继续修改。", "This page has reached its edit limit and can’t be changed again.")
+		case .lastPage: return L10n.t("扫描件至少要保留一页，不能删除最后一页。", "A scan needs at least one page, so the last page can’t be deleted.")
+		case .invalidInput: return L10n.t("这次操作的内容无效，没有做任何改动。", "That request wasn’t valid, so nothing was changed.")
+		case .stale: return L10n.t("页面内容刚刚发生了变化，这次没有改动。请再试一次。", "The pages just changed, so nothing was modified. Try again.")
+		case .undoExpired: return L10n.t("此页已无法撤销删除。", "This page can no longer be restored.")
+		}
 	}
 }
 
@@ -159,7 +166,9 @@ final class ScanPageEdits {
 			      local.imageData != nil else { throw ScanPageEditError.undoExpired }
 			guard Set(localScan.activeCaptures.map(\.objectID)) == activeIDs else { throw ScanPageEditError.stale }
 			local.deletedAt = nil
-			for (index, capture) in localScan.activeCaptures.enumerated() {
+			var ordered = localScan.activeCaptures.filter { $0.objectID != local.objectID }
+			ordered.insert(local, at: ordered.firstIndex(where: { $0.order >= local.order }) ?? ordered.count)
+			for (index, capture) in ordered.enumerated() {
 				if capture.order != Int32(index) || capture.objectID == local.objectID {
 					capture.order = Int32(index)
 					capture.contentRevision = try Self.increment(capture.contentRevision)

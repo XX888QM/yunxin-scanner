@@ -15,7 +15,7 @@ struct ClassicScanIntent: AppIntent {
 	static var openAppWhenRun: Bool = true
 
 	@MainActor
-	func perform() async throws -> some IntentResult {
+	func perform() async throws -> some IntentResult & ProvidesDialog {
 		AppState.shared.openScan = nil
 		AppState.shared.pendingCategory = .office
 		AppState.shared.viewState = .Page
@@ -30,7 +30,7 @@ struct OpenAppIntent: AppIntent {
 	static var openAppWhenRun: Bool = true
 
 	@MainActor
-	func perform() async throws -> some IntentResult {
+	func perform() async throws -> some IntentResult & ProvidesDialog {
 		AppState.shared.openScan = nil
 		AppState.shared.viewState = .Home
 		NavigationManager.shared.openApp()

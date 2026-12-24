@@ -16,7 +16,7 @@ struct ScanPageEditorView: View {
 	@State private var selectedIDs = Set<NSManagedObjectID>()
 	@State private var sourceGrants: [NSManagedObjectID: ScanAccessGrant] = [:]
 	@State private var draggingID: NSManagedObjectID?
-	@State private var undoPage: ScanCapture?
+	@State private var undoPages: [ScanCapture] = []
 	@State private var quality: [NSManagedObjectID: [ScanQualityIssue]] = [:]
 	@State private var ignoredQuality = Set<NSManagedObjectID>()
 	@State private var showingExport = false
@@ -37,6 +37,10 @@ struct ScanPageEditorView: View {
 	private var hasAccess: Bool {
 		guard editorPresentation.isForegroundActive, let grant else { return false }
 		do { try accessSession.validate(grant, scans: [scan]); return true } catch { return false }
+	}
+	static func shouldClearProtectedState(phase: ScenePhase?, ignoringSceneLock: Bool) -> Bool {
+		guard let phase else { return true }
+		return ScanAccessSession.shouldRevokeAccess(phase: phase, ignoringSceneLock: ignoringSceneLock)
 	}
 	private var orderedPages: [ScanCapture] { scan.capturesArray }
 	private var selectedPages: [ScanCapture] {
@@ -75,7 +79,7 @@ struct ScanPageEditorView: View {
 			} else {
 				List {
 					Section {
-						ForEach(orderedPages, id: \.objectID) { page in pageRow(page) }
+						ForEach(Array(orderedPages.enumerated()), id: \.element.objectID) { index, page in pageRow(page, number: index + 1) }
 						.onMove(perform: movePages)
 					}
 					Section(L10n.t("跨文件合并", "Merge from another scan")) {
@@ -84,9 +88,9 @@ struct ScanPageEditorView: View {
 								Button(L10n.t("解锁后选择页面", "Unlock to choose pages")) { authorizeSource(source) }.buttonStyle(.borderless)
 							} else {
 								DisclosureGroup(source.title ?? L10n.t("未命名扫描件", "Untitled scan")) {
-									ForEach(source.capturesArray, id: \.objectID) { page in
+									ForEach(Array(source.capturesArray.enumerated()), id: \.element.objectID) { index, page in
 										Button { toggleSelection(page) } label: {
-											Label(L10n.t("第 \(Int(page.order) + 1) 页", "Page \(Int(page.order) + 1)"), systemImage: selectedIDs.contains(page.objectID) ? "checkmark.circle.fill" : "circle")
+											Label(L10n.t("第 \(index + 1) 页", "Page \(index + 1)"), systemImage: selectedIDs.contains(page.objectID) ? "checkmark.circle.fill" : "circle")
 										}
 						.buttonStyle(.borderless)
 						.accessibilityIdentifier("pages.merge.page.\(source.id?.uuidString.lowercased() ?? "missing").\(Int(page.order) + 1)")
@@ -111,8 +115,10 @@ struct ScanPageEditorView: View {
 					}
 				}
 				.safeAreaInset(edge: .bottom) {
-					if let undoPage {
-						Button(L10n.t("已删除一页 · 撤销", "Page deleted · Undo")) { restore(undoPage) }
+					if let undoPage = undoPages.last {
+						Button(undoPages.count > 1
+							? L10n.t("已删除 \(undoPages.count) 页 · 撤销最近一次删除", "\(L10n.count(undoPages.count, "page")) deleted · Undo last delete")
+							: L10n.t("已删除 · 撤销最近一次删除", "Deleted · Undo last delete")) { restore(undoPage) }
 						.frame(maxWidth: .infinity).padding().background(ScanTheme.well)
 						.accessibilityIdentifier("pages.undo")
 					}
@@ -128,8 +134,8 @@ struct ScanPageEditorView: View {
 			if authorized { presentPendingRescanIfNeeded() }
 		}
 		.onChange(of: editorPresentation.applicationPhase) { phase in
-			if phase != .active { clearProtectedState() }
-			else { Task { await authorize() } }
+			if Self.shouldClearProtectedState(phase: phase, ignoringSceneLock: ScanAuth.shouldIgnoreSceneLock) { clearProtectedState() }
+			else if phase == .active { Task { await authorize() } }
 		}
 		.onChange(of: accessSession.generation) { _ in
 			guard !hasAccess else { return }
@@ -166,7 +172,7 @@ struct ScanPageEditorView: View {
 		} message: { Text(actionError ?? "") }
 	}
 
-	private func pageRow(_ page: ScanCapture) -> some View {
+	private func pageRow(_ page: ScanCapture, number: Int) -> some View {
 		VStack(alignment: .leading, spacing: 10) {
 			HStack(spacing: 12) {
 				Button { toggleSelection(page) } label: {
@@ -176,14 +182,14 @@ struct ScanPageEditorView: View {
 						}
 				}
 				.buttonStyle(.plain)
-				.accessibilityLabel(L10n.t("选择第 \(Int(page.order) + 1) 页", "Select page \(Int(page.order) + 1)"))
+				.accessibilityLabel(L10n.t("选择第 \(number) 页", "Select page \(number)"))
 				.accessibilityIdentifier("pages.page.\(Int(page.order) + 1)")
 				.accessibilityAddTraits(selectedIDs.contains(page.objectID) ? .isSelected : [])
 				.accessibilityValue(String(page.rotationQuarterTurns))
 				.onDrag { draggingID = page.objectID; return NSItemProvider(object: page.objectID.uriRepresentation() as NSURL) }
 				.onDrop(of: [UTType.url], delegate: ScanPageDropDelegate(page: page, scan: scan, edits: ScanPageEdits(access: accessSession), grant: grant, draggingID: $draggingID, onError: presentError))
 				VStack(alignment: .leading, spacing: 6) {
-					Text(L10n.t("第 \(Int(page.order) + 1) 页", "Page \(Int(page.order) + 1)" )).font(.headline)
+					Text(L10n.t("第 \(number) 页", "Page \(number)" )).font(.headline)
 					if let match = initialMatch, match.page.pageID == page.id, let current = match.current(in: scan) {
 						Text(current.snippet).font(.caption).foregroundColor(ScanTheme.gold).lineLimit(2)
 					}
@@ -193,10 +199,10 @@ struct ScanPageEditorView: View {
 							editorPresentation.openOCR(page, of: scan, grant: grant)
 						}
 							.buttonStyle(.borderless).accessibilityIdentifier("pages.ocr.edit.\(Int(page.order) + 1)")
-						Button(L10n.t("重识别", "Rescan")) { requestRescan(page) }
+						Button(L10n.t("重识别", "Recognize again")) { requestRescan(page) }
 							.buttonStyle(.borderless).accessibilityIdentifier("pages.rescan.\(Int(page.order) + 1)")
 						Button(role: .destructive) { delete(page) } label: { Image(systemName: "trash") }
-							.disabled(undoPage != nil).buttonStyle(.borderless)
+							.disabled(orderedPages.count <= 1).buttonStyle(.borderless)
 							.accessibilityIdentifier("pages.delete.\(Int(page.order) + 1)")
 					}
 					.font(.caption)
@@ -296,7 +302,7 @@ struct ScanPageEditorView: View {
 
 	private func delete(_ page: ScanCapture) {
 		guard hasAccess else { return }
-		let action = { [weak page] in guard let page, let grant = self.grant else { return }; do { try ScanPageEdits(access: self.accessSession).trash(page, grant: grant); self.undoPage = page } catch { self.presentError(error, retry: { self.delete(page) }) } }
+		let action = { [weak page] in guard let page, let grant = self.grant else { return }; do { try ScanPageEdits(access: self.accessSession).trash(page, grant: grant); self.undoPages.append(page); self.selectedIDs.remove(page.objectID) } catch { self.presentError(error, retry: { self.delete(page) }) } }
 		action()
 	}
 
@@ -304,9 +310,9 @@ struct ScanPageEditorView: View {
 		guard hasAccess else { return }
 		do {
 			try ScanPageEdits(access: accessSession).restore(page, grant: grant!)
-			undoPage = nil
+			undoPages.removeAll { $0 === page }
 		} catch ScanPageEditError.undoExpired {
-			undoPage = nil
+			undoPages.removeAll { $0 === page }
 			presentError(ScanPageEditError.undoExpired)
 		} catch {
 			presentError(error, retry: { self.restore(page) })
@@ -332,7 +338,7 @@ struct ScanPageEditorView: View {
 		guard hasAccess else { return }
 		let sourceIDs = Set(exportPages.compactMap { $0.parent?.objectID })
 		guard sourceIDs.count <= 1 else {
-			actionError = L10n.t("选页导出一次只能来自同一份扫描件；跨文件页面可用“合并并另存”。", "Selected-page export supports one scan at a time. Use Save copy to merge scans.")
+			actionError = L10n.t("选页导出一次只能来自同一份扫描件；跨文件页面可用“合并并另存”。", "Selected-page export supports one scan at a time. Use “Merge and save copy” for pages from different scans.")
 			retryAction = nil; return
 		}
 		showingExport = true

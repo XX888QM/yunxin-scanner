@@ -1,0 +1,4 @@
+"NSCameraUsageDescription" = "用于拍摄和扫描纸质文件、收据与笔记";
+"NSFaceIDUsageDescription" = "用于锁定资料库和重要扫描件";
+"NSPhotoLibraryAddUsageDescription" = "用于把扫描件保存到你的相册";
+"CFBundleDisplayName" = "云鑫全能扫描";

@@ -28,7 +28,15 @@ enum ScanExportTemporaryStorage {
 			      let childID = UUID(uuidString: child.lastPathComponent), childID.uuidString == child.lastPathComponent.uppercased() else { continue }
 			try manager.removeItem(at: child)
 		}
+		if key == Self.root.standardizedFileURL.path { removeStalePreviews() }
 		cleanedRoots.insert(key)
+	}
+
+	static func removeStalePreviews(in directory: URL = FileManager.default.temporaryDirectory) {
+		let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+		for name in names where name.hasPrefix("scan-preview-") && name.hasSuffix(".jpg") {
+			try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
+		}
 	}
 }
 
@@ -172,10 +180,41 @@ enum ScanExportError: Error {
 		return reason
 	}
 	var isCancellation: Bool { if case .cancelled = self { return true }; return false }
+	var isContentFailure: Bool {
+		switch self {
+		case .corruptPage: return true
+		case .pageFailed(_, let reason): return reason == .corruptImage || reason == .renderFailed || reason == .pdfDecodeFailed
+		default: return false
+		}
+	}
 }
 
 enum ScanExportFailureReason: Equatable, Sendable {
 	case unavailablePage, accessRevoked, staleRevision, corruptImage, ocrReviewRequired, renderFailed, pdfDecodeFailed
+}
+
+extension ScanExportError: LocalizedError {
+	var errorDescription: String? {
+		switch self {
+		case .invalidRequest: return L10n.t("导出设置无效，请调整后重试。", "The export settings are not valid. Adjust them and try again.")
+		case .stale: return L10n.t("内容已变化，请重新生成。", "The content changed. Prepare the export again.")
+		case .unavailablePage: return L10n.t("扫描页已不存在或无法访问。", "A page no longer exists or cannot be opened.")
+		case .corruptPage: return L10n.t("页面图片已损坏，无法导出。", "A page image is damaged and cannot be exported.")
+		case .ocrReviewRequired: return L10n.t("需要先逐页核对，才能导出。", "Review every page before exporting.")
+		case .cancelled: return L10n.t("导出已取消。", "The export was cancelled.")
+		case .artifactReleased: return L10n.t("导出文件已失效，请重新生成。", "The exported file is no longer available. Prepare it again.")
+		case .pageFailed(_, let reason):
+			switch reason {
+			case .unavailablePage: return L10n.t("扫描页已不存在或无法访问。", "A page no longer exists or cannot be opened.")
+			case .accessRevoked: return L10n.t("访问授权已失效，请重新验证。", "Access expired. Authenticate again.")
+			case .staleRevision: return L10n.t("页面内容已变化，请重新生成。", "The page changed. Prepare the export again.")
+			case .corruptImage: return L10n.t("页面图片已损坏，无法导出。", "The page image is damaged and cannot be exported.")
+			case .ocrReviewRequired: return L10n.t("需要先核对这一页，才能导出。", "Review this page before exporting.")
+			case .renderFailed: return L10n.t("页面处理失败，请重试。", "The page could not be processed. Try again.")
+			case .pdfDecodeFailed: return L10n.t("页面无法写入 PDF，请重试。", "The page could not be added to the PDF. Try again.")
+			}
+		}
+	}
 }
 
 @MainActor
@@ -310,7 +349,7 @@ final class ScanExportService {
 				var automaticRects: [CGRect] = []
 				if needsPrivacyReview {
 					for row in rows where plan?.excludedAutomaticItemIDs.contains(row.id) != true && (ScanImageFX.looksLikeSensitiveNumber(row.text) || ScanImageFX.looksLikeSensitiveNumber(row.originalText)) {
-						guard row.box.width > 0, row.box.height > 0, Self.validRect(row.box) else { throw ScanExportError.pageFailed(reference: ref, reason: .corruptImage) }
+						guard Self.clippedRect(row.box) != nil else { throw ScanExportError.pageFailed(reference: ref, reason: .corruptImage) }
 						let turns = Self.totalTurns(page.capture.rotationQuarterTurns, request.additionalQuarterTurns[ref.pageID] ?? 0)
 						automaticRects.append(ScanPageGeometry.rotated(Self.expanded(row.box), clockwiseQuarterTurns: turns))
 					}
@@ -362,6 +401,9 @@ final class ScanExportService {
 					totalBytes = updatedBytes
 				}
 			progress(index + 1, request.pages.count)
+			#if DEBUG && targetEnvironment(simulator) && !WIDGET
+			if index == 0 { try await ScannerUITestHold.untilCancelled(.exportCancellation) }
+			#endif
 			}
 			try Task.checkCancellation()
 			// Revalidate source revisions and access immediately before files become visible to callers.
@@ -379,7 +421,7 @@ final class ScanExportService {
 					}
 				} else if request.kind == .text {
 					let purpose = (request.options.watermark ?? "").split(whereSeparator: \.isWhitespace).joined(separator: " ")
-					let heading = "用途标记（文本用途，不是视觉水印）：\(purpose)"
+					let heading = L10n.t("用途标记（文本用途，不是视觉水印）：\(purpose)", "Purpose marker (text only, not a visual watermark): \(purpose)")
 					let text = ([heading] + identityPages.flatMap { $0.2 }.map(\.text)).joined(separator: "\n")
 					let data = text.data(using: .utf8) ?? Data()
 					let url = directory.appendingPathComponent(Self.outputNames(request: request, count: 1)[0]); try data.write(to: url, options: .atomic)
@@ -644,7 +686,7 @@ final class ScanExportService {
 
 	private static func safeDisplayName(_ value: String) -> String {
 		let name = value.sanitized().whitespaceCondensed()
-		return name.isEmpty || name == "." || name == ".." ? "收据导出" : name
+		return name.isEmpty || name == "." || name == ".." ? L10n.t("收据导出", "Receipt export") : name
 	}
 
 	private struct SourcePage { let scan: Scan; let capture: ScanCapture }
@@ -777,7 +819,8 @@ final class ScanExportService {
 		return all[index - 1]
 	}
 	private static func outputNames(request: ScanExportRequest, count: Int) -> [String] {
-		let base = request.displayName.sanitized().whitespaceCondensed()
+		let trimmed = String(request.displayName.sanitized().whitespaceCondensed().drop(while: { $0 == "." || $0 == " " }))
+		let base = trimmed.isEmpty ? L10n.t("扫描件", "Scan") : trimmed
 		switch request.kind {
 		case .pdf: return ["\(base).pdf"]
 		case .text: return ["\(base).txt"]
@@ -853,7 +896,7 @@ enum ScanExportArchive {
 		let stage = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
 		try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: true)
 		defer { try? FileManager.default.removeItem(at: stage) }
-		let contents = stage.appendingPathComponent("files", isDirectory: true)
+		let contents = stage.appendingPathComponent(asciiLabel(destination.deletingPathExtension().lastPathComponent, fallback: "files"), isDirectory: true)
 		try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
 		for (index, pair) in Swift.zip(files, normalized).enumerated() {
 			if Task.isCancelled { throw ScanExportError.cancelled }
@@ -878,8 +921,19 @@ enum ScanExportArchive {
 		if let coordinationError { throw coordinationError }
 		if let copyError { throw copyError }
 		if Task.isCancelled { throw ScanExportError.cancelled }
-		guard called, (try? Data(contentsOf: destination).prefix(4)) == Data([0x50, 0x4b, 0x03, 0x04]) else { throw ScanExportError.corruptPage }
+		let signature = (try? FileHandle(forReadingFrom: destination)).flatMap { handle -> Data? in
+			defer { try? handle.close() }
+			return try? handle.read(upToCount: 4)
+		}
+		guard called, signature == Data([0x50, 0x4b, 0x03, 0x04]) else { throw ScanExportError.corruptPage }
 		return destination
+	}
+
+	static func asciiLabel(_ value: String, fallback: String) -> String {
+		let latin = value.applyingTransform(StringTransform("Any-Latin; Latin-ASCII"), reverse: false) ?? ""
+		let words = latin.split(whereSeparator: { !($0.isASCII && ($0.isLetter || $0.isNumber)) })
+		let label = String(words.joined(separator: "-").prefix(48))
+		return label.isEmpty ? fallback : label
 	}
 
 	static func normalizeMemberName(_ name: String) throws -> String {

@@ -73,6 +73,10 @@
 		B10A000528C00001000CA005 /* ScanKit.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10A000128C00001000CA001 /* ScanKit.swift */; };
 		B10A001128C00001000CA011 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = B10A001028C00001000CA010 /* PrivacyInfo.xcprivacy */; };
 		B10A001228C00001000CA012 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = B10A001028C00001000CA010 /* PrivacyInfo.xcprivacy */; };
+		F53A000428D00001000CA004 /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = F53A000128D00001000CA001 /* InfoPlist.strings */; };
+		F53A000828D00001000CA008 /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = F53A000528D00001000CA005 /* Localizable.strings */; };
+		F53A000C28D00001000CA00C /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = F53A000928D00001000CA009 /* Localizable.strings */; };
+		F53A001428D00001000CA014 /* AppShortcuts.strings in Resources */ = {isa = PBXBuildFile; fileRef = F53A001028D00001000CA010 /* AppShortcuts.strings */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -177,6 +181,18 @@
 		F710000928A0000100CA0019 /* ScanExportView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanExportView.swift; sourceTree = "<group>"; };
 		F710000A28A0000100CA001A /* ScanIdentityExport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanIdentityExport.swift; sourceTree = "<group>"; };
 		B10A001028C00001000CA010 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		F53A000228D00001000CA002 /* en */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		F53A000328D00001000CA003 /* zh-Hans */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/InfoPlist.strings"; sourceTree = "<group>"; };
+		F53A000628D00001000CA006 /* en */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/Localizable.strings; sourceTree = "<group>"; };
+		F53A000728D00001000CA007 /* zh-Hans */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/Localizable.strings"; sourceTree = "<group>"; };
+		F53A000A28D00001000CA00A /* en */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/Localizable.strings; sourceTree = "<group>"; };
+		F53A000B28D00001000CA00B /* zh-Hans */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/Localizable.strings"; sourceTree = "<group>"; };
+		F53A000D28D00001000CA00D /* zh-Hant */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.plist.strings; name = "zh-Hant"; path = "zh-Hant.lproj/InfoPlist.strings"; sourceTree = "<group>"; };
+		F53A000E28D00001000CA00E /* zh-Hant */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.plist.strings; name = "zh-Hant"; path = "zh-Hant.lproj/Localizable.strings"; sourceTree = "<group>"; };
+		F53A000F28D00001000CA00F /* zh-Hant */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.plist.strings; name = "zh-Hant"; path = "zh-Hant.lproj/Localizable.strings"; sourceTree = "<group>"; };
+		F53A001128D00001000CA011 /* en */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/AppShortcuts.strings; sourceTree = "<group>"; };
+		F53A001228D00001000CA012 /* zh-Hans */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/AppShortcuts.strings"; sourceTree = "<group>"; };
+		F53A001328D00001000CA013 /* zh-Hant */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.plist.strings; name = "zh-Hant"; path = "zh-Hant.lproj/AppShortcuts.strings"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -257,6 +273,9 @@
 				A325C2CC288DCAEF00E83CF6 /* Info.plist */,
 				A30E5C98288A2FF50099985F /* scanner.entitlements */,
 				B10A001028C00001000CA010 /* PrivacyInfo.xcprivacy */,
+				F53A000128D00001000CA001 /* InfoPlist.strings */,
+				F53A000528D00001000CA005 /* Localizable.strings */,
+				F53A001028D00001000CA010 /* AppShortcuts.strings */,
 				A3B56FD92C99F2CF00EF29FE /* Views */,
 				A30FC7462894799300C75CFB /* Buttons */,
 				A30FC7392891ACE100C75CFB /* Data */,
@@ -337,6 +356,7 @@
 				A3233D3728BC49B60088268F /* ScannerWidget.intentdefinition */,
 				A3233D3828BC49B60088268F /* Assets.xcassets */,
 				A3233D3A28BC49B70088268F /* Info.plist */,
+				F53A000928D00001000CA009 /* Localizable.strings */,
 			);
 			path = ScannerWidget;
 			sourceTree = "<group>";
@@ -482,12 +502,13 @@
 			};
 			buildConfigurationList = A30E5C85288A2FF40099985F /* Build configuration list for PBXProject "YunxinScanner" */;
 			compatibilityVersion = "Xcode 14.0";
-			developmentRegion = "zh-Hans";
+			developmentRegion = en;
 			hasScannedForEncodings = 0;
 			knownRegions = (
 				en,
 				Base,
 				"zh-Hans",
+				"zh-Hant",
 			);
 			mainGroup = A30E5C81288A2FF40099985F;
 			packageReferences = (
@@ -512,6 +533,9 @@
 				A30E5C9B288A2FF50099985F /* Preview Assets.xcassets in Resources */,
 				A30E5C97288A2FF50099985F /* Assets.xcassets in Resources */,
 				B10A001128C00001000CA011 /* PrivacyInfo.xcprivacy in Resources */,
+				F53A000428D00001000CA004 /* InfoPlist.strings in Resources */,
+				F53A000828D00001000CA008 /* Localizable.strings in Resources */,
+				F53A001428D00001000CA014 /* AppShortcuts.strings in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -537,6 +561,7 @@
 				A3233D4F28BEE12C0088268F /* Assets.xcassets in Resources */,
 				A3233D3928BC49B70088268F /* Assets.xcassets in Resources */,
 				B10A001228C00001000CA012 /* PrivacyInfo.xcprivacy in Resources */,
+				F53A000C28D00001000CA00C /* Localizable.strings in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -647,6 +672,49 @@
 			targetProxy = A3233D3D28BC49B70088268F /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
+
+/* Begin PBXVariantGroup section */
+		F53A000128D00001000CA001 /* InfoPlist.strings */ = {
+			isa = PBXVariantGroup;
+			children = (
+				F53A000228D00001000CA002 /* en */,
+				F53A000328D00001000CA003 /* zh-Hans */,
+				F53A000D28D00001000CA00D /* zh-Hant */,
+			);
+			name = InfoPlist.strings;
+			sourceTree = "<group>";
+		};
+		F53A000528D00001000CA005 /* Localizable.strings */ = {
+			isa = PBXVariantGroup;
+			children = (
+				F53A000628D00001000CA006 /* en */,
+				F53A000728D00001000CA007 /* zh-Hans */,
+				F53A000E28D00001000CA00E /* zh-Hant */,
+			);
+			name = Localizable.strings;
+			sourceTree = "<group>";
+		};
+		F53A000928D00001000CA009 /* Localizable.strings */ = {
+			isa = PBXVariantGroup;
+			children = (
+				F53A000A28D00001000CA00A /* en */,
+				F53A000B28D00001000CA00B /* zh-Hans */,
+				F53A000F28D00001000CA00F /* zh-Hant */,
+			);
+			name = Localizable.strings;
+			sourceTree = "<group>";
+		};
+		F53A001028D00001000CA010 /* AppShortcuts.strings */ = {
+			isa = PBXVariantGroup;
+			children = (
+				F53A001128D00001000CA011 /* en */,
+				F53A001228D00001000CA012 /* zh-Hans */,
+				F53A001328D00001000CA013 /* zh-Hant */,
+			);
+			name = AppShortcuts.strings;
+			sourceTree = "<group>";
+		};
+/* End PBXVariantGroup section */
 
 /* Begin XCBuildConfiguration section */
 		A30E5CB2288A2FF50099985F /* Debug */ = {
@@ -775,14 +843,14 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = scanner/scanner.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 9;
+				CURRENT_PROJECT_VERSION = 10;
 				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_ASSET_PATHS = "\"scanner/Preview Content\"";
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = scanner/Info.plist;
-				INFOPLIST_KEY_CFBundleDisplayName = "云鑫全能扫描";
+				INFOPLIST_KEY_CFBundleDisplayName = "Yunxin Scan";
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
 				INFOPLIST_KEY_NSCameraUsageDescription = "用于拍摄和扫描纸质文件、收据与笔记";
 				INFOPLIST_KEY_NSFaceIDUsageDescription = "用于锁定资料库和重要扫描件";
@@ -795,7 +863,7 @@
 				LD_RUNPATH_SEARCH_PATHS = "@executable_path/Frameworks";
 				"LD_RUNPATH_SEARCH_PATHS[sdk=macosx*]" = "@executable_path/../Frameworks";
 				MACOSX_DEPLOYMENT_TARGET = 12.3;
-				MARKETING_VERSION = 1.1.3;
+				MARKETING_VERSION = 1.1.4;
 				PRODUCT_BUNDLE_IDENTIFIER = com.yunxin.scanner;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = auto;
@@ -815,14 +883,14 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_ENTITLEMENTS = scanner/scanner.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 9;
+				CURRENT_PROJECT_VERSION = 10;
 				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_ASSET_PATHS = "\"scanner/Preview Content\"";
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = scanner/Info.plist;
-				INFOPLIST_KEY_CFBundleDisplayName = "云鑫全能扫描";
+				INFOPLIST_KEY_CFBundleDisplayName = "Yunxin Scan";
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
 				INFOPLIST_KEY_NSCameraUsageDescription = "用于拍摄和扫描纸质文件、收据与笔记";
 				INFOPLIST_KEY_NSFaceIDUsageDescription = "用于锁定资料库和重要扫描件";
@@ -835,7 +903,7 @@
 				LD_RUNPATH_SEARCH_PATHS = "@executable_path/Frameworks";
 				"LD_RUNPATH_SEARCH_PATHS[sdk=macosx*]" = "@executable_path/../Frameworks";
 				MACOSX_DEPLOYMENT_TARGET = 12.3;
-				MARKETING_VERSION = 1.1.3;
+				MARKETING_VERSION = 1.1.4;
 				PRODUCT_BUNDLE_IDENTIFIER = com.yunxin.scanner;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = auto;
@@ -853,12 +921,12 @@
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 9;
+				CURRENT_PROJECT_VERSION = 10;
 				DEAD_CODE_STRIPPING = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 				MACOSX_DEPLOYMENT_TARGET = 12.4;
-				MARKETING_VERSION = 1.1.3;
+				MARKETING_VERSION = 1.1.4;
 				PRODUCT_BUNDLE_IDENTIFIER = com.yunxin.scanner.tests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = auto;
@@ -875,12 +943,12 @@
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 9;
+				CURRENT_PROJECT_VERSION = 10;
 				DEAD_CODE_STRIPPING = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 				MACOSX_DEPLOYMENT_TARGET = 12.4;
-				MARKETING_VERSION = 1.1.3;
+				MARKETING_VERSION = 1.1.4;
 				PRODUCT_BUNDLE_IDENTIFIER = com.yunxin.scanner.tests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = auto;
@@ -896,12 +964,12 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 9;
+				CURRENT_PROJECT_VERSION = 10;
 				DEAD_CODE_STRIPPING = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 				MACOSX_DEPLOYMENT_TARGET = 12.4;
-				MARKETING_VERSION = 1.1.3;
+				MARKETING_VERSION = 1.1.4;
 				PRODUCT_BUNDLE_IDENTIFIER = com.yunxin.scanner.uitests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = auto;
@@ -917,12 +985,12 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 9;
+				CURRENT_PROJECT_VERSION = 10;
 				DEAD_CODE_STRIPPING = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
 				MACOSX_DEPLOYMENT_TARGET = 12.4;
-				MARKETING_VERSION = 1.1.3;
+				MARKETING_VERSION = 1.1.4;
 				PRODUCT_BUNDLE_IDENTIFIER = com.yunxin.scanner.uitests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = auto;
@@ -941,7 +1009,7 @@
 				ASSETCATALOG_COMPILER_WIDGET_BACKGROUND_COLOR_NAME = WidgetBackground;
 				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 9;
+				CURRENT_PROJECT_VERSION = 10;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = ScannerWidget/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = "云鑫全能扫描";
@@ -952,7 +1020,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 1.1.3;
+				MARKETING_VERSION = 1.1.4;
 				PRODUCT_BUNDLE_IDENTIFIER = com.yunxin.scanner.widget;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
@@ -971,7 +1039,7 @@
 				ASSETCATALOG_COMPILER_WIDGET_BACKGROUND_COLOR_NAME = WidgetBackground;
 				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 9;
+				CURRENT_PROJECT_VERSION = 10;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = ScannerWidget/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = "云鑫全能扫描";
@@ -982,7 +1050,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 1.1.3;
+				MARKETING_VERSION = 1.1.4;
 				PRODUCT_BUNDLE_IDENTIFIER = com.yunxin.scanner.widget;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;

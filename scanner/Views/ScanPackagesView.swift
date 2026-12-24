@@ -191,7 +191,7 @@ struct ScanPackagesView: View {
 								Image(systemName: "doc.text.magnifyingglass").foregroundColor(ScanTheme.gold)
 								VStack(alignment: .leading, spacing: 4) {
 									Text(package.name ?? L10n.t("材料包", "Package")).font(.system(size: 16, weight: .semibold)).foregroundColor(ScanTheme.ink)
-									Text(L10n.t("\(package.itemsArray.count) 个清单条目", "\(package.itemsArray.count) checklist items")).font(.system(size: 13)).foregroundColor(ScanTheme.muted)
+									Text(L10n.t("\(package.itemsArray.count) 个清单条目", L10n.count(package.itemsArray.count, "checklist item"))).font(.system(size: 13)).foregroundColor(ScanTheme.muted)
 								}
 								Spacer()
 								Image(systemName: "chevron.right").font(.system(size: 12, weight: .semibold)).foregroundColor(ScanTheme.muted)
@@ -249,7 +249,7 @@ private struct ScanPackageDetailView: View {
 	@State private var titleDrafts: [NSManagedObjectID: String] = [:]
 	@State private var packagePhotoItems: [PhotosPickerItem] = []
 	@State private var newItemTitle = ""
-	@State private var purpose = L10n.t("仅用于办理业务", "For the stated business purpose only")
+	@State private var purpose = L10n.t("仅用于办理业务", "For this application only")
 	@State private var purposeConfirmed = false
 	@State private var isAuthorizing = false
 	@State private var isPreparing = false
@@ -403,7 +403,7 @@ private struct ScanPackageDetailView: View {
 			Button(L10n.t("返回补齐材料", "Go back and add materials"), role: .cancel) { exportRequestState.cancelOrInvalidate() }
 				.accessibilityIdentifier("packages.missing.cancel")
 		} message: {
-			Text(missingItems.map { $0.title ?? "" }.joined(separator: "、"))
+			Text(missingItems.map { $0.title ?? "" }.joined(separator: L10n.t("、", ", ")))
 		}
 		.confirmationDialog(L10n.t("删除材料包？", "Delete this package?"), isPresented: $showDeletePackageConfirmation, titleVisibility: .visible) {
 			Button(L10n.t("删除清单", "Delete checklist"), role: .destructive) {

@@ -419,7 +419,7 @@ struct ScanExportSheet: View {
 					ForEach(request.pages, id: \.pageID) { reference in
 						if let page = scan.capturesArray.first(where: { $0.id == reference.pageID }), let image = page.image {
 							VStack(alignment: .leading, spacing: 6) {
-								Text(L10n.t("第 \(Int(page.order) + 1) 页", "Page \(Int(page.order) + 1)"))
+								Text(L10n.t("第 \(page.pageNumber) 页", "Page \(page.pageNumber)"))
 								Image(uiImage: image).resizable().scaledToFit().frame(maxHeight: 240)
 							}
 						}
@@ -681,18 +681,24 @@ struct ScanExportSheet: View {
 			if let exportTaskID {
 				try? exportTaskStore.update(exportTaskID) { $0.state = error.isCancellation ? .paused : .failed }
 			}
-			if request.identityLayout != nil && (error.pageReference != nil || error.isCancellation) {
+			if request.identityLayout != nil && ((error.pageReference != nil && !error.isContentFailure) || error.isCancellation) {
 				status = L10n.t("核对的页面已变化，请返回重新核对。", "A reviewed page changed. Return and review again.")
 			} else if case .pageFailed(_, .ocrReviewRequired) = error {
 				manualReviewRequired = true
 				status = L10n.t("需要逐页复核原图后才能生成证件导出文件。", "Review each original identity page before preparing this export.")
 			} else if !Task.isCancelled && !error.isCancellation {
-				status = L10n.t("预览文件生成失败：\(error.localizedDescription)", "Could not prepare preview: \(error.localizedDescription)")
+				let failedPage = error.pageReference.flatMap { reference in scan?.capturesArray.first(where: { $0.id == reference.pageID }) }
+				let page = failedPage.map { L10n.t("第 \($0.pageNumber) 页：", "Page \($0.pageNumber): ") } ?? ""
+				status = L10n.t("预览文件生成失败：\(page)\(error.localizedDescription)", "Could not prepare preview: \(page)\(error.localizedDescription)")
 			}
 		} catch is CancellationError {
 			if prepareGeneration == generation, isVisible, taskKey == generationTaskKey, let exportTaskID {
 				try? exportTaskStore.update(exportTaskID) { $0.state = .paused }
 			}
+		} catch let error as CocoaError where error.code == .fileWriteOutOfSpace {
+			guard !Task.isCancelled, prepareGeneration == generation, isVisible, taskKey == generationTaskKey else { return }
+			if let exportTaskID { try? exportTaskStore.update(exportTaskID) { $0.state = .failed } }
+			status = L10n.t("存储空间不足，无法生成导出文件。请清理空间后重试。", "Not enough storage to prepare the export. Free up space and try again.")
 		} catch {
 			guard !Task.isCancelled, prepareGeneration == generation, isVisible, taskKey == generationTaskKey else { return }
 			if let exportTaskID { try? exportTaskStore.update(exportTaskID) { $0.state = .failed } }
@@ -916,6 +922,10 @@ struct ScanExportSheet: View {
 
 	private func cancelFolderSave() {
 		guard let artifact = workflowState.activeArtifact else { return }
+		guard workflowState.currentArtifact?.id == artifact.id else {
+			finishConsumer(artifact.id, service: service, message: nil)
+			return
+		}
 		_ = workflowState.cancelConsumer(artifact.id)
 	}
 }

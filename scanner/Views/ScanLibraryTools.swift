@@ -116,8 +116,7 @@ struct ScanLibraryToolsView: View {
 		} message: { Text(alertMessage ?? "") }
 		.onChange(of: accessSession.generation) { _ in
 			accessGrants.removeAll()
-			selectedFolderID = nil
-			selectedTags = []
+			selectedTags = ScanLibraryTools.tagFilter(selectedTags, retainingTagsOf: Array(scans))
 		}
 	}
 
@@ -162,7 +161,7 @@ struct ScanLibraryToolsView: View {
 							.accessibilityIdentifier("library.folder.assign.\(scan.id?.uuidString.lowercased() ?? "missing").\(folder.id?.uuidString.lowercased() ?? "missing")")
 					}
 				} label: {
-					Label(scan.folder?.name ?? L10n.t("归档", "File"), systemImage: "folder")
+					Label(scan.folder?.name ?? L10n.t("归档", "Add to folder"), systemImage: "folder")
 						.font(.system(size: 13, weight: .medium))
 				}
 				.accessibilityIdentifier("library.folder.assignment.\(scan.id?.uuidString.lowercased() ?? "missing")")
@@ -186,7 +185,7 @@ struct ScanLibraryToolsView: View {
 	}
 
 	private func saveTags(_ value: String, for scan: Scan) -> Bool {
-		let tags = value.split(separator: ",").map(String.init)
+		let tags = ScanLibraryTools.splitTags(value)
 		let saved = ScanLibraryTools.setTags(tags, for: scan, access: accessSession, grant: scan.id.flatMap { accessGrants[$0] }, in: context)
 		if !saved { alertMessage = L10n.t("标签未保存，输入内容已保留。", "Tags were not saved. Your input is still here.") }
 		return saved
@@ -227,5 +226,11 @@ private struct ScanTagEditor: View {
 			Button(L10n.t("保存标签", "Save tags")) { _ = onSave(value) }
 				.accessibilityIdentifier("library.tags.save")
 		}
+	}
+}
+
+extension ScanLibraryTools {
+	static func splitTags(_ value: String) -> [String] {
+		value.components(separatedBy: CharacterSet(charactersIn: ",，、;；"))
 	}
 }

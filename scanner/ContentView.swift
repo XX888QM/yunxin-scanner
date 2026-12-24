@@ -16,10 +16,23 @@ struct ContentView: View {
 	@ObservedObject private var cameraScanner = CameraScanViewModel.shared
 	@StateObject private var editorPresentation = ScanEditorPresentation()
 
-	private var libraryAvailable: Bool {
-		PersistenceController.shared.loadError == nil && settings.privacyAccepted
-			&& (!settings.faceIDLockApp || loading.libraryUnlocked)
+	enum Root: Equatable {
+		case storeError, consent, locked, library
 	}
+
+	static func root(storeFailed: Bool, privacyAccepted: Bool, appLock: Bool, libraryUnlocked: Bool) -> Root {
+		if storeFailed { return .storeError }
+		if !privacyAccepted { return .consent }
+		if appLock && !libraryUnlocked { return .locked }
+		return .library
+	}
+
+	private var currentRoot: Root {
+		Self.root(storeFailed: PersistenceController.shared.loadError != nil, privacyAccepted: settings.privacyAccepted,
+			appLock: settings.faceIDLockApp, libraryUnlocked: loading.libraryUnlocked)
+	}
+
+	private var libraryAvailable: Bool { currentRoot == .library }
 
 	private var editorSheet: Binding<ScanEditorPresentation.Item?> {
 		let presentationID = editorPresentation.item?.id
@@ -36,13 +49,14 @@ struct ContentView: View {
 	
 	var body: some View {
 		Group {
-			if PersistenceController.shared.loadError != nil {
+			switch currentRoot {
+			case .storeError:
 				StoreLoadErrorView()
-			} else if !settings.privacyAccepted {
+			case .consent:
 				PrivacyConsentView()
-			} else if settings.faceIDLockApp && !loading.libraryUnlocked {
+			case .locked:
 				LockedGateView(onUnlock: { requestUnlock(automatic: false) })
-			} else {
+			case .library:
 				libraryScene.environmentObject(editorPresentation)
 			}
 		}
@@ -50,6 +64,7 @@ struct ContentView: View {
 		.sheet(item: editorSheet) { item in
 			ScanEditorSheet(item: item, presentation: editorPresentation)
 		}
+		.environment(\.locale, settings.locale)
 		.onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)
 			.merge(with: NotificationCenter.default.publisher(for: UIScene.willDeactivateNotification))) { notification in
 			applicationDidChange(.inactive, notification: notification)
@@ -82,7 +97,7 @@ struct ContentView: View {
 			requestUnlock(automatic: true)
 		} else if phase == .background {
 			CameraScanViewModel.shared.willDismissModals(pausingImport: true)
-			SharePresenter.dismissModals()
+			if !CameraScanViewModel.shared.keepsCameraOpen { SharePresenter.dismissModals() }
 			loading.lockLibrary()
 			ScanAuth.markLocked()
 		} else if settings.faceIDLockApp && !ScanAuth.shouldIgnoreSceneLock {
@@ -153,6 +168,10 @@ struct ContentView: View {
 	func requestUnlock(automatic: Bool) {
 		guard editorPresentation.isForegroundActive, settings.privacyAccepted,
 			  settings.faceIDLockApp, !loading.libraryUnlocked else { return }
+		guard automatic || ScanAuth.isAvailable else {
+			loading.presentError(.biometryUnavailable)
+			return
+		}
 		let accessSession = ScanAccessSession.shared
 		Task {
 			try? await accessSession.authorizeLibrary(
@@ -304,7 +323,7 @@ private struct ScanEditorSheet: View {
 			case let .ocr(page, draft):
 				guard draft.matches(page, of: item.scan) else { close(); return }
 			case let .receipt(draft, _):
-				guard draft.matchesOriginalReceipt(item.scan) else { isStale = true; return }
+				guard draft.matchesOriginalReceipt(item.scan) || draft.rebase(onto: item.scan) else { isStale = true; return }
 			}
 			grant = renewed
 		} catch {
@@ -383,7 +402,7 @@ struct LockedGateView: View {
 					.padding(.bottom, 10)
 				
 				Text(L10n.t(
-					"你的扫描件已加密保护，验证身份后即可查看。",
+					"你的扫描件已受保护，验证身份后即可查看。",
 					"Your scans are protected. Verify your identity to continue."
 				))
 				.font(.system(size: 16))

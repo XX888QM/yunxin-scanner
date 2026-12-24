@@ -79,6 +79,13 @@ final class ScanSpotlightRepair: NSObject, CSSearchableIndexDelegate {
 	private var passActive = false
 	private var retryWork: DispatchWorkItem?
 	private var retryAttempt = 0
+	private var deferredPass: DispatchWorkItem?
+	private var lastPassStart = -TimeInterval.infinity
+	private var urgent = false
+	private var walkedToken: NSPersistentHistoryToken?
+	private var passSnapshot: [Int]?
+	private var publishedSnapshot: [Int]?
+	static let minimumPassInterval: TimeInterval = 2
 	private var observedAppLock: Bool
 	private var settingsRevision: UInt64 = 0
 	private var passSettingsRevision: UInt64?
@@ -89,6 +96,7 @@ final class ScanSpotlightRepair: NSObject, CSSearchableIndexDelegate {
 	var willIndexItemsForTesting: (([CSSearchableItem]) -> Void)?
 	var enumerationFailureForTesting: ((String) -> Error?)?
 	var retryScheduledForTesting: ((Int, TimeInterval) -> Void)?
+	var usesStubbedIndexForTesting = false
 	#endif
 
 	init(coordinator: NSPersistentStoreCoordinator, delegate: ScanSpotlightDelegate) {
@@ -161,7 +169,10 @@ final class ScanSpotlightRepair: NSObject, CSSearchableIndexDelegate {
 			})
 			#if !WIDGET
 			observers.append(center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: nil) { [weak self] _ in
-				self?.enqueueFullRebuild()
+				self?.resumePendingRebuild()
+			})
+			observers.append(center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil) { [weak self] _ in
+				self?.resumePendingRebuild()
 			})
 			#endif
 			dirty = true
@@ -208,6 +219,8 @@ final class ScanSpotlightRepair: NSObject, CSSearchableIndexDelegate {
 		observers.removeAll()
 		retryWork?.cancel()
 		retryWork = nil
+		deferredPass?.cancel()
+		deferredPass = nil
 		dirty = false
 		pendingAcknowledgements.removeAll()
 		requestedIndex = nil
@@ -249,13 +262,21 @@ final class ScanSpotlightRepair: NSObject, CSSearchableIndexDelegate {
 			if let ids = info[key] as? Set<NSManagedObjectID> { identifiers.formUnion(ids) }
 		}
 		guard !identifiers.isEmpty else { return }
-		enqueueFullRebuild()
+		enqueueChange(coordinator.currentPersistentHistoryToken(fromStores: nil))
 	}
 
 	private func remoteStoreDidChange(_ note: Notification) {
 		guard let expected = storeUUID,
 		      note.userInfo?[NSStoreUUIDKey] as? String == expected else { return }
-		enqueueFullRebuild()
+		enqueueChange(note.userInfo?[NSPersistentHistoryTokenKey] as? NSPersistentHistoryToken)
+	}
+
+	private func enqueueChange(_ token: NSPersistentHistoryToken?) {
+		queue.async { [weak self] in
+			guard let self, self.started, !self.stopped else { return }
+			if let token, token == self.walkedToken { return }
+			self.markDirtyLocked(urgent: false)
+		}
 	}
 
 	private func enqueueFullRebuild() {
@@ -265,12 +286,43 @@ final class ScanSpotlightRepair: NSObject, CSSearchableIndexDelegate {
 		}
 	}
 
-	private func markDirtyLocked() {
+	func resumePendingRebuild() {
+		queue.async { [weak self] in
+			guard let self, self.started, !self.stopped, self.dirty else { return }
+			self.markDirtyLocked()
+		}
+	}
+
+	private func markDirtyLocked(urgent isUrgent: Bool = true) {
 		dirty = true
+		if isUrgent { urgent = true }
 		retryAttempt = 0
 		retryWork?.cancel()
 		retryWork = nil
-		scheduleLocked()
+		requestPassLocked()
+	}
+
+	private func requestPassLocked() {
+		guard started, !stopped, !running, dirty else { return }
+		let wait = urgent ? 0 : Self.minimumPassInterval - (ProcessInfo.processInfo.systemUptime - lastPassStart)
+		guard wait > 0 else {
+			deferredPass?.cancel()
+			deferredPass = nil
+			scheduleLocked()
+			return
+		}
+		guard deferredPass == nil else { return }
+		publishedSnapshot = nil
+		if let ownedDomain, let ownedIndex {
+			ownedIndex.deleteSearchableItems(withDomainIdentifiers: [ownedDomain]) { _ in }
+		}
+		let work = DispatchWorkItem { [weak self] in
+			guard let self else { return }
+			self.deferredPass = nil
+			self.scheduleLocked()
+		}
+		deferredPass = work
+		queue.asyncAfter(deadline: .now() + wait, execute: work)
 	}
 
 	private func scheduleLocked() {
@@ -279,6 +331,9 @@ final class ScanSpotlightRepair: NSObject, CSSearchableIndexDelegate {
 		passActive = true
 		inFlightPass.enter()
 		dirty = false
+		urgent = false
+		lastPassStart = ProcessInfo.processInfo.systemUptime
+		passSnapshot = nil
 		passSettingsRevision = settingsRevision
 		guard let storePrefix, let ownedDomain, let ownedIndex else {
 			finishPass(NSError(domain: "com.yunxin.scanner.spotlight-repair", code: 1, userInfo: [NSLocalizedDescriptionKey: "Expected exactly one persistent store with a UUID"]))
@@ -291,8 +346,14 @@ final class ScanSpotlightRepair: NSObject, CSSearchableIndexDelegate {
 		}
 		let targetIndex = requestedIndex ?? ownedIndex
 		context.perform { [self] in
+			let token = self.coordinator.currentPersistentHistoryToken(fromStores: nil)
+			self.queue.sync {
+				if !self.urgent { self.dirty = false }
+				self.walkedToken = token
+			}
 			self.context.reset()
 			do {
+				var fingerprint = 0
 				let items: [CSSearchableItem]
 				if case .cleanupOnly = self.mode {
 					items = []
@@ -301,14 +362,29 @@ final class ScanSpotlightRepair: NSObject, CSSearchableIndexDelegate {
 					items = objectIDs.compactMap { id -> CSSearchableItem? in
 						guard let object = try? self.context.existingObject(with: id),
 						      let attributeSet = self.attributes?.attributeSet(for: object) else { return nil }
-						return CSSearchableItem(uniqueIdentifier: id.uriRepresentation().absoluteString, domainIdentifier: ownedDomain, attributeSet: attributeSet)
+						let identifier = id.uriRepresentation().absoluteString
+						var hasher = Hasher()
+						hasher.combine(identifier)
+						hasher.combine(attributeSet.title)
+						hasher.combine(attributeSet.contentDescription)
+						fingerprint ^= hasher.finalize()
+						return CSSearchableItem(uniqueIdentifier: identifier, domainIdentifier: ownedDomain, attributeSet: attributeSet)
 					}
 				}
+				let snapshot = [fingerprint, items.count]
 				self.queue.async {
 					guard self.started, !self.stopped else { self.finishPass(nil); return }
 					#if DEBUG
 					self.afterItemsBuiltForTesting?()
 					#endif
+					if case .rebuild = self.mode, self.requestedIndex == nil {
+						self.passSnapshot = snapshot
+						if snapshot == self.publishedSnapshot, self.currentPassMayPublishItems() {
+							self.finishPass(nil)
+							return
+						}
+					}
+					self.publishedSnapshot = nil
 					self.deleteOwnedDomain(ownedDomain, on: ownedIndex) { ownedDeleteError in
 						guard self.started, !self.stopped else { self.finishPass(nil); return }
 						if let ownedDeleteError { self.finishPass(ownedDeleteError); return }
@@ -354,6 +430,12 @@ final class ScanSpotlightRepair: NSObject, CSSearchableIndexDelegate {
 	}
 
 	private func deleteOwnedDomain(_ domain: String, on index: CSSearchableIndex, completion: @escaping (Error?) -> Void) {
+		#if DEBUG
+		if usesStubbedIndexForTesting {
+			queue.async { completion(nil) }
+			return
+		}
+		#endif
 		index.deleteSearchableItems(withDomainIdentifiers: [domain]) { [weak self] error in
 			guard let self else { return }
 			self.queue.async {
@@ -377,6 +459,10 @@ final class ScanSpotlightRepair: NSObject, CSSearchableIndexDelegate {
 		#if DEBUG
 		if let error = enumerationFailureForTesting?(domain) {
 			completion(.failure(error))
+			return
+		}
+		if usesStubbedIndexForTesting {
+			completion(.success(([], 0)))
 			return
 		}
 		#endif
@@ -472,6 +558,10 @@ final class ScanSpotlightRepair: NSObject, CSSearchableIndexDelegate {
 		guard currentPassMayPublishItems() else { completion(nil); return }
 		#if DEBUG
 		willIndexItemsForTesting?(items)
+		if usesStubbedIndexForTesting {
+			completion(nil)
+			return
+		}
 		#endif
 		index.indexSearchableItems(items) { [weak self] error in
 			guard let self else { return }
@@ -513,7 +603,8 @@ final class ScanSpotlightRepair: NSObject, CSSearchableIndexDelegate {
 			}
 			if let passRevision = self.passSettingsRevision, passRevision != self.settingsRevision { self.dirty = true }
 			self.passSettingsRevision = nil
-			guard !self.dirty else { self.scheduleLocked(); return }
+			self.publishedSnapshot = self.dirty ? nil : self.passSnapshot
+			guard !self.dirty else { self.requestPassLocked(); return }
 			self.retryAttempt = 0
 			self.retryWork?.cancel()
 			self.retryWork = nil
@@ -678,15 +769,25 @@ struct PersistenceController {
 			spotlightRepair = ScanSpotlightRepair(coordinator: container.persistentStoreCoordinator, delegate: spotlightIndexer)
 			spotlightRepair?.start()
 			#if !WIDGET
-			Task { [self] in
-				do { try await purgeExpiredTrash() }
-				catch {
-					let failure = error as NSError
-					NSLog("[ScanTrash] Cleanup deferred (domain=%@ code=%ld)", failure.domain, failure.code)
+			Task { @MainActor [self] in
+				ScanSyncStatus.shared.start(container: container)
+				ScanSyncStatus.shared.purgeTrashWhenRemoteStateIsKnown(for: container) {
+					Task {
+						do { try await purgeExpiredTrash() }
+						catch {
+							let failure = error as NSError
+							NSLog("[ScanTrash] Cleanup deferred (domain=%@ code=%ld)", failure.domain, failure.code)
+						}
+					}
 				}
 			}
 			#endif
 		}
+		#if !WIDGET
+		if failure == nil, loadError == nil, !inMemory, !normalizationRequired, let storeURL = description?.url {
+			DispatchQueue.global(qos: .utility).async { Self.removeMigrationBackups(for: storeURL) }
+		}
+		#endif
 	}
 
 	static func storeState(coordinator: NSPersistentStoreCoordinator, isTemporary: Bool = false, fallbackError: NSError? = nil) -> LocalStoreState {
@@ -725,6 +826,7 @@ struct PersistenceController {
 		let directory = storeURL.deletingLastPathComponent()
 		let originalName = storeURL.deletingPathExtension().lastPathComponent
 		let fileExtension = storeURL.pathExtension.isEmpty ? "sqlite" : storeURL.pathExtension
+		removeMigrationBackups(for: storeURL, incompleteOnly: true)
 		let uniqueName = "\(originalName).pre-migration-\(version)-\(UUID().uuidString).\(fileExtension)"
 		let backupURL = directory.appendingPathComponent(uniqueName)
 		let supportDirectory = directory.appendingPathComponent(".\(backupURL.deletingPathExtension().lastPathComponent)_SUPPORT", isDirectory: true)
@@ -749,18 +851,48 @@ struct PersistenceController {
 			at: storeURL,
 			options: [NSReadOnlyPersistentStoreOption: true]
 		)
-		// Read-only migration honors file protection at creation; DELETE avoids weaker WAL/SHM artifacts.
-		let backupStore = try coordinator.migratePersistentStore(
-			sourceStore,
-			to: backupURL,
-			options: [
-				NSPersistentStoreFileProtectionKey: FileProtectionType.complete,
-				NSSQLitePragmasOption: ["journal_mode": "DELETE"]
-			],
-			type: .sqlite
-		)
-		try coordinator.remove(backupStore)
-		try protectMigrationBackup(backupURL, sourceURL: storeURL, supportDirectory: supportDirectory)
+		let incompleteMarker = directory.appendingPathComponent(uniqueName + ".incomplete")
+		do {
+			try Data().write(to: incompleteMarker)
+			// Read-only migration honors file protection at creation; DELETE avoids weaker WAL/SHM artifacts.
+			let backupStore = try coordinator.migratePersistentStore(
+				sourceStore,
+				to: backupURL,
+				options: [
+					NSPersistentStoreFileProtectionKey: FileProtectionType.complete,
+					NSSQLitePragmasOption: ["journal_mode": "DELETE"]
+				],
+				type: .sqlite
+			)
+			try coordinator.remove(backupStore)
+			try protectMigrationBackup(backupURL, sourceURL: storeURL, supportDirectory: supportDirectory)
+			try FileManager.default.removeItem(at: incompleteMarker)
+		} catch {
+			removeMigrationBackupFiles(named: uniqueName, in: directory)
+			throw error
+		}
+	}
+
+	static func removeMigrationBackups(for storeURL: URL, incompleteOnly: Bool = false) {
+		let directory = storeURL.deletingLastPathComponent()
+		let prefix = "\(storeURL.deletingPathExtension().lastPathComponent).pre-migration-"
+		guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return }
+		if incompleteOnly {
+			for marker in names where marker.hasPrefix(prefix) && marker.hasSuffix(".incomplete") {
+				removeMigrationBackupFiles(named: String(marker.dropLast(".incomplete".count)), in: directory)
+			}
+		} else {
+			for name in names where name.hasPrefix(prefix) || name.hasPrefix("." + prefix) {
+				try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
+			}
+		}
+	}
+
+	private static func removeMigrationBackupFiles(named backupName: String, in directory: URL) {
+		let supportName = ".\((backupName as NSString).deletingPathExtension)_SUPPORT"
+		for name in [backupName, backupName + "-wal", backupName + "-shm", backupName + "-journal", supportName, backupName + ".incomplete"] {
+			try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
+		}
 	}
 
 	private static func protectMigrationBackup(_ backupURL: URL, sourceURL: URL, supportDirectory: URL) throws {
@@ -892,9 +1024,14 @@ struct PersistenceController {
 		let context = container.newBackgroundContext()
 		try await context.perform {
 			context.mergePolicy = NSErrorMergePolicy
+			context.stalenessInterval = 0
 			let request = Scan.fetchRequest()
 			request.predicate = NSPredicate(format: "deletedAt != nil AND deletedAt < %@", cutoff as NSDate)
-			try context.fetch(request).forEach(context.delete)
+			for scan in try context.fetch(request) {
+				context.refresh(scan, mergeChanges: false)
+				guard let deletedAt = scan.deletedAt, deletedAt < cutoff else { continue }
+				context.delete(scan)
+			}
 			if context.hasChanges { try context.save() }
 			context.reset()
 

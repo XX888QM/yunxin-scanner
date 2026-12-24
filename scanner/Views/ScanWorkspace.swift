@@ -25,6 +25,12 @@ struct ScanTitleDraft {
 	mutating func didSave() { pendingValue = nil }
 }
 
+extension ScanUserError {
+	static func actionFailed(_ error: Error) -> ScanUserError {
+		.cameraFailed((error as? LocalizedError)?.errorDescription ?? "")
+	}
+}
+
 struct ScanDetailView: View {
 	@Environment(\.managedObjectContext) private var viewContext
 	@Environment(\.presentationMode) private var presentationMode
@@ -369,7 +375,7 @@ struct ScanDetailView: View {
 				revealed = false
 				guard isVisible, requestGeneration == accessSession.generation, editorPresentation.isForegroundActive else { return }
 				if scan.locked {
-					AppState.shared.presentError(.unlockFailed)
+					AppState.shared.presentError(ScanAuth.unlockFailure)
 					close()
 				}
 			}
@@ -389,7 +395,7 @@ struct ScanDetailView: View {
 				if scan.fave {
 					Image(systemName: "star.fill").foregroundColor(ScanTheme.gold)
 				}
-				Text(L10n.t("\(scan.capturesArray.count) 页", "\(scan.capturesArray.count) pages"))
+				Text(L10n.t("\(scan.capturesArray.count) 页", L10n.count(scan.capturesArray.count, "page")))
 					.accessibilityIdentifier("scan.pageCount")
 				if let timestamp = scan.timestamp {
 					Text(ScanDateFormat.label(timestamp))
@@ -420,7 +426,7 @@ struct ScanDetailView: View {
 			ProgressView(value: ocr.fraction(for: scan))
 				.tint(ScanTheme.gold)
 			if let progress = ocr.pageProgress[scan.objectID] {
-				Text(L10n.t("已处理 \(progress.processed)/\(progress.total) 页，成功保存 \(progress.committed) 页", "Processed \(progress.processed)/\(progress.total) pages; \(progress.committed) committed"))
+				Text(L10n.t("已处理 \(progress.processed)/\(progress.total) 页，成功保存 \(progress.committed) 页", "Processed \(progress.processed)/\(progress.total) pages; \(progress.committed) saved"))
 					.font(.system(size: 13)).foregroundColor(ScanTheme.muted).accessibilityIdentifier("ocr.progress.count")
 				Button(L10n.t("暂停识别", "Pause recognition"), role: .cancel) { ocr.cancel(scanID: scan.objectID) }
 					.font(.system(size: 14, weight: .semibold)).accessibilityIdentifier("ocr.progress.cancel")
@@ -481,8 +487,8 @@ struct ScanDetailView: View {
 			}
 			ScrollView(.horizontal, showsIndicators: false) {
 				HStack(spacing: 12) {
-					ForEach(scan.capturesArray, id: \.objectID) { capture in
-						pageCard(capture)
+					ForEach(Array(scan.capturesArray.enumerated()), id: \.element.objectID) { index, capture in
+						pageCard(capture, number: index + 1)
 					}
 					Button {
 						guard hasCurrentAccess else { return }
@@ -505,7 +511,7 @@ struct ScanDetailView: View {
 		}
 	}
 	
-	func pageCard(_ capture: ScanCapture) -> some View {
+	func pageCard(_ capture: ScanCapture, number: Int) -> some View {
 		VStack(spacing: 8) {
 			if let accessGrant, hasCurrentAccess {
 				NavigationLink(destination: QuickLookView(scanCapture: capture, grant: accessGrant)) {
@@ -516,7 +522,7 @@ struct ScanDetailView: View {
 					)
 						.frame(width: 108, height: 140)
 				}
-					.accessibilityLabel(L10n.t("打开第 \(Int(capture.order) + 1) 页，可签名和涂改", "Open page \(Int(capture.order) + 1) to sign or mark up"))
+					.accessibilityLabel(L10n.t("打开第 \(number) 页，可签名和涂改", "Open page \(number) to sign or mark up"))
 					.accessibilityIdentifier(currentInitialMatch?.page.pageID == capture.id ? "library.match.page.\(Int(capture.order) + 1)" : "library.page.\(Int(capture.order) + 1)")
 					.accessibilityValue(currentInitialMatch?.page.pageID == capture.id ? currentInitialMatch?.snippet ?? "" : "")
 			} else {
@@ -546,21 +552,21 @@ struct ScanDetailView: View {
 				Button(role: .destructive) {
 					guard hasCurrentAccess, let accessGrant else { return }
 					do { try ScanPageEdits(access: accessSession).trash(capture, grant: accessGrant) }
-					catch { AppState.shared.presentError(.cameraFailed(error.localizedDescription)) }
+					catch { AppState.shared.presentError(.actionFailed(error)) }
 				} label: {
 					Label(L10n.t("删除此页", "Delete page"), systemImage: "trash")
 				}
 				.disabled(scan.capturesArray.count <= 1)
 			} label: {
 				HStack(spacing: 4) {
-					Text(L10n.t("第 \(Int(capture.order) + 1) 页", "Page \(Int(capture.order) + 1)"))
+					Text(L10n.t("第 \(number) 页", "Page \(number)"))
 					Image(systemName: "ellipsis")
 				}
 				.font(.system(size: 13, weight: .medium))
 				.foregroundColor(ScanTheme.muted)
 				.frame(minHeight: 44)
 			}
-			.accessibilityLabel(L10n.t("第 \(Int(capture.order) + 1) 页的更多操作", "More actions for page \(Int(capture.order) + 1)"))
+			.accessibilityLabel(L10n.t("第 \(number) 页的更多操作", "More actions for page \(number)"))
 		}
 	}
 	
@@ -571,7 +577,7 @@ struct ScanDetailView: View {
 					.font(.system(size: 13, weight: .semibold))
 					.foregroundColor(ScanTheme.muted)
 				Spacer()
-				if scan.totalRecognizedItems == 0, !ocr.isRunning(scan) {
+				if scan.totalRecognizedItems == 0 || scan.capturesArray.contains(where: { $0.ocrRevision != $0.imageRevision }), !ocr.isRunning(scan) {
 					Button(L10n.t("开始识别", "Recognize")) {
 						guard hasCurrentAccess else { return }
 						OcrQueue.shared.enqueue(scan, access: accessSession, grant: accessGrant)
@@ -585,7 +591,7 @@ struct ScanDetailView: View {
 				}
 			}
 			if !ocr.isRunning(scan), let progress = ocr.pageProgress[scan.objectID], progress.total > 0 {
-				Text(L10n.t("最近处理 \(progress.processed)/\(progress.total) 页；成功保存 \(progress.committed)/\(progress.total) 页", "Last run processed \(progress.processed)/\(progress.total) pages; committed \(progress.committed)/\(progress.total) pages"))
+				Text(L10n.t("最近处理 \(progress.processed)/\(progress.total) 页；成功保存 \(progress.committed)/\(progress.total) 页", "Last run processed \(progress.processed)/\(progress.total) pages; saved \(progress.committed)/\(progress.total) pages"))
 					.font(.system(size: 13)).foregroundColor(ScanTheme.muted).accessibilityIdentifier("ocr.progress.completed")
 			}
 			if scan.totalRecognizedItems == 0 {
@@ -593,9 +599,9 @@ struct ScanDetailView: View {
 					.font(.system(size: 15))
 					.foregroundColor(ScanTheme.muted)
 			} else {
-				ForEach(scan.capturesArray, id: \.objectID) { capture in
+				ForEach(Array(scan.capturesArray.enumerated()), id: \.element.objectID) { index, capture in
 					if !capture.currentOCRItems.isEmpty {
-						Text(L10n.t("第 \(Int(capture.order) + 1) 页", "Page \(Int(capture.order) + 1)"))
+						Text(L10n.t("第 \(index + 1) 页", "Page \(index + 1)"))
 							.font(.system(size: 13, weight: .semibold))
 							.foregroundColor(ScanTheme.gold)
 						ForEach(capture.currentOCRItems, id: \.objectID) { item in
@@ -772,7 +778,7 @@ struct ScanDetailView: View {
 				revealed = false
 				close()
 			} catch {
-				appState.presentError(.cameraFailed(error.localizedDescription))
+				appState.presentError(.actionFailed(error))
 			}
 		}
 	}
@@ -781,7 +787,7 @@ struct ScanDetailView: View {
 		guard hasCurrentAccess, let accessGrant else { return }
 		guard let pages = ScanDetailPageOrdering.moved(scan.capturesArray, page: capture, by: delta) else { return }
 		do { try ScanPageEdits(access: accessSession).reorder(pages, in: scan, grant: accessGrant) }
-		catch { appState.presentError(.cameraFailed(error.localizedDescription)) }
+		catch { appState.presentError(.actionFailed(error)) }
 	}
 	
 	func reindex() {
@@ -794,7 +800,7 @@ struct ScanDetailView: View {
 	
 	func ensureIdentityWatermark() {
 		guard hasCurrentAccess else { return }
-		let fallback = L10n.t("仅用于办理业务", "For official use only")
+		let fallback = L10n.t("仅用于办理业务", "For this application only")
 		if scan.scanCategory == .identity, (scan.watermarkText ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
 			scan.watermarkText = fallback
 			ScanSave.context(viewContext)

@@ -148,7 +148,7 @@ enum ScanUserError: Identifiable {
 		switch self {
 		case .cameraDenied: return L10n.t("需要相机权限", "Camera access needed")
 		case .cameraBusy: return L10n.t("相机当前正忙", "Camera is busy")
-		case .cameraFailed: return L10n.t("扫描失败", "Scan failed")
+		case .cameraFailed: return L10n.t("没能完成", "Couldn’t finish")
 		case .saveFailed: return L10n.t("保存失败", "Couldn’t save")
 		case .trashActionFailed: return L10n.t("操作未完成", "Action couldn’t be completed")
 		case .importFailed: return L10n.t("导入失败", "Import failed")
@@ -168,11 +168,8 @@ enum ScanUserError: Identifiable {
 			return L10n.t("请在设置里打开相机权限，才能扫描。", "Turn on Camera access in Settings to scan.")
 		case .cameraBusy:
 			return L10n.t("请完成当前扫描后，再补拍这一页。", "Finish the current scan, then recapture this page.")
-		case .cameraFailed:
-			return L10n.t(
-				"这次扫描没能完成。退出相机重新进入再试一次；如果还是不行，请重启 App。",
-				"This scan didn’t finish. Reopen the camera and try again, or restart the app if it keeps failing."
-			)
+		case .cameraFailed(let reason):
+			return reason.isEmpty ? L10n.t("这次操作没有完成，请再试一次。", "That didn’t finish. Try again.") : reason
 		case .saveFailed:
 			return L10n.t("文件没能写进资料库，请再试一次。", "The scan couldn’t be saved. Try again.")
 		case .trashActionFailed:
@@ -180,7 +177,7 @@ enum ScanUserError: Identifiable {
 		case .importFailed:
 			return L10n.t("选中的照片或 PDF 无法打开。", "The selected photo or PDF couldn’t be opened.")
 		case .importPaused(let saved):
-			return L10n.t("导入已暂停，已保存 \(saved) 页；重新打开扫描入口后可继续。", "Import paused with \(saved) pages saved. Reopen the scan entry to continue.")
+			return L10n.t("导入已暂停，已保存 \(saved) 页。回到首页，在「有未完成的导入」里可以继续。", "Import paused with \(L10n.count(saved, "page")) saved. Continue it under “An import is waiting to continue” on the library screen.")
 		case .taskRecoveryFailed(let reason): return reason
 		case .emptyResult:
 			return L10n.t("这次没有生成页面。", "Nothing was captured this time.")
@@ -190,13 +187,13 @@ enum ScanUserError: Identifiable {
 			return L10n.t("请在设置里允许添加照片，才能保存到相册。", "Allow adding photos in Settings to save to your album.")
 		case .biometryUnavailable:
 			return L10n.t(
-				"这台设备还没有设置锁屏密码或面容，无法为扫描件加锁。请先在系统「设置 — 面容与密码」里设置。",
-				"This device has no passcode or biometrics set up, so scans can’t be locked. Set one up in Settings first."
+				"这台设备还没有设置锁屏密码或面容，无法加锁或解锁。请先在系统「设置 — 面容与密码」里设置。",
+				"This device has no passcode or biometrics set up, so scans can’t be locked or unlocked. Set one up in Settings first."
 			)
 		case .partialImport(let count):
 			return L10n.t(
-				"有 \(count) 项来源或页面未能导入，可能尚未下载完成、无法读取或超过页数限制。其余内容已导入。",
-				"\(count) source(s) or page(s) were not imported because they may still be downloading, unreadable, or over the page limit. The rest were imported."
+				"有 \(count) 项来源或页面未能导入，可能尚未下载完成、有密码保护、无法读取或超过页数限制。其余内容已导入。",
+				"\(count) source(s) or page(s) were not imported because they may still be downloading, password-protected, unreadable, or over the page limit. The rest were imported."
 			)
 		}
 	}
@@ -213,8 +210,10 @@ enum ScanUserError: Identifiable {
 /// 之前用的是相对时间（「11分钟35秒」），秒数一直在跳，看着像在读秒。
 enum ScanDateFormat {
 	private static var cache: (chinese: Bool, formatter: DateFormatter)?
+	private static let cacheLock = NSLock()
 	
 	static func label(_ date: Date) -> String {
+		cacheLock.lock(); defer { cacheLock.unlock() }
 		let chinese = SettingsStore.shared.usesChinese
 		if let cache, cache.chinese == chinese {
 			return cache.formatter.string(from: date)
@@ -228,7 +227,11 @@ enum ScanDateFormat {
 }
 
 enum ScanSave {
-	enum SaveError: Error { case notDurableStore }
+	enum SaveError: LocalizedError {
+		case notDurableStore
+
+		var errorDescription: String? { L10n.t("本机资料库当前无法持久保存。", "The local library cannot currently save changes durably.") }
+	}
 	enum Outcome { case saved, unchanged }
 	static let didPersistNotification = Notification.Name("ScanSave.didPersist")
 	static let didFailNotification = Notification.Name("ScanSave.didFail")
@@ -287,12 +290,13 @@ enum ScanLockGate {
 	private static var didAutoPromptThisLock = false
 	private static var ignoreSceneLockUntil: Date?
 	private static var lockGeneration = 0
+	private static var permissionPrompts = 0
 	
 	static var isAuthenticating: Bool { authenticating }
 	static var generation: Int { lockGeneration }
 	
 	static var shouldIgnoreSceneLock: Bool {
-		if authenticating { return true }
+		if authenticating || permissionPrompts > 0 { return true }
 		if let until = ignoreSceneLockUntil, Date() < until { return true }
 		return false
 	}
@@ -325,12 +329,21 @@ enum ScanLockGate {
 		didAutoPromptThisLock = false
 		lockGeneration += 1
 	}
+
+	static func beginPermissionPrompt() {
+		permissionPrompts += 1
+	}
+
+	static func endPermissionPrompt() {
+		permissionPrompts = max(0, permissionPrompts - 1)
+	}
 	
 	#if DEBUG
 	static func resetForTests() {
 		authenticating = false
 		didAutoPromptThisLock = false
 		ignoreSceneLockUntil = nil
+		permissionPrompts = 0
 	}
 	#endif
 }
@@ -344,6 +357,8 @@ enum ScanAuth {
 		return LAContext().canEvaluatePolicy(.deviceOwnerAuthentication, error: nil)
 		#endif
 	}
+	
+	static var unlockFailure: ScanUserError { isAvailable ? .unlockFailed : .biometryUnavailable }
 	
 	static var shouldIgnoreSceneLock: Bool { ScanLockGate.shouldIgnoreSceneLock }
 	
@@ -453,6 +468,7 @@ final class OcrQueue: ObservableObject {
 		let id: UUID
 		let sessionID: UUID
 		let taskIDs: Set<UUID>
+		let setTitle: Bool
 	}
 	private struct QueueRequest {
 		let pageIDs: [NSManagedObjectID]
@@ -474,6 +490,7 @@ final class OcrQueue: ObservableObject {
 	private let tokenLock = NSLock()
 	private var tokens: [NSManagedObjectID: RunToken] = [:]
 	private var pendingRuns: [NSManagedObjectID: QueueRequest] = [:]
+	private var interrupted: [UUID: (scanID: NSManagedObjectID, setTitle: Bool)] = [:]
 	#if DEBUG
 	var recognizeForTesting: ((Data) throws -> [ScanOCRValue])?
 	var runDidFinishForTesting: (() -> Void)?
@@ -498,7 +515,33 @@ final class OcrQueue: ObservableObject {
 		start(QueueRequest(pageIDs: pageIDs, setTitle: setTitleFromFirstPage, access: snapshot, taskIDs: [taskID]))
 	}
 
-	@MainActor func resume(_ checkpoint: ScanTaskCheckpoint, for scan: Scan, access: ScanAccessSession, grant: ScanAccessGrant) -> Bool {
+	@MainActor func continueRecognition(_ checkpoint: ScanTaskCheckpoint, for scan: Scan, access: ScanAccessSession, grant: ScanAccessGrant?, setTitle: Bool = false) -> Bool {
+		if resume(checkpoint, for: scan, access: access, grant: grant, setTitle: setTitle) { return true }
+		guard checkpoint.kind == .ocr, checkpoint.requiresFreshOCRConfirmation != true, checkpoint.destinationScanID == scan.id,
+			!ScanTaskStore.isLive(checkpoint.id), (try? access.ocrAccess(for: scan, grant: grant)) != nil else { return false }
+		try? taskStore.remove(id: checkpoint.id)
+		interrupted[checkpoint.id] = nil
+		guard !scan.capturesArray.isEmpty else { return true }
+		enqueue(scan, setTitleFromFirstPage: setTitle, access: access, grant: grant)
+		return true
+	}
+
+	@MainActor func continueInterrupted(access: ScanAccessSession) {
+		for (taskID, entry) in interrupted {
+			guard let scan = try? container.viewContext.existingObject(with: entry.scanID) as? Scan,
+				!scan.isDeleted, scan.deletedAt == nil, !scan.locked,
+				let checkpoint = try? taskStore.checkpoint(id: taskID),
+				checkpoint.state == .paused, checkpoint.requiresFreshOCRConfirmation != true else {
+				interrupted[taskID] = nil
+				continue
+			}
+			guard (try? access.ocrAccess(for: scan, grant: nil)) != nil else { continue }
+			interrupted[taskID] = nil
+			_ = continueRecognition(checkpoint, for: scan, access: access, grant: nil, setTitle: entry.setTitle)
+		}
+	}
+
+	@MainActor func resume(_ checkpoint: ScanTaskCheckpoint, for scan: Scan, access: ScanAccessSession, grant: ScanAccessGrant?, setTitle: Bool = false) -> Bool {
 		guard checkpoint.kind == .ocr, checkpoint.requiresFreshOCRConfirmation != true, checkpoint.destinationScanID == scan.id,
 			let snapshot = try? access.ocrAccess(for: scan, grant: grant) else { return false }
 		var checkpoint = checkpoint
@@ -533,7 +576,8 @@ final class OcrQueue: ObservableObject {
 		resumed.state = .running
 		do { try taskStore.save(resumed) }
 		catch { AppState.shared.presentError(.saveFailed); return false }
-		start(QueueRequest(pageIDs: pageIDs, completedPageIDs: completedPageIDs, setTitle: false, access: snapshot, taskIDs: [checkpoint.id]))
+		interrupted[checkpoint.id] = nil
+		start(QueueRequest(pageIDs: pageIDs, completedPageIDs: completedPageIDs, setTitle: setTitle, access: snapshot, taskIDs: [checkpoint.id]))
 		return true
 	}
 
@@ -560,12 +604,16 @@ final class OcrQueue: ObservableObject {
 
 	@MainActor func cancel(scanID: NSManagedObjectID) {
 		tokenLock.lock(); let token = tokens[scanID]; tokens[scanID] = nil; tokenLock.unlock()
+		var paused = token?.taskIDs ?? []
 		for taskID in token?.taskIDs ?? [] { try? taskStore.update(taskID) { $0.state = .paused } }
 		if let pending = pendingRuns.removeValue(forKey: scanID) {
 			for taskID in pending.taskIDs { try? taskStore.update(taskID) { $0.state = .paused } }
+			paused.formUnion(pending.taskIDs)
 		}
 		progress[scanID] = nil
 		pageProgress[scanID] = nil
+		for taskID in paused { interrupted[taskID] = nil }
+		ScanTaskStore.setLive(paused, false)
 	}
 
 	@MainActor func cancel(sessionID: UUID) {
@@ -574,13 +622,25 @@ final class OcrQueue: ObservableObject {
 		let ids = matching.map(\.key)
 		for id in ids { tokens[id] = nil }
 		tokenLock.unlock()
-		for token in matching.values { for taskID in token.taskIDs { try? taskStore.update(taskID) { $0.state = .paused } } }
+		var paused = Set<UUID>()
+		for (id, token) in matching {
+			for taskID in token.taskIDs {
+				try? taskStore.update(taskID) { $0.state = .paused }
+				interrupted[taskID] = (scanID: id, setTitle: token.setTitle)
+			}
+			paused.formUnion(token.taskIDs)
+		}
 		for (id, request) in pendingRuns where request.access.sessionID == sessionID {
 			pendingRuns[id] = nil
 			progress[id] = nil
-			for taskID in request.taskIDs { try? taskStore.update(taskID) { $0.state = .paused } }
+			for taskID in request.taskIDs {
+				try? taskStore.update(taskID) { $0.state = .paused }
+				interrupted[taskID] = (scanID: id, setTitle: request.setTitle)
+			}
+			paused.formUnion(request.taskIDs)
 		}
 		for id in ids { progress[id] = nil }
+		ScanTaskStore.setLive(paused, false)
 	}
 
 	@MainActor func resume(_ scan: Scan, access: ScanAccessSession? = nil, grant: ScanAccessGrant? = nil) {
@@ -590,6 +650,7 @@ final class OcrQueue: ObservableObject {
 
 	@MainActor private func start(_ request: QueueRequest) {
 		let scanID = request.access.scanObjectID
+		ScanTaskStore.setLive(Set(request.taskIDs), true)
 		let run: () -> Void = {
 			guard self.progress[scanID] == nil else {
 				if let existing = self.pendingRuns[scanID] {
@@ -605,7 +666,7 @@ final class OcrQueue: ObservableObject {
 				}
 				return
 		}
-		let token = RunToken(id: UUID(), sessionID: request.access.sessionID, taskIDs: Set(request.taskIDs))
+		let token = RunToken(id: UUID(), sessionID: request.access.sessionID, taskIDs: Set(request.taskIDs), setTitle: request.setTitle)
 			self.tokenLock.lock(); self.tokens[scanID] = token; self.tokenLock.unlock()
 			let initialCount = request.completedPageIDs.count
 			let initialProgress = ScanOCRPageProgress(processed: initialCount, committed: initialCount, total: request.pageIDs.count)
@@ -695,6 +756,11 @@ final class OcrQueue: ObservableObject {
 									task.pendingOCRCommit = nil
 								}
 							}
+							#if DEBUG && targetEnvironment(simulator) && !WIDGET
+							if initialCount == 0, committed == 1 {
+								ScannerUITestHold.whileCurrent(.ocrCancellation) { self.isCurrent(token, for: scanID) }
+							}
+							#endif
 						} catch ScanPageEditError.stale {
 							if confirmedRevision != nil { throw ScanPageEditError.stale }
 							continue
@@ -748,6 +814,7 @@ final class OcrQueue: ObservableObject {
 				if error == nil { try? self.taskStore.remove(id: taskID) }
 				else { try? self.taskStore.update(taskID) { $0.state = error is CancellationError ? .paused : .failed } }
 			}
+			ScanTaskStore.setLive(token.taskIDs, false)
 			self.tokenLock.lock(); self.tokens[scanID] = nil; self.tokenLock.unlock()
 			if let pending = self.pendingRuns.removeValue(forKey: scanID) {
 				self.progress[scanID] = nil
@@ -860,7 +927,7 @@ final class OcrQueue: ObservableObject {
 			page.ocrRevision = expectedImageRevision
 			page.contentRevision += 1
 			if setTitleFromFirstPage, let text = values.first?.text.whitespaceCondensed().truncate(to: 50), !text.isEmpty,
-			   (scan.title == nil || scan.title?.hasPrefix(L10n.t("扫描于 ", "Scanned ")) == true) {
+			   (scan.title == nil || scan.title == scan.defaultTitle) {
 				scan.title = text
 			}
 			if scan.scanCategory == .receipt { ReceiptParser.apply(to: scan) }
@@ -927,13 +994,19 @@ enum ReceiptParser {
 	struct Suggestions {
 		let merchant: String?
 		let amountText: String?
+		let currency: String?
 		let date: Date?
 	}
 
-	static func suggestions(for scan: Scan) -> Suggestions {
-		let lines = scan.capturesArray.flatMap { $0.currentOCRItems.compactMap(\.effectiveText) }
-		let joined = lines.joined(separator: "\n")
-		return Suggestions(merchant: firstMerchant(in: lines), amountText: firstAmount(in: joined), date: firstDate(in: joined))
+	static func suggestions(for scan: Scan, locale: Locale = .current) -> Suggestions {
+		let items = scan.capturesArray.enumerated().flatMap { page, capture -> [Line] in
+			capture.currentOCRItems.compactMap { item in
+				item.effectiveText.map { Line(text: $0, page: page, box: item.displayBounds) }
+			}
+		}
+		let lines = items.map(\.text)
+		let amount = firstAmount(in: items)
+		return Suggestions(merchant: firstMerchant(in: lines), amountText: amount?.text, currency: amount.flatMap { currency(in: $0.source, locale: locale) }, date: firstDate(in: lines.joined(separator: "\n")))
 	}
 
 	static func apply(to scan: Scan) {
@@ -953,7 +1026,7 @@ enum ReceiptParser {
 	static func suggestedTitle(for scan: Scan) -> String {
 		let merchant = scan.merchant?.trimmingCharacters(in: .whitespacesAndNewlines)
 		let amount = scan.amountText
-		let date = (scan.receiptDate ?? scan.timestamp ?? Date()).formatted(date: .abbreviated, time: .omitted)
+		let date = (scan.receiptDate ?? scan.timestamp ?? Date()).formatted(Date.FormatStyle(date: .abbreviated, time: .omitted).locale(SettingsStore.shared.locale))
 		if let merchant, !merchant.isEmpty, let amount {
 			return "\(merchant) \(amount) \(date)"
 		}
@@ -963,53 +1036,109 @@ enum ReceiptParser {
 		return L10n.t("收据 \(date)", "Receipt \(date)")
 	}
 	
+	private struct Line {
+		let text: String
+		let page: Int
+		let box: CGRect
+	}
+
+	private static let currencyCode = #"(?:(?:rmb|cny|usd|hkd|eur|gbp|jpy|人民币)(?![A-Za-z])\s*)?"#
+
 	private static let amountLabels = [
 		#"价税合计(?:\s*\(\s*小写\s*\))?|实付(?:款(?:额)?|金额)?|实际支付(?:金额)?|grand\s+total(?:\s+(?:amount|due|payable))?|(?:amount|total)\s+paid"#,
-		#"\(\s*小写\s*\)|小写"#,
+		#".*?\(\s*小写\s*\)|小写"#,
 		#"合计(?:金额)?|总计(?:金额)?|金额合计|总金额|应[付收](?:金额)?|total(?:\s+(?:amount|due|payable))?|(?:amount|balance)\s+due|due"#,
 		// 现金小票的实收可能是顾客递交的现金，优先使用应付或合计。
 		#"实收(?:款(?:额)?|金额)?"#,
 		#"金额|amount"#
 	].map { labels in
-		#"\A(?:"# + labels + #")(?![A-Za-z])(?:\s*\(\s*(?:人民币\s*)?元\s*\))?[\s:]*"#
+		#"\A(?:"# + labels + #")(?![A-Za-z])(?:\s*\(\s*(?:人民币\s*)?元\s*\))?[\s:]*"# + currencyCode
 	}
 
-	private static func firstAmount(in text: String) -> String? {
-		let lines = text.components(separatedBy: .newlines).map {
-			$0.folding(options: .widthInsensitive, locale: nil).trimmingCharacters(in: .whitespaces)
+	private static func money(_ text: String) -> String? {
+		let number = text.replacingOccurrences(of: #"\A"# + currencyCode, with: "", options: [.regularExpression, .caseInsensitive])
+		guard number != text || text.contains(".") || text.hasSuffix("元") || text.contains(where: ReceiptAmount.currencySymbols.contains) else { return nil }
+		return ReceiptAmount.parse(number)?.text
+	}
+
+	private static func currency(in text: String, locale: Locale) -> String? {
+		if let code = text.range(of: #"(?<![A-Za-z])(?:rmb|cny|usd|hkd|eur|gbp|jpy)(?![A-Za-z])|人民币"#, options: [.regularExpression, .caseInsensitive]) {
+			let value = text[code].uppercased()
+			return value == "RMB" || value == "人民币" ? "CNY" : value
+		}
+		if text.contains("€") { return "EUR" }
+		if text.contains("£") { return "GBP" }
+		if text.contains("元") { return "CNY" }
+		if text.contains("¥") { return locale.currency?.identifier == "JPY" ? "JPY" : "CNY" }
+		if text.contains("$") { return locale.currencySymbol?.contains("$") == true ? locale.currency?.identifier : "USD" }
+		return nil
+	}
+
+	private static func pairedAmount(of index: Int, in lines: [Line]) -> (text: String, source: String)? {
+		let label = lines[index]
+		let row = lines.filter {
+			$0.page == label.page && $0.box.minX > label.box.minX && $0.box.midY > label.box.minY && $0.box.midY < label.box.maxY
+		}.sorted { $0.box.minX < $1.box.minX }
+		let next = lines.indices.contains(index + 1) && lines[index + 1].page == label.page ? [lines[index + 1]] : []
+		for line in row + next {
+			if let amount = money(line.text) { return (amount, label.text + " " + line.text) }
+		}
+		return nil
+	}
+
+	private static func firstAmount(in items: [Line]) -> (text: String, source: String)? {
+		let lines = items.flatMap { item in
+			item.text.components(separatedBy: .newlines).map {
+				Line(text: $0.folding(options: .widthInsensitive, locale: nil).trimmingCharacters(in: .whitespaces), page: item.page, box: item.box)
+			}
 		}
 		for pattern in amountLabels {
-			for line in lines {
-				guard let label = line.range(of: pattern, options: [.regularExpression, .caseInsensitive]),
-					let amount = ReceiptAmount.parse(String(line[label.upperBound...])) else { continue }
-				return amount.text
+			var labelOnly: [Int] = []
+			for (index, line) in lines.enumerated() {
+				guard let label = line.text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) else { continue }
+				let rest = String(line.text[label.upperBound...])
+				if let amount = ReceiptAmount.parse(rest) { return (amount.text, line.text) }
+				if rest.isEmpty { labelOnly.append(index) }
+			}
+			for index in labelOnly {
+				if let amount = pairedAmount(of: index, in: lines) { return amount }
 			}
 		}
 		// 无标签时只考虑单独成行的带货币符号或小数的金额，避免把订单号当金额。
-		for line in lines where line.contains(".") || line.hasSuffix("元") || line.contains(where: ReceiptAmount.currencySymbols.contains) {
-			if let amount = ReceiptAmount.parse(line) { return amount.text }
+		for line in lines {
+			if let amount = money(line.text) { return (amount, line.text) }
 		}
 		return nil
 	}
 	
 	private static func firstDate(in text: String) -> Date? {
+		let text = text.folding(options: .widthInsensitive, locale: nil)
 		// 先认「2026年8月15日」「2026-08-15」这类中文/数字写法，NSDataDetector 对中文年月日不稳。
-		let pattern = #"(\d{4})\s*[年\-/\.]\s*(\d{1,2})\s*[月\-/\.]\s*(\d{1,2})"#
-		if let match = text.range(of: pattern, options: .regularExpression) {
-			let numbers = String(text[match])
-				.components(separatedBy: CharacterSet.decimalDigits.inverted)
-				.compactMap(Int.init)
-			if numbers.count >= 3 {
-				var components = DateComponents()
-				components.year = numbers[0]
-				components.month = numbers[1]
-				components.day = numbers[2]
-				if let date = Calendar.current.date(from: components) { return date }
+		let pattern = #"(?<!\d)(\d{4})\s*[年\-/\.]\s*(\d{1,2})\s*[月\-/\.]\s*(\d{1,2})(?!\d)"#
+		let calendar = Calendar(identifier: .gregorian)
+		let now = Date()
+		let source = text as NSString
+		let range = NSRange(location: 0, length: source.length)
+		var rejected: [NSRange] = []
+		if let regex = try? NSRegularExpression(pattern: pattern) {
+			for match in regex.matches(in: text, range: range) {
+				let numbers = (1...3).compactMap { Int(source.substring(with: match.range(at: $0))) }
+				if numbers.count == 3, (1990...calendar.component(.year, from: now) + 1).contains(numbers[0]) {
+					let components = DateComponents(calendar: calendar, year: numbers[0], month: numbers[1], day: numbers[2])
+					if components.isValidDate, let date = components.date { return date }
+				}
+				rejected.append(match.range)
 			}
 		}
 		guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.date.rawValue) else { return nil }
-		let range = NSRange(text.startIndex..<text.endIndex, in: text)
-		return detector.firstMatch(in: text, options: [], range: range)?.date
+		let month = "(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)"
+		let written = #"\d\s*[年月/\-]\s*\d|(?<!\d)(?:19|20)\d{2}|"# + month + #"[a-z]*\.?\s*\d|\d\s*-?\s*"# + month
+		let latest = now.addingTimeInterval(86_400)
+		return detector.matches(in: text, options: [], range: range).first { match in
+			guard let date = match.date, date <= latest,
+				!rejected.contains(where: { NSIntersectionRange($0, match.range).length > 0 }) else { return false }
+			return source.substring(with: match.range).range(of: written, options: [.regularExpression, .caseInsensitive]) != nil
+		}?.date
 	}
 	
 	private static func firstMerchant(in lines: [String]) -> String? {
@@ -1112,7 +1241,7 @@ enum ScanImport {
 	}
 	
 	static func pdfImport(at url: URL, maxPages: Int = pdfPageLimit) -> (images: [UIImage], droppedPages: Int) {
-		guard let document = PDFDocument(url: url) else { return ([], 0) }
+		guard let document = PDFDocument(url: url), !document.isLocked else { return ([], 0) }
 		let limit = min(document.pageCount, maxPages)
 		var images: [UIImage] = []
 		for index in 0..<limit {
@@ -1138,7 +1267,7 @@ enum ScanImport {
 			scan.scanCategory = category
 			for url in urls {
 				if url.pathExtension.lowercased() == "pdf" {
-					guard let document = PDFDocument(url: url) else {
+					guard let document = PDFDocument(url: url), !document.isLocked else {
 						droppedItems += 1
 						continue
 					}
@@ -1178,7 +1307,8 @@ enum ScanImport {
 			bounds.width > 1, bounds.height > 1 else { return nil }
 		let maxSide: CGFloat = 2400
 		let scale = min(maxSide / max(bounds.width, bounds.height), 3)
-		let size = CGSize(width: bounds.width * scale, height: bounds.height * scale)
+		let sideways = abs(page.rotation) % 180 == 90
+		let size = CGSize(width: (sideways ? bounds.height : bounds.width) * scale, height: (sideways ? bounds.width : bounds.height) * scale)
 		guard scale.isFinite, scale > 0, size.width.isFinite, size.height.isFinite,
 			size.width > 0, size.height > 0,
 			ceil(size.width) <= maxSide, ceil(size.height) <= maxSide else { return nil }
@@ -1294,8 +1424,10 @@ enum ScanPhotoLibrary {
 		case .authorized, .limited:
 			write()
 		case .notDetermined:
+			ScanLockGate.beginPermissionPrompt()
 			PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
 				DispatchQueue.main.async {
+					ScanLockGate.endPermissionPrompt()
 					if status == .authorized || status == .limited {
 						write()
 					} else {
@@ -1318,6 +1450,20 @@ enum ScanCameraIntent {
 	case append(Scan, ScanAccessGrant)
 	case replace(ScanCapture, ScanAccessGrant)
 	case resumeImport(taskID: UUID, selectionIndex: Int)
+
+	var guardsLockedScan: Bool {
+		switch self {
+		case .create: return false
+		case .append(let scan, _): return scan.locked
+		case .replace(let capture, _): return capture.parent?.locked ?? true
+		case .resumeImport: return true
+		}
+	}
+
+	var startsNewScan: Bool {
+		if case .create(_, _, nil, _) = self { return true }
+		return false
+	}
 }
 
 struct ScanCameraPresentation {
@@ -1340,6 +1486,17 @@ struct ScanCameraPresentation {
 		return request.token
 	}
 
+	func canSupersede(with intent: ScanCameraIntent) -> Bool {
+		guard intent.startsNewScan, let request = current, case .displayed = request.phase else { return false }
+		return !request.intent.startsNewScan
+	}
+
+	mutating func supersede(with intent: ScanCameraIntent) -> Request? {
+		guard canSupersede(with: intent), let request = current else { return nil }
+		current = nil
+		return request
+	}
+
 	mutating func makeReadyToPresent(_ token: UUID) -> Bool {
 		guard current?.token == token, current?.phase == .authorizing else { return false }
 		current?.phase = .opening
@@ -1348,6 +1505,11 @@ struct ScanCameraPresentation {
 
 	func isReadyToPresent(_ token: UUID) -> Bool {
 		current?.token == token && current?.phase == .opening
+	}
+
+	func closesOnLeave(appLock: Bool) -> Bool {
+		guard let current else { return true }
+		return appLock || current.intent.guardsLockedScan
 	}
 
 	mutating func setDisplayed(_ controller: ObjectIdentifier, token: UUID) -> Bool {
@@ -1399,6 +1561,7 @@ final class CameraScanViewModel: NSObject, ObservableObject, VNDocumentCameraVie
 	private var importTask: Task<Void, Never>?
 	private var isStaging = false
 	private var pauseAfterStaging = false
+	private var didDropCaptures = false
 	private var stagingBackgroundTask: UIBackgroundTaskIdentifier = .invalid
 
 	#if DEBUG && targetEnvironment(simulator) && !WIDGET
@@ -1442,7 +1605,17 @@ final class CameraScanViewModel: NSObject, ObservableObject, VNDocumentCameraVie
 		resumeAfterInterruption()
 	}
 
+	@discardableResult
+	private func reclaimOrphanedCamera() -> Bool {
+		guard displayedCamera == nil, let request = presentation.current, case .displayed = request.phase,
+			let orphaned = presentation.cancelPending() else { return false }
+		finishCreateNavigation(for: orphaned.intent)
+		return true
+	}
+
 	private func resumeAfterInterruption() {
+		if reclaimOrphanedCamera() { didDropCaptures = true }
+		reportDroppedCaptures()
 		guard let camera = interruptedCamera else { return }
 		dismissInterruptedCamera()
 		DispatchQueue.main.async { [weak self, weak camera] in
@@ -1451,15 +1624,30 @@ final class CameraScanViewModel: NSObject, ObservableObject, VNDocumentCameraVie
 		}
 	}
 
+	private func reportDroppedCaptures() {
+		guard didDropCaptures, presentation.current == nil else { return }
+		didDropCaptures = false
+		AppState.shared.presentError(.cameraFailed(L10n.t(
+			"离开 App 时相机已自动关闭，还没保存的页面没有保留，请重新拍摄。",
+			"The camera closed when you left the app. Pages you hadn’t saved were not kept, so scan them again."
+		)))
+	}
+
 	func cancelImportTask() {
 		// VisionKit pages remain in memory until their checkpoint files are written.
 		if isStaging { pauseAfterStaging = true }
 		else { importTask?.cancel() }
 	}
 
+	var keepsCameraOpen: Bool {
+		displayedCamera != nil && !presentation.closesOnLeave(appLock: SettingsStore.shared.faceIDLockApp)
+	}
+
 	func willDismissModals(pausingImport: Bool) {
 		if pausingImport { cancelImportTask() }
+		guard presentation.closesOnLeave(appLock: SettingsStore.shared.faceIDLockApp) else { return }
 		let cancelled = presentation.cancelPending()
+		if let cancelled, case .displayed = cancelled.phase { didDropCaptures = true }
 		if let displayedCamera {
 			interruptedCamera = displayedCamera
 			self.displayedCamera = nil
@@ -1482,14 +1670,27 @@ final class CameraScanViewModel: NSObject, ObservableObject, VNDocumentCameraVie
 		#if DEBUG && targetEnvironment(simulator) && !WIDGET
 		guard !isBusyForUITest else { return false }
 		#endif
+		reclaimOrphanedCamera()
+		if let superseded = presentation.supersede(with: intent) {
+			if let displayedCamera {
+				interruptedCamera = displayedCamera
+				self.displayedCamera = nil
+			}
+			dismissInterruptedCamera()
+			finishCreateNavigation(for: superseded.intent)
+			didDropCaptures = true
+		}
+		if intent.startsNewScan, presentation.current?.intent.startsNewScan == true { return true }
 		guard let token = presentation.begin(intent) else { return false }
 		cameraScene = nil
 		switch AVCaptureDevice.authorizationStatus(for: .video) {
 		case .denied, .restricted:
 			finishAuthorization(token: token, granted: false)
 		case .notDetermined:
+			ScanLockGate.beginPermissionPrompt()
 			AVCaptureDevice.requestAccess(for: .video) { granted in
 				DispatchQueue.main.async {
+					ScanLockGate.endPermissionPrompt()
 					self.finishAuthorization(token: token, granted: granted)
 				}
 			}
@@ -1570,6 +1771,7 @@ final class CameraScanViewModel: NSObject, ObservableObject, VNDocumentCameraVie
 			guard self.presentation.current?.token == request.token,
 				let ended = self.presentation.cancelPending() else { return }
 			if let error { AppState.shared.presentError(.cameraFailed(error.localizedDescription)) }
+			else { self.reportDroppedCaptures() }
 			self.finishCreateNavigation(for: ended.intent)
 		}
 	}
@@ -1589,31 +1791,41 @@ final class CameraScanViewModel: NSObject, ObservableObject, VNDocumentCameraVie
 			startCameraImport(scan, token: token, setTitleFromFirstPage: true, category: category, destination: nil, grant: nil, packageOperation: packageOperation, context: context)
 			return
 		case .append(let existing, let grant):
-			do {
-				try ScanAccessSession.shared.validate(grant, scans: [existing])
-				guard scan.pageCount > 0 else {
-					finishCameraScan(token: token, opened: existing, error: nil, missingPages: 0)
-					return
-				}
-				startCameraImport(scan, token: token, setTitleFromFirstPage: false, category: existing.scanCategory, destination: existing.id, grant: grant, packageOperation: nil, context: context)
-				return
-			} catch {
-				finishCameraScan(token: token, opened: nil, error: error, missingPages: 0)
+			guard existing.managedObjectContext != nil, !existing.isDeleted, existing.id != nil else {
+				finishCameraScan(token: token, opened: nil, error: ScanTaskError.missingDestination, missingPages: 0)
 				return
 			}
+			guard scan.pageCount > 0 else {
+				finishCameraScan(token: token, opened: existing, error: nil, missingPages: 0)
+				return
+			}
+			startCameraImport(scan, token: token, setTitleFromFirstPage: false, category: existing.scanCategory, destination: existing, grant: grant, packageOperation: nil, context: context)
+			return
 		case .replace(let capture, let grant):
-			var opened: Scan?
-			var failure: Error?
-			if scan.pageCount > 0 {
+			guard scan.pageCount > 0 else {
+				finishCameraScan(token: token, opened: nil, error: nil, missingPages: 0)
+				return
+			}
+			guard let parent = capture.parent else {
+				finishCameraScan(token: token, opened: nil, error: ScanPageEditError.missingScan, missingPages: 0)
+				return
+			}
+			let image = scan.imageOfPage(at: 0)
+			let revision = capture.contentRevision
+			Task {
+				var opened: Scan?
+				var failure: Error?
 				do {
-					try ScanImport.replace(capture, with: scan.imageOfPage(at: 0), grant: grant, access: ScanAccessSession.shared, expectedContentRevision: capture.contentRevision)
-					OcrQueue.shared.enqueue(capture: capture, grant: grant)
+					let access = ScanAccessSession.shared
+					let current = try await access.renew(grant, scans: [parent], reason: L10n.t("重扫这一页", "Rescan this page"))
+					try ScanImport.replace(capture, with: image, grant: current, access: access, expectedContentRevision: revision)
+					OcrQueue.shared.enqueue(capture: capture, grant: current)
 					opened = capture.parent
 				} catch {
 					failure = error
 				}
+				self.finishCameraScan(token: token, opened: opened, error: failure, missingPages: 0)
 			}
-			finishCameraScan(token: token, opened: opened, error: failure, missingPages: 0)
 			return
 		case .resumeImport(let taskID, let selectionIndex):
 			guard scan.pageCount > 0 else {
@@ -1646,7 +1858,7 @@ final class CameraScanViewModel: NSObject, ObservableObject, VNDocumentCameraVie
 		token: UUID,
 		setTitleFromFirstPage: Bool,
 		category: ScanCategory,
-		destination: UUID?,
+		destination: Scan?,
 		grant: ScanAccessGrant?,
 		packageOperation: ScanPackageImportOperation?,
 		context: NSManagedObjectContext
@@ -1657,7 +1869,7 @@ final class CameraScanViewModel: NSObject, ObservableObject, VNDocumentCameraVie
 		}
 		var checkpoint: ScanTaskCheckpoint
 		do {
-			checkpoint = try store.createImport(category: category, operationID: packageOperation?.id, packageItemID: packageItemID, existingDestinationID: destination, requestedSourceCount: cameraScan.pageCount)
+			checkpoint = try store.createImport(category: category, operationID: packageOperation?.id, packageItemID: packageItemID, existingDestinationID: destination?.id, requestedSourceCount: cameraScan.pageCount)
 			checkpoint.acquisitionKind = "camera"
 			try store.save(checkpoint)
 		} catch {
@@ -1665,8 +1877,10 @@ final class CameraScanViewModel: NSObject, ObservableObject, VNDocumentCameraVie
 			return
 		}
 		let taskID = checkpoint.id
+		ScanTaskStore.setLive([taskID], true)
 		taskProgress = ScanCameraTaskProgress(label: L10n.t("正在保留相机页面", "Saving camera pages"), handled: 0, total: cameraScan.pageCount, saved: 0)
 		importTask = Task {
+			defer { ScanTaskStore.setLive([taskID], false) }
 			var staged = 0
 			var missing = 0
 			for index in 0..<cameraScan.pageCount {
@@ -1700,7 +1914,11 @@ final class CameraScanViewModel: NSObject, ObservableObject, VNDocumentCameraVie
 				return
 			}
 			do {
-				let result = try await ScanImport.runTask(id: taskID, store: store, context: context, access: .shared, initialGrant: grant) { handled, total, saved in
+				var importGrant = grant
+				if let destination, let grant {
+					importGrant = try await ScanAccessSession.shared.renew(grant, scans: [destination], reason: L10n.t("继续导入扫描件", "Continue importing scans"))
+				}
+				let result = try await ScanImport.runTask(id: taskID, store: store, context: context, access: .shared, initialGrant: importGrant) { handled, total, saved in
 					self.taskProgress = ScanCameraTaskProgress(label: L10n.t("正在导入相机页面", "Importing camera pages"), handled: handled, total: total ?? cameraScan.pageCount, saved: saved)
 				}
 				guard let scanID = result.scanID else { throw ScanTaskError.missingDestination }
@@ -1708,13 +1926,13 @@ final class CameraScanViewModel: NSObject, ObservableObject, VNDocumentCameraVie
 				request.predicate = NSPredicate(format: "id == %@", scanID as NSUUID)
 				request.fetchLimit = 1
 				guard let opened = try context.fetch(request).first else { throw ScanTaskError.missingDestination }
-				OcrQueue.shared.enqueue(opened, setTitleFromFirstPage: setTitleFromFirstPage, grant: grant)
+				OcrQueue.shared.enqueue(opened, setTitleFromFirstPage: setTitleFromFirstPage, grant: importGrant)
 				let missingTotal = result.droppedPages + result.droppedSources + result.skippedOverLimit + result.missingAcquisitionCount
 				self.finishCameraScan(token: token, opened: opened, error: nil, missingPages: missingTotal)
 			} catch {
 				try? store.update(taskID) { $0.state = error is CancellationError ? .paused : .failed }
 				let saved = (try? store.checkpoint(id: taskID).orderedPageReferences.count) ?? 0
-				self.finishCameraScan(token: token, opened: nil, error: error, missingPages: missing, savedPages: saved)
+				self.finishCameraScan(token: token, opened: nil, error: error, missingPages: missing, savedPages: saved, keptForResume: true)
 			}
 		}
 		beginStaging(token: token)
@@ -1728,8 +1946,10 @@ final class CameraScanViewModel: NSObject, ObservableObject, VNDocumentCameraVie
 		context: NSManagedObjectContext
 	) {
 		let store = ScanTaskStore()
+		ScanTaskStore.setLive([taskID], true)
 		taskProgress = ScanCameraTaskProgress(label: L10n.t("正在保留补拍页面", "Saving recaptured page"), handled: 0, total: 1, saved: 0)
 		importTask = Task {
+			defer { ScanTaskStore.setLive([taskID], false) }
 			let extras = max(0, cameraScan.pageCount - 1)
 			do {
 				let image = cameraScan.imageOfPage(at: 0)
@@ -1750,11 +1970,11 @@ final class CameraScanViewModel: NSObject, ObservableObject, VNDocumentCameraVie
 				OcrQueue.shared.enqueue(opened, setTitleFromFirstPage: false, grant: nil)
 				self.finishCameraScan(token: token, opened: opened, error: nil, missingPages: extras)
 			} catch {
-				try? store.update(taskID) { $0.state = self.isPausedImportError(error) ? .paused : .failed }
+				try? store.update(taskID) { $0.state = Self.isPausedImportError(error) ? .paused : .failed }
 				let checkpoint = try? store.checkpoint(id: taskID)
 				let saved = checkpoint?.orderedPageReferences.count ?? 0
 				let missing = max(extras, checkpoint?.missingSelectionIndices?.count ?? 0)
-				self.finishCameraScan(token: token, opened: nil, error: error, missingPages: missing, savedPages: saved)
+				self.finishCameraScan(token: token, opened: nil, error: error, missingPages: missing, savedPages: saved, keptForResume: true)
 			}
 		}
 		beginStaging(token: token)
@@ -1765,7 +1985,8 @@ final class CameraScanViewModel: NSObject, ObservableObject, VNDocumentCameraVie
 		opened: Scan?,
 		error: Error?,
 		missingPages: Int,
-		savedPages: Int = 0
+		savedPages: Int = 0,
+		keptForResume: Bool = false
 	) {
 		guard let completed = presentation.finishAccepted(token) else { return }
 		importTask = nil
@@ -1784,13 +2005,23 @@ final class CameraScanViewModel: NSObject, ObservableObject, VNDocumentCameraVie
 			// 否则根视图会再叠一层同一份文档，用户得按两次返回。
 			AppState.shared.openScan = opened
 		}
-		if isPausedImportError(error) { AppState.shared.presentError(.importPaused(savedPages)) }
-		else if let error { AppState.shared.presentError(.cameraFailed(error.localizedDescription)) }
-		if missingPages > 0 { AppState.shared.presentError(.partialImport(missingPages)) }
-		AppState.shared.requestReviewIfNecessary()
+		reportDroppedCaptures()
+		if let alert = Self.completionAlert(error: error, missingPages: missingPages, savedPages: savedPages, keptForResume: keptForResume) {
+			AppState.shared.presentError(alert)
+		}
+		if error == nil, opened != nil { AppState.shared.requestReviewIfNecessary() }
 	}
 
-	private func isPausedImportError(_ error: Error?) -> Bool {
+	static func completionAlert(error: Error?, missingPages: Int, savedPages: Int, keptForResume: Bool) -> ScanUserError? {
+		if isPausedImportError(error) { return .importPaused(savedPages) }
+		if let error {
+			let kept = keptForResume ? L10n.t("已拍的页面保留在首页的「有未完成的导入」里。", " The captured pages were kept under “An import is waiting to continue” on the library screen.") : ""
+			return .cameraFailed(error.localizedDescription + kept)
+		}
+		return missingPages > 0 ? .partialImport(missingPages) : nil
+	}
+
+	private static func isPausedImportError(_ error: Error?) -> Bool {
 		if error is CancellationError { return true }
 		guard let taskError = error as? ScanTaskError else { return false }
 		if case .acquisitionIncomplete = taskError { return true }
@@ -1892,15 +2123,32 @@ enum ScanImageFX {
 		pattern: #"(?:公民\h*身份\h*号码|身份\h*证\h*号码?|证件\h*号码?)\h*:?\h*([0-9]+(?:[\h\p{Pd}]+[0-9]+)*(?:[\h\p{Pd}]*[Xx])?[\p{Latin}\p{N}]*(?:\h*\p{Pd}\h*[0-9]+)*)|(?<![\p{Latin}\p{N}])[0-9]{17}[0-9Xx](?![\p{Latin}\p{N}])"#
 	)
 
+	private static let accountNumberCandidates = try? NSRegularExpression(
+		pattern: #"(?:[卡账帐賬帳]\h*[号户號戶]|(?<![\p{Latin}])(?:card|account|acct|a/c)(?![\p{Latin}]))([^\n]*)"#,
+		options: [.caseInsensitive]
+	)
+
+	private static let digitRuns = try? NSRegularExpression(pattern: #"[0-9]+(?:[\h\p{Pd}]+[0-9]+)*"#)
+
 	/// 识别独立的长数字串，以及和字段名称一起识别出的居民身份证号。
 	static func looksLikeSensitiveNumber(_ text: String) -> Bool {
 		let compact = text.filter { !$0.isWhitespace && $0 != "-" }
 		guard compact.count >= 12 else { return false }
 		let digits = compact.filter(\.isNumber).count
 		if digits >= 12 && Double(digits) / Double(compact.count) >= 0.9 { return true }
-		guard digits >= 17 else { return false }
+		guard digits >= 12 else { return false }
 
 		let normalized = text.folding(options: .widthInsensitive, locale: nil)
+		let labelledAccounts = accountNumberCandidates?.matches(in: normalized, range: NSRange(normalized.startIndex..., in: normalized)) ?? []
+		if labelledAccounts.contains(where: { match in
+			guard let range = Range(match.range(at: 1), in: normalized) else { return false }
+			let rest = String(normalized[range])
+			return digitRuns?.matches(in: rest, range: NSRange(rest.startIndex..., in: rest)).contains { run in
+				Range(run.range, in: rest).map { rest[$0].filter(\.isNumber).count >= 12 } ?? false
+			} ?? false
+		}) { return true }
+		guard digits >= 17 else { return false }
+
 		let matches = identityNumberCandidates?.matches(in: normalized, range: NSRange(normalized.startIndex..., in: normalized)) ?? []
 		return matches.contains { match in
 			let groupedRange = match.range(at: 1)

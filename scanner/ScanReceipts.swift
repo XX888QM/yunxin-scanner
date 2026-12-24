@@ -14,16 +14,12 @@ struct ScanReceiptConfirmationBaseline: Equatable {
 	struct OriginalPage: Equatable {
 		let objectID: NSManagedObjectID
 		let id: UUID?
-		let contentRevision: Int32
 		let imageRevision: Int32
-		let ocrRevision: Int32
 
 		init(_ page: ScanCapture) {
 			objectID = page.objectID
 			id = page.id
-			contentRevision = page.contentRevision
 			imageRevision = page.imageRevision
-			ocrRevision = page.ocrRevision
 		}
 	}
 
@@ -41,6 +37,13 @@ struct ScanReceiptConfirmationBaseline: Equatable {
 	func matchesOriginalPages(of scan: Scan) -> Bool {
 		guard let originalPages else { return true }
 		return scan.capturesArray.map(OriginalPage.init) == originalPages
+	}
+
+	func isStillCurrent(_ current: ScanReceiptConfirmationBaseline) -> Bool {
+		guard wasConfirmed || current.wasConfirmed else {
+			return id == current.id && locked == current.locked && originalPages == current.originalPages
+		}
+		return self == current
 	}
 }
 
@@ -154,15 +157,15 @@ final class ScanReceipts {
 		let rows = Self.monthItems(scans: scans, month: month, calendar: calendar).filter {
 			$0.receiptConfirmedAt != nil && (selectedIDs == nil || $0.id.map { selectedIDs!.contains($0) } == true)
 		}
-		var lines = [["商户", "日期", "金额", "币种", "报销状态", "对应票据 PDF"]]
+		var lines = [[L10n.t("商户", "Merchant"), L10n.t("日期", "Date"), L10n.t("金额", "Amount"), L10n.t("币种", "Currency"), L10n.t("报销状态", "Reimbursement status"), L10n.t("对应票据 PDF", "Receipt PDF")]]
 		for (index, scan) in rows.enumerated() {
 			let pdfName = scan.capturesArray.contains(where: { $0.deletedAt == nil }) ? Self.pdfMemberName(index + 1) : ""
 			lines.append([
 				Self.csvCell(scan.merchant ?? ""),
 				scan.receiptDate.map { Self.dateString($0, calendar: calendar) } ?? "",
-				Self.csvCell(Self.decimal(from: scan.amountText).map { NSDecimalNumber(decimal: $0).stringValue } ?? ""),
+				Self.decimal(from: scan.amountText).map { NSDecimalNumber(decimal: $0).stringValue } ?? "",
 				Self.csvCell(Self.trimmed(scan.receiptCurrency)?.uppercased() ?? ""),
-				(scan.reimbursementRaw == "reimbursed") ? "已报销" : "待报销",
+				(scan.reimbursementRaw == "reimbursed") ? L10n.t("已报销", "Reimbursed") : L10n.t("待报销", "Pending reimbursement"),
 				pdfName
 			])
 		}
@@ -211,7 +214,7 @@ final class ScanReceipts {
 			guard !manifest.isEmpty else { throw ScanExportError.invalidRequest }
 			if parts.count > 1 {
 				try validateMetadata()
-				let archive = try await service.prepareArchive(parts: parts, displayName: "\(monthName)-收据", grant: grant, context: context, validateMetadata: validateMetadata)
+				let archive = try await service.prepareArchive(parts: parts, displayName: L10n.t("\(monthName)-收据", "\(monthName)-receipts"), grant: grant, context: context, validateMetadata: validateMetadata)
 				generated.append(archive)
 				return ScanExportBatch(artifacts: [csvArtifact, archive], constituentPDFs: constituentPDFs, manifest: manifest, summary: summary)
 			}
@@ -277,6 +280,21 @@ final class ScanReceipts {
 
 	static func decimal(from value: String?) -> Decimal? {
 		ReceiptAmount.parse(value)?.decimal
+	}
+
+	static func decimal(fromInput value: String, decimalSeparator: String? = Locale.current.decimalSeparator) -> Decimal? {
+		let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+		guard decimalSeparator == ",", !text.contains("."), text.filter({ $0 == "," }).count == 1 else { return decimal(from: text) }
+		return decimal(from: text.replacingOccurrences(of: ",", with: "."))
+	}
+
+	static func draftCurrency(_ stored: String?, detected: String? = nil, locale: Locale = .current) -> String {
+		let value = trimmed(stored) ?? ""
+		return value.isEmpty ? (detected ?? locale.currency?.identifier ?? "CNY") : value
+	}
+
+	static func missingCurrencyCount(in scans: [Scan]) -> Int {
+		scans.filter { $0.receiptConfirmedAt != nil && decimal(from: $0.amountText) != nil && (trimmed($0.receiptCurrency) ?? "").isEmpty }.count
 	}
 
 	static func monthItems(scans: [Scan], month: Date, calendar: Calendar) -> [Scan] {

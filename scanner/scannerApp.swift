@@ -62,13 +62,15 @@ struct scannerApp: App {
 	}
 	
 	func handleSpotlight(_ userActivity: NSUserActivity) {
-		guard let id = userActivity.userInfo?[CSSearchableItemActivityIdentifier] as? String,
-			  let uri = URL(string: id) else { return }
-		let scan = persistenceController.scanFromUri(uri)
-			?? persistenceController.recognizedItemFromUri(uri)?.parent?.parent
-		guard let scan else { return }
+		guard let scan = Self.spotlightScan(for: userActivity, in: persistenceController) else { return }
 		AppState.shared.viewState = .Home
 		AppState.shared.openScan = scan
+	}
+
+	static func spotlightScan(for userActivity: NSUserActivity, in controller: PersistenceController) -> Scan? {
+		guard let id = userActivity.userInfo?[CSSearchableItemActivityIdentifier] as? String,
+			  let uri = URL(string: id), uri.scheme == "x-coredata" else { return nil }
+		return controller.scanFromUri(uri) ?? controller.recognizedItemFromUri(uri)?.parent?.parent
 	}
 	
 	func saveAppState() {
@@ -102,7 +104,7 @@ private enum ScannerUITestFixtures {
 			_ = try makeScan(context: context, id: run.id, title: "fixture-identity-scan", category: .identity, pages: [("TEST ONLY FRONT", "TEST CARD · 1234 5678 9012 3456"), ("TEST ONLY BACK", "TEST CARD BACK · 0987 6543 2109 8765")])
 		case .search:
 			_ = try makeScan(context: context, id: run.id, title: "fixture-search-scan", category: .office, pages: [("PAGE ONE", "First page only"), ("PAGE TWO", "QUIRKYTESTMATCHZX91")])
-		case .packages:
+		case .packages, .packagePhotos:
 			let source = try makeScan(context: context, id: run.id, title: "fixture-package-source", category: .office, pages: [("PACKAGE SOURCE", "Fictional package document")])
 			let package = try ScanPackages.create(name: "fixture-package", template: nil, in: context)
 			package.id = run.id
@@ -110,6 +112,15 @@ private enum ScannerUITestFixtures {
 			_ = try ScanPackages.addItem(title: "Required missing proof", required: true, to: package, in: context)
 			let available = try ScanPackages.addItem(title: "Available source", required: false, to: package, in: context)
 			_ = try ScanPackages.addSource(source, to: available, in: context)
+			if run.fixture == .packagePhotos {
+				let photoURL = run.rootURL.appendingPathComponent("synthetic-package-proof.png")
+				try pageImage(title: "SYNTHETIC PACKAGE PROOF", detail: "Fictional photo for the package import fixture").write(to: photoURL)
+				DispatchQueue.main.async { ScanPhotoLibrary.save([photoURL], canCommit: { true }) { _ in } }
+			}
+		case .appLock:
+			_ = try makeScan(context: context, id: run.id, title: "fixture-app-lock-scan", category: .office, pages: [("LOCKED LIBRARY", "Fictional document behind the app lock")])
+			ScannerSettingsDefaults.store.set(true, forKey: "faceIDLockApp")
+			AppState.shared.libraryUnlocked = false
 		case .receipts:
 			let calendar = Calendar.current
 			let month = calendar.dateInterval(of: .month, for: Date())?.start ?? Date()

@@ -1,3 +1,4 @@
+import CloudKit
 import CoreData
 import CoreSpotlight
 import UIKit
@@ -18,6 +19,19 @@ private struct SpotlightDomainHit: CustomStringConvertible {
 private struct SpotlightDomainResult {
 	let items: [SpotlightDomainHit]
 	let foundItemCount: Int
+}
+
+private final class SpotlightCallOnce: @unchecked Sendable {
+	private let lock = NSLock()
+	private var claimed = false
+
+	func claim() -> Bool {
+		lock.lock()
+		defer { lock.unlock() }
+		if claimed { return false }
+		claimed = true
+		return true
+	}
 }
 
 final class ScanDataTests: XCTestCase {
@@ -625,8 +639,7 @@ final class ScanDataTests: XCTestCase {
 
 	@MainActor
 	func testBackupFailureCleanupOnlyRemovesLegacyAndOwnedIndexForExactStore() async throws {
-		guard CSSearchableIndex.isIndexingAvailable() else { throw XCTSkip("Core Spotlight reports indexing unavailable on this test host") }
-		guard UIApplication.shared.isProtectedDataAvailable else { throw XCTSkip("Protected data is unavailable on this test host") }
+		try await requireLiveSpotlight()
 		let fixtureID = UUID()
 		let rootURL = FileManager.default.temporaryDirectory.standardizedFileURL.appendingPathComponent("scanner-spotlight-backup-failure-\(fixtureID.uuidString)", isDirectory: true)
 		let expectedRoot = FileManager.default.temporaryDirectory.standardizedFileURL
@@ -923,6 +936,33 @@ final class ScanDataTests: XCTestCase {
 	}
 
 	#if DEBUG && targetEnvironment(simulator) && !WIDGET
+	func testUITestHoldIsInertOutsideItsFixtureAndEndsOnCancellation() async throws {
+		let exportRun = ScannerUITestLaunch.Configuration.test(ScannerUITestRun(id: UUID(), fixture: .exportCancellation))
+		let ocrRun = ScannerUITestLaunch.Configuration.test(ScannerUITestRun(id: UUID(), fixture: .ocrCancellation))
+		XCTAssertTrue(ScannerUITestHold.isActive(.exportCancellation, in: exportRun))
+		XCTAssertFalse(ScannerUITestHold.isActive(.exportCancellation, in: ocrRun))
+		XCTAssertFalse(ScannerUITestHold.isActive(.exportCancellation, in: .standard))
+		XCTAssertFalse(ScannerUITestHold.isActive(.exportCancellation, in: .invalid))
+
+		let started = Date()
+		try await ScannerUITestHold.untilCancelled(.exportCancellation, in: .standard, timeout: 90)
+		ScannerUITestHold.whileCurrent(.ocrCancellation, in: .standard, timeout: 90) { true }
+		let held = Task { try await ScannerUITestHold.untilCancelled(.exportCancellation, in: exportRun, timeout: 90) }
+		try await Task.sleep(nanoseconds: 200_000_000)
+		held.cancel()
+		do {
+			try await held.value
+			XCTFail("An active hold must end by cancellation, not by returning.")
+		} catch is CancellationError {}
+		var polls = 0
+		ScannerUITestHold.whileCurrent(.ocrCancellation, in: ocrRun, timeout: 90) {
+			polls += 1
+			return polls < 3
+		}
+		XCTAssertEqual(polls, 3, "An active OCR hold must release as soon as the run stops being current.")
+		XCTAssertLessThan(Date().timeIntervalSince(started), 60, "No hold may run to its timeout in this test.")
+	}
+
 	func testScannerUITestLaunchIsolationIsRunScopedAndFailsClosed() throws {
 		let runID = UUID()
 		let runArgument = runID.uuidString
@@ -1121,6 +1161,7 @@ final class ScanDataTests: XCTestCase {
 
 	@MainActor
 	func testSpotlightExactIDDeleteAndRebuildProbe() async throws {
+		try await requireLiveSpotlight()
 		let firstDatabase = try ScanTestDatabase.makeTemporarySQLite()
 		defer { firstDatabase.close() }
 		let secondDatabase = try ScanTestDatabase.makeTemporarySQLite()
@@ -1153,6 +1194,9 @@ final class ScanDataTests: XCTestCase {
 		let targetID = target.objectID.uriRepresentation().absoluteString
 		let sentinelID = sentinel.objectID.uriRepresentation().absoluteString
 
+		let targetIndexed = try await spotlightProbeWaitForPresence(targetToken, identifier: targetID, timeout: 20)
+		let sentinelIndexed = try await spotlightProbeWaitForPresence(sentinelToken, identifier: sentinelID, timeout: 20)
+		XCTAssertTrue(targetIndexed && sentinelIndexed, "The native delegate must index both lines before the exact-ID checks start")
 		let firstResults = try await spotlightProbeResults(for: [targetToken, sentinelToken])
 		XCTAssertTrue(firstResults[targetToken, default: []].contains(where: { $0.contains("id=\(targetID);") }))
 		XCTAssertTrue(firstResults[sentinelToken, default: []].contains(where: { $0.contains("id=\(sentinelID);") }))
@@ -1168,6 +1212,8 @@ final class ScanDataTests: XCTestCase {
 		let secondAttributes = try XCTUnwrap(firstIndexer.attributeSet(for: secondItem))
 		let secondStoreSearchItem = CSSearchableItem(uniqueIdentifier: secondItemID, domainIdentifier: firstIndexer.domainIdentifier(), attributeSet: secondAttributes)
 		try await indexSpotlightItems([secondStoreSearchItem])
+		let secondStoreIndexed = try await spotlightProbeWaitForPresence(secondStoreToken, identifier: secondItemID, timeout: 20)
+		XCTAssertTrue(secondStoreIndexed)
 		let secondStoreResults = try await spotlightProbeResults(for: [secondStoreToken])
 		XCTAssertTrue(secondStoreResults[secondStoreToken, default: []].contains(where: { $0.contains("id=\(secondItemID);") }))
 
@@ -1184,6 +1230,8 @@ final class ScanDataTests: XCTestCase {
 		XCTAssertTrue(staleResults[sentinelToken, default: []].contains(where: { $0.contains("id=\(sentinelID);") }))
 
 		try await deleteSpotlightIdentifiers([targetID])
+		let targetLeftSearch = try await spotlightProbeWaitForAbsence(targetToken, identifier: targetID, timeout: 20)
+		XCTAssertTrue(targetLeftSearch, "Exact-ID delete completion is not enough; the old token must leave native search")
 		let afterDelete = try await spotlightProbeResults(for: [targetToken, sentinelToken, secondStoreToken])
 		XCTAssertFalse(afterDelete[targetToken, default: []].contains(where: { $0.contains("id=\(targetID);") }), "Exact-ID delete completion is not enough; the old token must leave native search")
 		XCTAssertTrue(afterDelete[sentinelToken, default: []].contains(where: { $0.contains("id=\(sentinelID);") }), "An unrelated item in the same store must remain")
@@ -1195,6 +1243,9 @@ final class ScanDataTests: XCTestCase {
 		let attributes = try XCTUnwrap(firstIndexer.attributeSet(for: target), "The production delegate must supply the rebuild attributes")
 		let replacement = CSSearchableItem(uniqueIdentifier: targetID, domainIdentifier: firstIndexer.domainIdentifier(), attributeSet: attributes)
 		try await indexSpotlightItems([replacement])
+		let correctedIndexed = try await spotlightProbeWaitForPresence(correctedToken, identifier: targetID, timeout: 20)
+		let oldTokenStayedAbsent = try await spotlightProbeWaitForAbsence(targetToken, identifier: targetID, timeout: 20)
+		XCTAssertTrue(correctedIndexed && oldTokenStayedAbsent, "Rebuild must restore only current corrected text under the same identifier")
 		let afterRebuild = try await spotlightProbeResults(for: [targetToken, correctedToken, sentinelToken, secondStoreToken])
 		XCTAssertFalse(afterRebuild[targetToken, default: []].contains(where: { $0.contains("id=\(targetID);") }))
 		XCTAssertTrue(afterRebuild[correctedToken, default: []].contains(where: { $0.contains("id=\(targetID);") }), "Rebuild must restore only current corrected text under the same identifier")
@@ -1203,6 +1254,10 @@ final class ScanDataTests: XCTestCase {
 		print("SPOTLIGHT_EXACT_DELETE_REBUILD firstStore=\(firstStoreUUID) secondStore=\(secondStoreUUID) targetID=\(targetID) sentinelID=\(sentinelID) secondStoreID=\(secondItemID) before=\(initialResults) stale=\(staleResults) afterDelete=\(afterDelete) afterRebuild=\(afterRebuild)")
 
 		try await deleteSpotlightIdentifiers([targetID, sentinelID, secondItemID])
+		for (token, identifier) in [(correctedToken, targetID), (sentinelToken, sentinelID), (secondStoreToken, secondItemID)] {
+			let removed = try await spotlightProbeWaitForAbsence(token, identifier: identifier, timeout: 20)
+			XCTAssertTrue(removed, "Exact-ID test cleanup must be confirmed by native queries: \(token)")
+		}
 		let afterCleanup = try await spotlightProbeResults(for: [targetToken, correctedToken, sentinelToken, secondStoreToken])
 		XCTAssertTrue(afterCleanup.values.allSatisfy(\.isEmpty), "Exact-ID test cleanup must be confirmed by native queries: \(afterCleanup)")
 	}
@@ -1216,6 +1271,7 @@ final class ScanDataTests: XCTestCase {
 		guard UIApplication.shared.isProtectedDataAvailable else {
 			throw XCTSkip("Protected data is unavailable; C enumeration must run only while the device is unlocked")
 		}
+		try await requireLiveSpotlight()
 
 		let firstDatabase = try ScanTestDatabase.makeTemporarySQLite()
 		defer { firstDatabase.close() }
@@ -1612,31 +1668,57 @@ final class ScanDataTests: XCTestCase {
 
 	@MainActor
 	private func deleteConfiguredSpotlightIndex(_ delegate: ScanSpotlightDelegate) async throws {
-		try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-			delegate.deleteSpotlightIndex { error in
-				if let error { continuation.resume(throwing: error) }
-				else { continuation.resume(returning: ()) }
-			}
-		}
+		try await boundedSpotlightCall("deleteSpotlightIndex") { delegate.deleteSpotlightIndex(completionHandler: $0) }
 	}
 
 	@MainActor
 	private func deleteIdentifiers(_ identifiers: [String], from index: CSSearchableIndex) async throws {
-		try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-			index.deleteSearchableItems(withIdentifiers: identifiers) { error in
-				if let error { continuation.resume(throwing: error) }
-				else { continuation.resume(returning: ()) }
-			}
-		}
+		try await boundedSpotlightCall("deleteSearchableItems") { index.deleteSearchableItems(withIdentifiers: identifiers, completionHandler: $0) }
 	}
 
 	@MainActor
 	private func indexSpotlightItems(_ items: [CSSearchableItem], in index: CSSearchableIndex) async throws {
+		try await boundedSpotlightCall("indexSearchableItems") { index.indexSearchableItems(items, completionHandler: $0) }
+	}
+
+	private static var liveSpotlightResponds: Bool?
+
+	@MainActor
+	private func requireLiveSpotlight() async throws {
+		guard CSSearchableIndex.isIndexingAvailable() else { throw XCTSkip("Core Spotlight reports indexing unavailable on this test host") }
+		guard UIApplication.shared.isProtectedDataAvailable else { throw XCTSkip("Protected data is unavailable on this test host") }
+		if Self.liveSpotlightResponds == nil {
+			let identifier = "spotlight-availability-probe:\(UUID().uuidString)"
+			let token = "spotlight-availability-\(UUID().uuidString)"
+			let attributes = CSSearchableItemAttributeSet(contentType: .text)
+			attributes.title = "Spotlight availability probe"
+			attributes.contentDescription = token
+			let item = CSSearchableItem(uniqueIdentifier: identifier, domainIdentifier: "com.yunxin.scanner.test-availability", attributeSet: attributes)
+			var responds = false
+			do {
+				try await boundedSpotlightCall("availability probe index", timeout: 5) { CSSearchableIndex.default().indexSearchableItems([item], completionHandler: $0) }
+				responds = try await spotlightProbeWaitForPresence(token, identifier: identifier, timeout: 5)
+			} catch {}
+			try? await boundedSpotlightCall("availability probe cleanup", timeout: 5) { CSSearchableIndex.default().deleteSearchableItems(withIdentifiers: [identifier], completionHandler: $0) }
+			Self.liveSpotlightResponds = responds
+		}
+		guard Self.liveSpotlightResponds == true else {
+			throw XCTSkip("LIVE SPOTLIGHT CHECKS DID NOT RUN: this simulator's Core Spotlight index did not finish an index-and-query round trip within 10 seconds. Restart the simulator and rerun before treating search privacy as verified.")
+		}
+	}
+
+	private func boundedSpotlightCall(_ label: String, timeout: TimeInterval = 20, _ start: @escaping (@escaping @Sendable (Error?) -> Void) -> Void) async throws {
 		try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-			index.indexSearchableItems(items) { error in
+			let once = SpotlightCallOnce()
+			let finish: @Sendable (Error?) -> Void = { error in
+				guard once.claim() else { return }
 				if let error { continuation.resume(throwing: error) }
 				else { continuation.resume(returning: ()) }
 			}
+			DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
+				finish(NSError(domain: "SpotlightProbe", code: 4, userInfo: [NSLocalizedDescriptionKey: "\(label) did not complete within \(timeout)s"]))
+			}
+			start(finish)
 		}
 	}
 
@@ -1686,6 +1768,7 @@ final class ScanDataTests: XCTestCase {
 
 	@MainActor
 	func testSpotlightRepairFollowsSavedChangesAutomatically() async throws {
+		try await requireLiveSpotlight()
 		let database = try ScanTestDatabase.makeTemporarySQLite()
 		var databaseCanClose = true
 		defer {
@@ -1962,8 +2045,7 @@ final class ScanDataTests: XCTestCase {
 
 	@MainActor
 	func testGlobalFaceIDLockSettingReconcilesSpotlightWithoutCoreDataSaveAndWaitsForLatestPass() async throws {
-		guard CSSearchableIndex.isIndexingAvailable() else { throw XCTSkip("Core Spotlight reports indexing unavailable on this test host") }
-		guard UIApplication.shared.isProtectedDataAvailable else { throw XCTSkip("Protected data is unavailable on this test host") }
+		try await requireLiveSpotlight()
 		let suiteName = "com.yunxin.scanner.spotlight-settings-test-\(UUID().uuidString)"
 		let settings = try XCTUnwrap(UserDefaults(suiteName: suiteName))
 		settings.set(false, forKey: "faceIDLockApp")
@@ -2101,8 +2183,7 @@ final class ScanDataTests: XCTestCase {
 
 	@MainActor
 	func testSpotlightDoesNotPublishSnapshotAfterScanLocksDuringPass() async throws {
-		guard CSSearchableIndex.isIndexingAvailable() else { throw XCTSkip("Core Spotlight reports indexing unavailable on this test host") }
-		guard UIApplication.shared.isProtectedDataAvailable else { throw XCTSkip("Protected data is unavailable on this test host") }
+		try await requireLiveSpotlight()
 		let database = try ScanTestDatabase.makeTemporarySQLite()
 		var databaseCanClose = true
 		var repair: ScanSpotlightRepair?
@@ -2201,8 +2282,7 @@ final class ScanDataTests: XCTestCase {
 
 	@MainActor
 	func testSpotlightRepairClearsOwnedDomainBeforeSharedEnumerationFailure() async throws {
-		guard CSSearchableIndex.isIndexingAvailable() else { throw XCTSkip("Core Spotlight reports indexing unavailable on this test host") }
-		guard UIApplication.shared.isProtectedDataAvailable else { throw XCTSkip("Protected data is unavailable on this test host") }
+		try await requireLiveSpotlight()
 		let database = try ScanTestDatabase.makeTemporarySQLite()
 		var databaseCanClose = true
 		var repair: ScanSpotlightRepair?
@@ -2260,8 +2340,7 @@ final class ScanDataTests: XCTestCase {
 
 	@MainActor
 	func testSpotlightRepairKeepsRetryingPastFourEnumerationFailures() async throws {
-		guard CSSearchableIndex.isIndexingAvailable() else { throw XCTSkip("Core Spotlight reports indexing unavailable on this test host") }
-		guard UIApplication.shared.isProtectedDataAvailable else { throw XCTSkip("Protected data is unavailable on this test host") }
+		try await requireLiveSpotlight()
 		let database = try ScanTestDatabase.makeTemporarySQLite()
 		var databaseCanClose = true
 		var repair: ScanSpotlightRepair?
@@ -2304,8 +2383,7 @@ final class ScanDataTests: XCTestCase {
 
 	@MainActor
 	func testProtectedDataAvailableNotificationImmediatelyResumesSpotlightRetry() async throws {
-		guard CSSearchableIndex.isIndexingAvailable() else { throw XCTSkip("Core Spotlight reports indexing unavailable on this test host") }
-		guard UIApplication.shared.isProtectedDataAvailable else { throw XCTSkip("Protected data is unavailable on this test host") }
+		try await requireLiveSpotlight()
 		let database = try ScanTestDatabase.makeTemporarySQLite()
 		var databaseCanClose = true
 		var repair: ScanSpotlightRepair?
@@ -2405,22 +2483,12 @@ final class ScanDataTests: XCTestCase {
 
 	@MainActor
 	private func deleteSpotlightIdentifiers(_ identifiers: [String]) async throws {
-		try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-			CSSearchableIndex.default().deleteSearchableItems(withIdentifiers: identifiers) { error in
-				if let error { continuation.resume(throwing: error) }
-				else { continuation.resume(returning: ()) }
-			}
-		}
+		try await boundedSpotlightCall("deleteSearchableItems") { CSSearchableIndex.default().deleteSearchableItems(withIdentifiers: identifiers, completionHandler: $0) }
 	}
 
 	@MainActor
 	private func indexSpotlightItems(_ items: [CSSearchableItem]) async throws {
-		try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-			CSSearchableIndex.default().indexSearchableItems(items) { error in
-				if let error { continuation.resume(throwing: error) }
-				else { continuation.resume(returning: ()) }
-			}
-		}
+		try await boundedSpotlightCall("indexSearchableItems") { CSSearchableIndex.default().indexSearchableItems(items, completionHandler: $0) }
 	}
 
 	func testPackageAccessorsSortAndKeepMissingSource() throws {
@@ -2704,5 +2772,260 @@ final class ScanDataTests: XCTestCase {
 			XCTAssertFalse(FileManager.default.fileExists(atPath: destinationURL.path + suffix), "Read-only backup restoration must not leave a SQLite sidecar: \(suffix)")
 		}
 		}
+	}
+
+	func testInterruptedMigrationBackupIsRemovedOnRetryAndBackupsAreRemovedAfterHealthyRelaunch() throws {
+		let rootURL = FileManager.default.temporaryDirectory.appendingPathComponent("scanner-backup-cleanup-\(UUID().uuidString)", isDirectory: true)
+		try FileManager.default.createDirectory(at: rootURL, withIntermediateDirectories: false)
+		defer { try? FileManager.default.removeItem(at: rootURL) }
+		let storeURL = rootURL.appendingPathComponent("Scanner.sqlite")
+		_ = try writeLegacyStore(at: storeURL)
+		let interruptedStem = "Scanner.pre-migration-v2-\(UUID().uuidString)"
+		let interruptedBackup = rootURL.appendingPathComponent(interruptedStem + ".sqlite")
+		let interruptedSupport = rootURL.appendingPathComponent(".\(interruptedStem)_SUPPORT", isDirectory: true)
+		let interruptedMarker = rootURL.appendingPathComponent(interruptedStem + ".sqlite.incomplete")
+		try Data("partial".utf8).write(to: interruptedBackup)
+		try FileManager.default.createDirectory(at: interruptedSupport, withIntermediateDirectories: false)
+		try Data("partial".utf8).write(to: interruptedSupport.appendingPathComponent("blob"))
+		try Data().write(to: interruptedMarker)
+
+		try autoreleasepool {
+			let migrated = PersistenceController(inMemory: false, storeURL: storeURL, cloudKitEnabled: false)
+			XCTAssertNil(migrated.loadError)
+			for url in [interruptedBackup, interruptedSupport, interruptedMarker] {
+				XCTAssertFalse(FileManager.default.fileExists(atPath: url.path), "An interrupted backup attempt must be removed before a new backup is written: \(url.lastPathComponent)")
+			}
+			let backups = try uniqueMigrationBackups(for: storeURL, version: "v2")
+			XCTAssertEqual(backups.count, 1, "The migrating launch itself must keep its completed backup")
+			XCTAssertEqual(try legacyScanTitles(at: try XCTUnwrap(backups.first)), ["旧扫描件"])
+			let markers = try FileManager.default.contentsOfDirectory(atPath: rootURL.path).filter { $0.hasSuffix(".incomplete") }
+			XCTAssertTrue(markers.isEmpty, "A completed backup must not stay marked as incomplete: \(markers)")
+			try migrated.container.persistentStoreCoordinator.remove(migrated.container.persistentStoreCoordinator.persistentStores[0])
+		}
+
+		let relaunched = PersistenceController(inMemory: false, storeURL: storeURL, cloudKitEnabled: false)
+		defer {
+			for store in relaunched.container.persistentStoreCoordinator.persistentStores {
+				try? relaunched.container.persistentStoreCoordinator.remove(store)
+			}
+		}
+		XCTAssertNil(relaunched.loadError)
+		let deadline = Date().addingTimeInterval(10)
+		var leftovers: [String] = []
+		repeat {
+			leftovers = try FileManager.default.contentsOfDirectory(atPath: rootURL.path).filter { $0.contains(".pre-migration-") }
+			if leftovers.isEmpty { break }
+			Thread.sleep(forTimeInterval: 0.05)
+		} while Date() < deadline
+		XCTAssertTrue(leftovers.isEmpty, "A healthy launch after migration must delete the pre-migration backup: \(leftovers)")
+		XCTAssertEqual(try relaunched.container.viewContext.fetch(Scan.fetchRequest()).count, 1, "Removing the backup must not touch the migrated library")
+	}
+
+	@MainActor
+	func testExpiredTrashPurgeWaitsForRemoteImportOrMissingAccount() {
+		XCTAssertFalse(ScanSyncStatus.remoteStateAllowsTrashPurge(hasSuccessfulImport: false, accountStatus: nil))
+		XCTAssertFalse(ScanSyncStatus.remoteStateAllowsTrashPurge(hasSuccessfulImport: false, accountStatus: .available))
+		XCTAssertFalse(ScanSyncStatus.remoteStateAllowsTrashPurge(hasSuccessfulImport: false, accountStatus: .temporarilyUnavailable))
+		XCTAssertTrue(ScanSyncStatus.remoteStateAllowsTrashPurge(hasSuccessfulImport: false, accountStatus: .noAccount))
+		XCTAssertTrue(ScanSyncStatus.remoteStateAllowsTrashPurge(hasSuccessfulImport: false, accountStatus: .restricted))
+		XCTAssertTrue(ScanSyncStatus.remoteStateAllowsTrashPurge(hasSuccessfulImport: true, accountStatus: .available))
+
+		let controller = PersistenceController(inMemory: true, cloudKitEnabled: false)
+		let status = ScanSyncStatus()
+		status.bindForTesting(container: controller.container, storeID: "store")
+		defer { status.stop() }
+		var purgeCount = 0
+		status.purgeTrashWhenRemoteStateIsKnown(for: controller.container) { purgeCount += 1 }
+		let start = Date()
+		status.apply(ScanCloudEventSnapshot(id: UUID(), storeID: "store", kind: .exportData, startDate: start, endDate: start.addingTimeInterval(1), succeeded: true))
+		status.apply(ScanCloudEventSnapshot(id: UUID(), storeID: "store", kind: .importData, startDate: start, endDate: start.addingTimeInterval(1), succeeded: false, errorDomain: CKErrorDomain, errorCode: CKError.Code.networkUnavailable.rawValue))
+		XCTAssertEqual(purgeCount, 0, "Expired trash must stay until this launch has imported remote changes")
+		status.apply(ScanCloudEventSnapshot(id: UUID(), storeID: "store", kind: .importData, startDate: start.addingTimeInterval(2), endDate: start.addingTimeInterval(3), succeeded: true))
+		XCTAssertEqual(purgeCount, 1, "The first successful import must release the purge")
+		status.apply(ScanCloudEventSnapshot(id: UUID(), storeID: "store", kind: .importData, startDate: start.addingTimeInterval(4), endDate: start.addingTimeInterval(5), succeeded: true))
+		XCTAssertEqual(purgeCount, 1, "The purge must run once per launch")
+	}
+
+	@MainActor
+	func testQuotaExportFailureIsUnwrappedExplainedAndRaisedAsWarning() {
+		let quota = NSError(domain: CKErrorDomain, code: CKError.Code.quotaExceeded.rawValue)
+		let partial = NSError(domain: CKErrorDomain, code: CKError.Code.partialFailure.rawValue, userInfo: [CKPartialErrorsByItemIDKey: ["record": quota]])
+		let wrapped = NSError(domain: NSCocoaErrorDomain, code: 134_060, userInfo: [NSUnderlyingErrorKey: partial])
+		let cause = ScanCloudEventSnapshot.rootCause(of: wrapped)
+		XCTAssertEqual(cause.domain, CKErrorDomain)
+		XCTAssertEqual(cause.code, CKError.Code.quotaExceeded.rawValue)
+
+		let controller = PersistenceController(inMemory: true, cloudKitEnabled: false)
+		let status = ScanSyncStatus()
+		status.bindForTesting(container: controller.container, storeID: "store")
+		defer { status.stop() }
+		let start = Date()
+		status.apply(ScanCloudEventSnapshot(id: UUID(), storeID: "store", kind: .exportData, startDate: start, endDate: start.addingTimeInterval(1), succeeded: false, errorDomain: CKErrorDomain, errorCode: CKError.Code.networkUnavailable.rawValue))
+		XCTAssertNil(status.syncWarning, "A passing network failure must not raise the persistent warning")
+		XCTAssertFalse(status.latestExportText.contains("CKErrorDomain"), status.latestExportText)
+		status.apply(ScanCloudEventSnapshot(id: UUID(), storeID: "store", kind: .exportData, startDate: start.addingTimeInterval(2), endDate: start.addingTimeInterval(3), succeeded: false, errorDomain: cause.domain, errorCode: cause.code))
+		XCTAssertNotNil(status.syncWarning, "A full iCloud account must be visible outside Settings")
+		XCTAssertFalse(status.latestExportText.contains("CKErrorDomain"), status.latestExportText)
+		status.apply(ScanCloudEventSnapshot(id: UUID(), storeID: "store", kind: .exportData, startDate: start.addingTimeInterval(4), endDate: start.addingTimeInterval(5), succeeded: true))
+		XCTAssertNil(status.syncWarning, "The warning must clear once an export succeeds")
+	}
+
+	@MainActor
+	func testSpotlightRepairSkipsIndexWriteWhenSearchableContentIsUnchanged() async throws {
+		let suiteName = "com.yunxin.scanner.spotlight-skip-test-\(UUID().uuidString)"
+		let settings = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+		settings.set(false, forKey: "faceIDLockApp")
+		let database = try ScanTestDatabase.makeTemporarySQLite()
+		var databaseCanClose = true
+		var repair: ScanSpotlightRepair?
+		var ownedDomain: String?
+		defer {
+			if let repair, !repair.stop() { databaseCanClose = false }
+			if let ownedDomain { CSSearchableIndex(name: ownedDomain).deleteSearchableItems(withDomainIdentifiers: [ownedDomain]) { _ in } }
+			settings.removePersistentDomain(forName: suiteName)
+			if databaseCanClose { database.close() }
+		}
+
+		let context = database.persistence.container.viewContext
+		let fixture = ScanTestFixture(context: context)
+		let scan = try fixture.makeScan(pageCount: 1)
+		try fixture.setLines([("spotlight-skip-ocr-\(UUID().uuidString)", .zero)], on: try XCTUnwrap(scan.capturesArray.first))
+		let coordinator = database.persistence.container.persistentStoreCoordinator
+		let storeUUID = try XCTUnwrap(coordinator.persistentStores.first?.metadata[NSStoreUUIDKey] as? String)
+		ownedDomain = "com.yunxin.scanner.search.\(storeUUID)"
+		let description = try XCTUnwrap(database.persistence.container.persistentStoreDescriptions.first)
+		let indexer = ScanSpotlightDelegate(forStoreWith: description, coordinator: coordinator)
+		indexer.settings = settings
+		let indexRepair = ScanSpotlightRepair(coordinator: coordinator, delegate: indexer)
+		indexRepair.usesStubbedIndexForTesting = true
+		repair = indexRepair
+
+		let countLock = NSLock()
+		var builtPasses = 0
+		var indexedTitles: [[String]] = []
+		indexRepair.afterItemsBuiltForTesting = {
+			countLock.lock()
+			builtPasses += 1
+			countLock.unlock()
+		}
+		indexRepair.willIndexItemsForTesting = { items in
+			countLock.lock()
+			indexedTitles.append(items.compactMap { $0.attributeSet.title })
+			countLock.unlock()
+		}
+		func counts() -> (built: Int, indexed: Int, lastTitles: [String]) {
+			countLock.lock()
+			defer { countLock.unlock() }
+			return (builtPasses, indexedTitles.count, indexedTitles.last ?? [])
+		}
+		func waitUntil(timeout: TimeInterval = 15, _ condition: () -> Bool) async throws -> Bool {
+			let deadline = ProcessInfo.processInfo.systemUptime + timeout
+			while !condition() {
+				guard ProcessInfo.processInfo.systemUptime < deadline else { return false }
+				try await Task.sleep(nanoseconds: 100_000_000)
+			}
+			return true
+		}
+
+		indexRepair.start()
+		let firstPublished = try await waitUntil { counts().indexed >= 1 }
+		XCTAssertTrue(firstPublished, "Starting the repair must publish the searchable snapshot once")
+		try await Task.sleep(nanoseconds: UInt64((ScanSpotlightRepair.minimumPassInterval + 1) * 1_000_000_000))
+		let settled = counts()
+
+		scan.pinned.toggle()
+		try context.save()
+		let rechecked = try await waitUntil { counts().built > settled.built }
+		XCTAssertTrue(rechecked, "A saved change must still be compared against the published snapshot")
+		try await Task.sleep(nanoseconds: 1_000_000_000)
+		XCTAssertEqual(counts().indexed, settled.indexed, "A save that changes no searchable text must not rewrite the Spotlight index")
+
+		let newTitle = "spotlight-skip-title-\(UUID().uuidString)"
+		scan.title = newTitle
+		try context.save()
+		let republished = try await waitUntil { counts().lastTitles.contains(newTitle) }
+		XCTAssertTrue(republished, "A changed title must still be republished")
+
+		let backgroundTitle = "spotlight-background-title-\(UUID().uuidString)"
+		scan.title = backgroundTitle
+		try context.save()
+		indexRepair.resumePendingRebuild()
+		let rebuiltBeforeSuspension = try await waitUntil(timeout: ScanSpotlightRepair.minimumPassInterval - 0.5) { counts().lastTitles.contains(backgroundTitle) }
+		XCTAssertTrue(rebuiltBeforeSuspension, "The hook used when the app leaves or returns must start a rebuild that the debounce had deferred")
+	}
+
+	@MainActor
+	func testSpotlightPassNeverPublishesScanLockedAfterItsItemsWereBuilt() async throws {
+		let database = try ScanTestDatabase.makeTemporarySQLite()
+		var databaseCanClose = true
+		var repair: ScanSpotlightRepair?
+		defer {
+			if let repair, !repair.stop() { databaseCanClose = false }
+			if databaseCanClose { database.close() }
+		}
+		let context = database.persistence.container.viewContext
+		let fixture = ScanTestFixture(context: context)
+		let scan = try fixture.makeScan(pageCount: 1)
+		scan.title = "spotlight-lock-title-\(UUID().uuidString)"
+		let capture = try XCTUnwrap(scan.capturesArray.first)
+		try fixture.setLines([("spotlight-lock-ocr-\(UUID().uuidString)", .zero)], on: capture)
+		let scanObjectID = scan.objectID
+		let scanID = scanObjectID.uriRepresentation().absoluteString
+		let itemID = try XCTUnwrap(capture.currentOCRItems.first).objectID.uriRepresentation().absoluteString
+		let coordinator = database.persistence.container.persistentStoreCoordinator
+		let description = try XCTUnwrap(database.persistence.container.persistentStoreDescriptions.first)
+		let indexer = ScanSpotlightDelegate(forStoreWith: description, coordinator: coordinator)
+		XCTAssertNotNil(indexer.attributeSet(for: scan), "The scan must be searchable before it is locked")
+		let indexRepair = ScanSpotlightRepair(coordinator: coordinator, delegate: indexer)
+		indexRepair.usesStubbedIndexForTesting = true
+		repair = indexRepair
+
+		let stateLock = NSLock()
+		var didStartLock = false
+		var lockedAfterBuild = false
+		var lockError: String?
+		var passesBuiltAfterLock = 0
+		var publishedSensitiveIDs = Set<String>()
+		indexRepair.afterItemsBuiltForTesting = {
+			stateLock.lock()
+			if lockedAfterBuild { passesBuiltAfterLock += 1 }
+			let isFirstPass = !didStartLock
+			didStartLock = true
+			stateLock.unlock()
+			guard isFirstPass else { return }
+			do {
+				try Self.persistScanLock(true, for: scanObjectID, using: coordinator)
+				stateLock.lock()
+				lockedAfterBuild = true
+				stateLock.unlock()
+			} catch {
+				stateLock.lock()
+				lockError = String(describing: error)
+				stateLock.unlock()
+			}
+		}
+		indexRepair.willIndexItemsForTesting = { items in
+			let sensitive = items.map(\.uniqueIdentifier).filter { $0 == scanID || $0 == itemID }
+			stateLock.lock()
+			publishedSensitiveIDs.formUnion(sensitive)
+			stateLock.unlock()
+		}
+		indexRepair.start()
+		let deadline = ProcessInfo.processInfo.systemUptime + 15
+		var rebuiltAfterLock = false
+		while !rebuiltAfterLock, ProcessInfo.processInfo.systemUptime < deadline {
+			try await Task.sleep(nanoseconds: 100_000_000)
+			stateLock.lock()
+			rebuiltAfterLock = passesBuiltAfterLock > 0
+			stateLock.unlock()
+		}
+		try await Task.sleep(nanoseconds: 500_000_000)
+		stateLock.lock()
+		let savedLockError = lockError
+		let published = publishedSensitiveIDs
+		stateLock.unlock()
+		XCTAssertNil(savedLockError)
+		XCTAssertTrue(rebuiltAfterLock, "The lock saved during the pass must trigger a fresh pass")
+		XCTAssertTrue(published.isEmpty, "Items built before the scan was locked must never be handed to the index: \(published)")
 	}
 }

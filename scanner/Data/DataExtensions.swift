@@ -45,9 +45,13 @@ extension Scan {
 	public func createDefaults() {
 		id = UUID()
 		timestamp = Date()
-		title = L10n.t("扫描于 ", "Scanned ") + ScanDateFormat.label(timestamp ?? Date())
+		title = defaultTitle
 		categoryRaw = ScanCategory.office.rawValue
 		locked = false
+	}
+
+	var defaultTitle: String {
+		L10n.t("扫描于 ", "Scanned ") + ScanDateFormat.label(timestamp ?? Date())
 	}
 	
 	var scanCategory: ScanCategory {
@@ -61,7 +65,7 @@ extension Scan {
 	var resolvedWatermark: String? {
 		if scanCategory == .identity {
 			let text = watermarkText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-			return text.isEmpty ? L10n.t("仅用于办理业务", "For official use only") : text
+			return text.isEmpty ? L10n.t("仅用于办理业务", "For this application only") : text
 		}
 		let text = watermarkText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 		return text.isEmpty ? nil : text
@@ -409,7 +413,7 @@ extension Scan {
 		}
 
 		// Save file
-		let filename = ((title ?? "文档") + ".txt").sanitized().whitespaceCondensed()
+		let filename = ((title ?? L10n.t("文档", "Document")) + ".txt").sanitized().whitespaceCondensed()
 		let url = FileManager
 			.default
 			.temporaryDirectory
@@ -427,6 +431,10 @@ extension Scan {
 }
 
 extension ScanCapture {
+	
+	var pageNumber: Int {
+		(parent?.activeCaptures.firstIndex(where: { $0.objectID == objectID }) ?? Int(order)) + 1
+	}
 	
 	public var recognizedItemsArray: [ScanRecognizedItem] {
 		(recognizedItems as? Set<ScanRecognizedItem> ?? []).sorted {
@@ -498,7 +506,7 @@ extension ScanCapture {
 	}
 	
 	public var titleSuggestion: String {
-		var title = parent?.title ?? "扫描文本"
+		var title = parent?.title ?? L10n.t("扫描文本", "Scanned text")
 		if let firstItem = currentOCRItems.first {
 			title = firstItem.effectiveText?.sanitized().whitespaceCondensed() ?? title
 		}
@@ -537,7 +545,7 @@ extension ScanCapture {
 extension ScanRecognizedItem {
 	
 	public var titleSuggestion: String {
-		var title = parent?.titleSuggestion ?? "扫描文本"
+		var title = parent?.titleSuggestion ?? L10n.t("扫描文本", "Scanned text")
 		title = transcript?.sanitized().whitespaceCondensed() ?? title
 		return title
 	}

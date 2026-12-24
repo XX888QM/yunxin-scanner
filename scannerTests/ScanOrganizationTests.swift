@@ -1094,4 +1094,62 @@ final class ScanOrganizationTests: XCTestCase {
 		XCTAssertTrue(scan.pinned)
 		XCTAssertTrue(scan.fave)
 	}
+
+	func testTagInputSplitsOnChineseAndAsciiSeparators() throws {
+		let persistence = try ScanTestDatabase.makePersistentController(for: self)
+		let context = persistence.container.viewContext
+		let scan = try ScanTestFixture(context: context).makeScan(pageCount: 1)
+		scan.tags = ScanLibraryTools.splitTags("发票，报销、 差旅;2026；work, 发票")
+		XCTAssertEqual(scan.tags, ["发票", "报销", "差旅", "2026", "work"])
+		XCTAssertTrue(ScanLibraryFilter(tags: ["发票"]).matches(scan))
+		XCTAssertEqual(ScanLibraryTools.splitTags("单个标签"), ["单个标签"])
+	}
+
+	@MainActor
+	func testLibraryTextSearchRunsOffTheViewContextAndKeepsLockedTextPrivate() async throws {
+		let persistence = try ScanTestDatabase.makePersistentController(for: self)
+		let context = persistence.container.viewContext
+		let fixture = ScanTestFixture(context: context)
+		let open = try fixture.makeScan(pageCount: 1)
+		let locked = try fixture.makeScan(pageCount: 1, locked: true)
+		let other = try fixture.makeScan(pageCount: 1)
+		open.title = "甲"
+		locked.title = "发票 乙"
+		other.title = "丙"
+		let box = CGRect(x: 0, y: 0, width: 0.5, height: 0.1)
+		try fixture.setLines([("发票号码 12345", box)], on: try XCTUnwrap(open.capturesArray.first))
+		try fixture.setLines([("发票号码 67890", box)], on: try XCTUnwrap(locked.capturesArray.first))
+		try fixture.setLines([("租车合同", box)], on: try XCTUnwrap(other.capturesArray.first))
+
+		let matches = try await ScanLibraryTools.textMatches(for: "发票号码", coordinator: persistence.container.persistentStoreCoordinator)
+		XCTAssertEqual(matches, [open.objectID])
+
+		let pending = ScanLibraryFilter(query: "发票号码", textMatches: [])
+		XCTAssertFalse(pending.matches(open))
+		XCTAssertTrue(ScanLibraryFilter(query: "发票", textMatches: []).matches(locked))
+		let ready = ScanLibraryFilter(query: "发票号码", textMatches: [open.objectID, locked.objectID])
+		XCTAssertTrue(ready.matches(open))
+		XCTAssertFalse(ready.matches(locked))
+		XCTAssertFalse(ready.matches(other))
+		XCTAssertTrue(ScanLibraryFilter(query: "发票号码").matches(open))
+		XCTAssertFalse(ScanLibraryFilter(query: "发票号码").matches(locked))
+	}
+
+	func testTagFilterSurvivesAccessResetExceptTagsOnlyOnLockedScans() throws {
+		let persistence = try ScanTestDatabase.makePersistentController(for: self)
+		let context = persistence.container.viewContext
+		let fixture = ScanTestFixture(context: context)
+		let open = try fixture.makeScan(pageCount: 1)
+		let locked = try fixture.makeScan(pageCount: 1, locked: true)
+		open.tags = ["Work"]
+		locked.tags = ["机密标签", "work"]
+		XCTAssertEqual(ScanLibraryTools.tagFilter(["work", "机密标签"], retainingTagsOf: [open, locked]), ["work"])
+		XCTAssertEqual(ScanLibraryTools.tagFilter(["work"], retainingTagsOf: [locked]), [])
+	}
+
+	func testDetailActionFailureShowsAppMessageAndHidesSystemErrorText() {
+		XCTAssertEqual(ScanUserError.actionFailed(ScanPageEditError.lastPage).message, ScanPageEditError.lastPage.errorDescription)
+		XCTAssertEqual(ScanUserError.actionFailed(ScanAccessError.denied).message, ScanAccessError.denied.errorDescription)
+		XCTAssertEqual(ScanUserError.actionFailed(NSError(domain: NSCocoaErrorDomain, code: NSManagedObjectValidationError)).message, ScanUserError.cameraFailed("").message)
+	}
 }

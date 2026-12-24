@@ -41,6 +41,8 @@ struct PageScan: View {
 	private func requestCamera() {
 		guard AppState.shared.viewState == .Page else { return }
 		didRequestCamera = true
-		CameraScanViewModel.shared.present(.create(AppState.shared.pendingCategory, packageOperation: nil, onSaved: nil, onCancelled: nil))
+		if !CameraScanViewModel.shared.present(.create(AppState.shared.pendingCategory, packageOperation: nil, onSaved: nil, onCancelled: nil)) {
+			AppState.shared.finishScanning(open: nil)
+		}
 	}
 }

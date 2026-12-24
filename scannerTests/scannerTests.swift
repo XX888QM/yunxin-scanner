@@ -307,14 +307,174 @@ final class ScanTaskStorageRecoveryTests: XCTestCase {
 		let root = fixture.appendingPathComponent("tasks", isDirectory: true)
 		let store = ScanTaskStore(rootURL: root)
 		let task = try store.createImport(requestedSourceCount: 1)
+		let healthy = try store.createImport(requestedSourceCount: 1)
 		let outside = fixture.appendingPathComponent("outside.bin")
 		try Data("outside".utf8).write(to: outside)
 		let link = root.appendingPathComponent(task.id.uuidString, isDirectory: true).appendingPathComponent("linked.bin")
 		try FileManager.default.createSymbolicLink(at: link, withDestinationURL: outside)
 		XCTAssertThrowsError(try store.stageData(Data("candidate".utf8), for: task.id, selectionIndex: 0)) { error in
-			guard case ScanTaskError.invalidPath = error else { return XCTFail("Expected invalidPath for symlink, got \(error)") }
+			guard case ScanTaskError.invalidCheckpoint = error else { return XCTFail("Expected invalidCheckpoint for the isolated task, got \(error)") }
 		}
 		XCTAssertEqual(try Data(contentsOf: outside), Data("outside".utf8))
+		XCTAssertNoThrow(try store.stageData(Data("healthy".utf8), for: healthy.id, selectionIndex: 0))
+		XCTAssertEqual(try store.loadPending().map(\.id), [healthy.id])
+		XCTAssertTrue(try store.quarantinedTaskIDs().isEmpty)
+		let isolated = root.appendingPathComponent(".corrupt-\(task.id.uuidString)", isDirectory: true).appendingPathComponent("linked.bin")
+		XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: isolated.path)[.type] as? FileAttributeType, .typeSymbolicLink)
+		XCTAssertThrowsError(try store.discardQuarantinedTasks([task.id]))
+		XCTAssertEqual(try Data(contentsOf: outside), Data("outside".utf8))
+	}
+
+	func testStrayRootEntriesDoNotBlockOtherTasks() throws {
+		let fixture = try temporaryRoot()
+		let root = fixture.appendingPathComponent("tasks", isDirectory: true)
+		let store = ScanTaskStore(rootURL: root)
+		let healthy = try store.createImport(requestedSourceCount: 1)
+		let outside = fixture.appendingPathComponent("outside", isDirectory: true)
+		try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: false)
+		let kept = outside.appendingPathComponent("kept.bin")
+		try Data("kept".utf8).write(to: kept)
+		let stray = root.appendingPathComponent(".DS_Store")
+		try Data("stray".utf8).write(to: stray)
+		let linkedID = UUID()
+		try FileManager.default.createSymbolicLink(at: root.appendingPathComponent(linkedID.uuidString), withDestinationURL: outside)
+		XCTAssertEqual(try store.loadPending().map(\.id), [healthy.id])
+		XCTAssertNoThrow(try store.stageData(Data("page".utf8), for: healthy.id, selectionIndex: 0))
+		XCTAssertThrowsError(try store.checkpoint(id: linkedID))
+		XCTAssertThrowsError(try store.createImport(requestedSourceCount: 0, id: linkedID))
+		XCTAssertEqual(try Data(contentsOf: stray), Data("stray".utf8))
+		XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: outside.path), ["kept.bin"])
+		XCTAssertEqual(try Data(contentsOf: kept), Data("kept".utf8))
+	}
+
+	func testLoadPendingLeavesLiveRunningTaskAlone() throws {
+		let store = ScanTaskStore(rootURL: try temporaryRoot())
+		let task = try store.createImport(requestedSourceCount: 0)
+		try store.update(task.id) { $0.state = .running }
+		ScanTaskStore.setLive([task.id], true)
+		defer { ScanTaskStore.setLive([task.id], false) }
+		XCTAssertTrue(ScanTaskStore.isLive(task.id))
+		XCTAssertEqual(try store.loadPending().first?.state, .running)
+		XCTAssertEqual(try store.checkpoint(id: task.id).state, .running)
+		ScanTaskStore.setLive([task.id], false)
+		XCTAssertEqual(try store.loadPending().first?.state, .paused)
+		XCTAssertEqual(try store.checkpoint(id: task.id).state, .paused)
+	}
+
+	func testInterruptedRecognitionContinuesWhenSceneReturns() async throws {
+		let database = try ScanTestDatabase.makeTemporarySQLite()
+		defer { database.close() }
+		let context = database.persistence.container.viewContext
+		let scan = try ScanTestFixture(context: context).makeScan(pageCount: 1)
+		let page = try XCTUnwrap(scan.capturesArray.first)
+		let taskStore = ScanTaskStore(rootURL: try temporaryRoot())
+		let queue = OcrQueue(container: database.persistence.container, taskStore: taskStore)
+		let session = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true }, ocrQueue: queue)
+		let reachedSave = expectation(description: "recognition reaches its first save")
+		let interruptedRun = expectation(description: "interrupted recognition exits")
+		let releaseSave = DispatchSemaphore(value: 0)
+		defer {
+			ScanPageTransaction.beforeSaveForTesting = nil
+			queue.recognizeForTesting = nil
+			queue.runDidFinishForTesting = nil
+		}
+		ScanPageTransaction.beforeSaveForTesting = {
+			reachedSave.fulfill()
+			_ = releaseSave.wait(timeout: .now() + 5)
+		}
+		queue.recognizeForTesting = { _ in [ScanOCRValue(order: 0, text: "回到前台后识别", box: CGRect(x: 0.2, y: 0.2, width: 0.3, height: 0.2))] }
+		queue.runDidFinishForTesting = { interruptedRun.fulfill() }
+		queue.enqueue(scan, access: session)
+		await fulfillment(of: [reachedSave], timeout: 8)
+		let taskID = try XCTUnwrap(taskStore.loadPending().first?.id)
+		XCTAssertEqual(try taskStore.checkpoint(id: taskID).state, .running)
+		session.sceneDidChange(.background)
+		releaseSave.signal()
+		await fulfillment(of: [interruptedRun], timeout: 8)
+		ScanPageTransaction.beforeSaveForTesting = nil
+		XCTAssertFalse(queue.isRunning(scan))
+		XCTAssertEqual(try taskStore.checkpoint(id: taskID).state, .paused)
+		XCTAssertTrue(page.currentOCRItems.isEmpty)
+		let continued = expectation(description: "recognition continues by itself")
+		queue.runDidFinishForTesting = { continued.fulfill() }
+		session.sceneDidChange(.active)
+		XCTAssertTrue(queue.isRunning(scan))
+		await fulfillment(of: [continued], timeout: 8)
+		XCTAssertTrue(try taskStore.loadPending().isEmpty)
+		XCTAssertEqual(page.currentOCRItems.first?.transcript, "回到前台后识别")
+	}
+
+	func testContinueRecognitionStartsFreshAfterPageChanged() async throws {
+		let database = try ScanTestDatabase.makeTemporarySQLite()
+		defer { database.close() }
+		let context = database.persistence.container.viewContext
+		let scan = try ScanTestFixture(context: context).makeScan(pageCount: 1)
+		let page = try XCTUnwrap(scan.capturesArray.first)
+		let taskStore = ScanTaskStore(rootURL: try temporaryRoot())
+		let queue = OcrQueue(container: database.persistence.container, taskStore: taskStore)
+		let session = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true }, ocrQueue: queue)
+		let reachedSave = expectation(description: "recognition reaches its first save")
+		let pausedRun = expectation(description: "paused recognition exits")
+		let releaseSave = DispatchSemaphore(value: 0)
+		defer {
+			ScanPageTransaction.beforeSaveForTesting = nil
+			queue.recognizeForTesting = nil
+			queue.runDidFinishForTesting = nil
+		}
+		ScanPageTransaction.beforeSaveForTesting = {
+			reachedSave.fulfill()
+			_ = releaseSave.wait(timeout: .now() + 5)
+		}
+		queue.recognizeForTesting = { _ in [ScanOCRValue(order: 0, text: "改页后重新识别", box: CGRect(x: 0.2, y: 0.2, width: 0.3, height: 0.2))] }
+		queue.runDidFinishForTesting = { pausedRun.fulfill() }
+		queue.enqueue(scan, access: session)
+		await fulfillment(of: [reachedSave], timeout: 8)
+		queue.cancel(scanID: scan.objectID)
+		releaseSave.signal()
+		await fulfillment(of: [pausedRun], timeout: 8)
+		ScanPageTransaction.beforeSaveForTesting = nil
+		let stale = try XCTUnwrap(taskStore.loadPending().first)
+		XCTAssertEqual(stale.state, .paused)
+		page.contentRevision += 1
+		try context.save()
+		let grant = try await session.authorize(scans: [scan], reason: "continue recognition")
+		XCTAssertFalse(queue.resume(stale, for: scan, access: session, grant: grant))
+		let finished = expectation(description: "fresh recognition finishes")
+		queue.runDidFinishForTesting = { finished.fulfill() }
+		XCTAssertTrue(queue.continueRecognition(stale, for: scan, access: session, grant: grant))
+		await fulfillment(of: [finished], timeout: 8)
+		XCTAssertTrue(try taskStore.loadPending().isEmpty)
+		XCTAssertEqual(page.currentOCRItems.first?.transcript, "改页后重新识别")
+	}
+
+	func testFirstPageRecognitionOnlyRenamesUntouchedDefaultTitle() throws {
+		let database = try ScanTestDatabase.makeTemporarySQLite()
+		defer { database.close() }
+		let context = database.persistence.container.viewContext
+		let fixture = ScanTestFixture(context: context)
+		let untouched = try fixture.makeScan(pageCount: 1)
+		let renamed = try fixture.makeScan(pageCount: 1)
+		XCTAssertEqual(untouched.title, untouched.defaultTitle)
+		let renamedTitle = renamed.defaultTitle + " 发票"
+		renamed.title = renamedTitle
+		try context.save()
+		let session = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
+		for scan in [untouched, renamed] {
+			let page = try XCTUnwrap(scan.capturesArray.first)
+			try OcrQueue.commit(
+				[ScanOCRValue(order: 0, text: "识别到的首行", box: CGRect(x: 0.1, y: 0.2, width: 0.3, height: 0.4))],
+				to: page.objectID,
+				expectedImageRevision: page.imageRevision,
+				expectedContentRevision: page.contentRevision,
+				coordinator: database.persistence.container.persistentStoreCoordinator,
+				mergingInto: [context],
+				setTitleFromFirstPage: true,
+				access: try session.ocrAccess(for: scan, grant: nil),
+				save: { try $0.save() }
+			)
+		}
+		XCTAssertEqual(untouched.title, "识别到的首行")
+		XCTAssertEqual(renamed.title, renamedTitle)
 	}
 
 	func testFirstManifestWriteFailureRollsBackNewTaskDirectory() throws {
@@ -940,7 +1100,7 @@ final class scannerTests: XCTestCase {
 	
 	func testIdentityDefaultWatermarkWhenFieldUntouched() throws {
 		let scan = makeScan(category: .identity, lines: [])
-		XCTAssertEqual(scan.resolvedWatermark, L10n.t("仅用于办理业务", "For official use only"))
+		XCTAssertEqual(scan.resolvedWatermark, L10n.t("仅用于办理业务", "For this application only"))
 		scan.watermarkText = "签证专用"
 		XCTAssertEqual(scan.resolvedWatermark, "签证专用")
 	}

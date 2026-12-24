@@ -1,6 +1,7 @@
 import CoreData
 import UIKit
 import QuickLook
+import PDFKit
 import XCTest
 @testable import scanner
 
@@ -445,6 +446,26 @@ final class ScanPageTests: XCTestCase {
 		XCTAssertEqual(first.imageData, image)
 		XCTAssertEqual(first.recognizedItemsArray.first?.id, itemID)
 		XCTAssertEqual(scan.capturesArray.map(\.objectID), [first.objectID, second.objectID])
+	}
+
+	@MainActor
+	func testPagesDeletedOneAfterAnotherRestoreNewestFirstIntoOriginalOrder() async throws {
+		let (persistence, storeURL) = makeSQLiteController()
+		defer { removeSQLiteController(persistence, at: storeURL) }
+		let scan = try ScanTestFixture(context: persistence.container.viewContext).makeScan(pageCount: 5)
+		let pages = scan.capturesArray
+		let original = pages.map(\.objectID)
+		let session = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
+		let grant = try await session.authorize(scans: [scan], reason: "test")
+		let edits = ScanPageEdits(access: session)
+
+		try edits.trash(pages[1], grant: grant)
+		try edits.trash(pages[2], grant: grant)
+		XCTAssertEqual(scan.capturesArray.map(\.objectID), [original[0], original[3], original[4]])
+		try edits.restore(pages[2], grant: grant)
+		XCTAssertEqual(scan.capturesArray.map(\.objectID), [original[0], original[2], original[3], original[4]])
+		try edits.restore(pages[1], grant: grant)
+		XCTAssertEqual(scan.capturesArray.map(\.objectID), original)
 	}
 
 	@MainActor
@@ -1899,5 +1920,113 @@ final class ScanPageTests: XCTestCase {
 			XCTAssertEqual(stored.recognizedItemsArray.first?.correctedText, "用户修订")
 			XCTAssertEqual(stored.recognizedItemsArray.first?.transcript, "旧修订")
 		}
+	}
+
+	@MainActor
+	func testPageNumbersFollowLivePositionAfterDeletingMiddlePage() async throws {
+		let (persistence, storeURL) = makeSQLiteController()
+		defer { removeSQLiteController(persistence, at: storeURL) }
+		let scan = try ScanTestFixture(context: persistence.container.viewContext).makeScan(pageCount: 3)
+		let pages = scan.capturesArray
+		let session = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
+		let grant = try await session.authorize(scans: [scan], reason: "test")
+
+		try ScanPageEdits(access: session).trash(pages[1], grant: grant)
+
+		XCTAssertEqual(scan.capturesArray.map(\.objectID), [pages[0].objectID, pages[2].objectID])
+		XCTAssertEqual(scan.capturesArray.map(\.pageNumber), [1, 2])
+		XCTAssertEqual(pages.map(\.order), [0, 1, 2])
+	}
+
+	@MainActor
+	func testSequentialPageDeletesKeepLatestDeleteUndoable() async throws {
+		let (persistence, storeURL) = makeSQLiteController()
+		defer { removeSQLiteController(persistence, at: storeURL) }
+		let scan = try ScanTestFixture(context: persistence.container.viewContext).makeScan(pageCount: 4)
+		let pages = scan.capturesArray
+		let session = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
+		let grant = try await session.authorize(scans: [scan], reason: "test")
+		let edits = ScanPageEdits(access: session)
+
+		try edits.trash(pages[1], grant: grant)
+		try edits.trash(pages[2], grant: grant)
+		XCTAssertEqual(scan.capturesArray.map(\.objectID), [pages[0].objectID, pages[3].objectID])
+		try edits.restore(pages[2], grant: grant)
+
+		XCTAssertEqual(scan.capturesArray.map(\.objectID), [pages[0].objectID, pages[2].objectID, pages[3].objectID])
+		XCTAssertEqual(scan.capturesArray.map(\.pageNumber), [1, 2, 3])
+		XCTAssertNotNil(pages[1].deletedAt)
+	}
+
+	@MainActor
+	func testRestoredPageReturnsToItsOldSlotAfterReorder() async throws {
+		let (persistence, storeURL) = makeSQLiteController()
+		defer { removeSQLiteController(persistence, at: storeURL) }
+		let context = persistence.container.viewContext
+		let scan = try ScanTestFixture(context: context).makeScan(pageCount: 3)
+		let pages = scan.capturesArray
+		pages[0].id = UUID(uuidString: "00000000-0000-0000-0000-000000000001")
+		pages[1].id = UUID(uuidString: "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF")
+		try context.save()
+		let session = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
+		let grant = try await session.authorize(scans: [scan], reason: "test")
+		let edits = ScanPageEdits(access: session)
+
+		try edits.trash(pages[1], grant: grant)
+		try edits.reorder([pages[2], pages[0]], in: scan, grant: grant)
+		try edits.restore(pages[1], grant: grant)
+
+		XCTAssertEqual(scan.capturesArray.map(\.objectID), [pages[2].objectID, pages[1].objectID, pages[0].objectID])
+		XCTAssertEqual(scan.capturesArray.map(\.order), [0, 1, 2])
+	}
+
+	func testRotatedPDFPageImportsOnCanvasMatchingItsDisplayedShape() throws {
+		let data = UIGraphicsPDFRenderer(bounds: CGRect(x: 0, y: 0, width: 300, height: 400)).pdfData { renderer in
+			renderer.beginPage()
+			UIColor.white.setFill()
+			renderer.fill(CGRect(x: 0, y: 0, width: 300, height: 400))
+		}
+		let source = try XCTUnwrap(PDFDocument(data: data))
+		let sourcePage = try XCTUnwrap(source.page(at: 0))
+		let upright = try XCTUnwrap(ScanImport.image(from: sourcePage))
+		XCTAssertEqual(upright.size.width, 900, accuracy: 1)
+		XCTAssertEqual(upright.size.height, 1200, accuracy: 1)
+		sourcePage.rotation = 90
+		let document = try XCTUnwrap(PDFDocument(data: try XCTUnwrap(source.dataRepresentation())))
+		let page = try XCTUnwrap(document.page(at: 0))
+		XCTAssertEqual(page.rotation, 90)
+
+		let image = try XCTUnwrap(ScanImport.image(from: page))
+
+		XCTAssertEqual(image.size.width, 1200, accuracy: 1)
+		XCTAssertEqual(image.size.height, 900, accuracy: 1)
+	}
+
+	@MainActor
+	func testPasswordProtectedPDFImportIsRejectedInsteadOfSavedAsBlankPages() async throws {
+		let plain = try XCTUnwrap(PDFDocument(data: UIGraphicsPDFRenderer(bounds: CGRect(x: 0, y: 0, width: 300, height: 400)).pdfData { $0.beginPage() }))
+		let root = FileManager.default.temporaryDirectory.appendingPathComponent("scanner-locked-pdf-\(UUID().uuidString)", isDirectory: true)
+		try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+		defer { try? FileManager.default.removeItem(at: root) }
+		let lockedURL = root.appendingPathComponent("locked.pdf")
+		XCTAssertTrue(plain.write(to: lockedURL, withOptions: [.userPasswordOption: "user", .ownerPasswordOption: "owner"]))
+		XCTAssertEqual(PDFDocument(url: lockedURL)?.isLocked, true)
+		XCTAssertTrue(ScanImport.pdfImport(at: lockedURL).images.isEmpty)
+		let store = ScanTaskStore(rootURL: root.appendingPathComponent("tasks", isDirectory: true))
+		let task = try store.createImport(requestedSourceCount: 1)
+		try store.stageData(try Data(contentsOf: lockedURL), for: task.id, selectionIndex: 0, fileExtension: "pdf", pageCount: nil)
+		let database = try ScanTestDatabase.makeTemporarySQLite()
+		defer { database.close() }
+		let context = database.persistence.container.viewContext
+		let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
+
+		do {
+			_ = try await ScanImport.runTask(id: task.id, store: store, context: context, access: access) { _, _, _ in }
+			XCTFail("A password-protected PDF must not be imported.")
+		} catch ScanTaskError.lockedPDF {}
+
+		XCTAssertEqual(try context.count(for: Scan.fetchRequest()), 0)
+		XCTAssertTrue(try store.loadPending().isEmpty, "An import that only held password-protected PDFs must not stay behind as a task that can never continue.")
+		XCTAssertNotNil(ScanTaskError.lockedPDF.errorDescription)
 	}
 }

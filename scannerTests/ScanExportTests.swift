@@ -172,6 +172,7 @@ final class ScanExportTests: XCTestCase {
 		let context = persistence.container.viewContext
 		let fixture = ScanTestFixture(context: context)
 		let first = try fixture.makeScan(pageCount: 2)
+		first.title = "张三 610102199001011234"
 		let second = try fixture.makeScan(pageCount: 1)
 		first.capturesArray[0].imageData = try task10Page(label: "ALPHA", color: .systemRed)
 		first.capturesArray[1].imageData = try task10Page(label: "BRAVO", color: .systemGreen)
@@ -198,6 +199,8 @@ final class ScanExportTests: XCTestCase {
 		let combined = try XCTUnwrap(pdfBatch.artifacts.first)
 		let archive = try XCTUnwrap(zipBatch.artifacts.first)
 		let zipNames = zipBatch.manifest
+		let slotLabel = ScanExportArchive.asciiLabel("已有材料", fallback: "document")
+		XCTAssertEqual(zipNames, (1...3).map { String(format: "%03d-", $0) + slotLabel + ".pdf" }, "ZIP members are named after the checklist slot, never after the scan's own title")
 		XCTAssertTrue(pdfBatch.summary.contains("未齐全"))
 		XCTAssertTrue(combined.urls.first?.lastPathComponent.contains("未齐全") == true)
 		let combinedURL = try XCTUnwrap(combined.urls.first)
@@ -777,7 +780,19 @@ final class ScanExportTests: XCTestCase {
 			"\(labeled)000000 20000101 9999",
 			"身份证号码: 000000-20000101-999X",
 			"公民身份 号码：００００００－２００００１０１–９９９ ｘ",
-			"6222 0202-0000 1234"
+			"6222 0202-0000 1234",
+			"卡号：6222 0212 3456 7890",
+			"卡号:6222021234567890",
+			"卡号：6222021234567890123",
+			"账号 6222021234567890",
+			"收款账号:6217000010012345678",
+			"银行卡号 6217 0000 1234 5678 901",
+			"帐号：６２２２０２１２３４５６７８９０",
+			"账户：中国工商银行 3700012345678901234",
+			"Card No. 6222 0212 3456 7890",
+			"Account No.: 6222-0212-3456-7890",
+			"开户行及账号：中国建设银行股份有限公司西安高新技术产业开发区支行 61001234567890123456",
+			"账号1：6222021234567890"
 		] {
 			XCTAssertTrue(ScanImageFX.looksLikeSensitiveNumber(text), text)
 		}
@@ -794,7 +809,14 @@ final class ScanExportTests: XCTestCase {
 			"订单流水：000000 20000101 9999",
 			"订单流水编号 000000\n20000101-9999",
 			"日期 2026年8月15日",
-			"合计 1234.56"
+			"合计 1234.56",
+			"电话：138 1234 5678",
+			"联系电话 029-88881234 / 13812345678",
+			"账号 13812345678",
+			"账户余额 1234.56 元",
+			"卡号后四位 1234",
+			"发票号码：25117000000123456789",
+			"开票日期：2026年08月15日 金额 12345.00"
 		] {
 			XCTAssertFalse(ScanImageFX.looksLikeSensitiveNumber(text), text)
 		}
@@ -1861,6 +1883,292 @@ final class ScanExportTests: XCTestCase {
 		defer { service.release(artifact) }
 		let image = try XCTUnwrap(UIImage(contentsOfFile: try XCTUnwrap(artifact.urls.first).path)?.cgImage)
 		XCTAssertLessThanOrEqual(image.width, Int(ScanExportQuality.standard.maxWidth))
+	}
+
+	func testReceiptAmountPairsSplitLabelsAndSkipsCurrencyCodes() throws {
+		let persistence = PersistenceController(inMemory: true, cloudKitEnabled: false)
+		let fixture = ScanTestFixture(context: persistence.container.viewContext)
+		let box = CGRect(x: 0.1, y: 0.80, width: 0.4, height: 0.03)
+		let stacked: [([String], String?)] = [
+			(["Coffee", "3.50", "Tea", "8.00", "Total", "11.50"], "11.50"),
+			(["拿铁", "¥18.00", "合计", "¥58.00"], "58.00"),
+			(["合计", "56.00", "实收 100.00"], "56.00"),
+			(["应收", "3.50", "合计 58.00"], "58.00"),
+			(["TOTAL RMB 12.50"], "12.50"),
+			(["TOTAL CNY 12.50"], "12.50"),
+			(["Total: USD 12.50"], "12.50"),
+			(["合计 RMB12.50"], "12.50"),
+			(["TOTAL", "RMB 12.50"], "12.50"),
+			(["价税合计（大写）壹佰圆整 （小写）¥100.00"], "100.00"),
+			(["合计 -12.50"], "-12.50"),
+			(["合计", "123456789012"], nil),
+			(["Total USDT 5.00"], nil)
+		]
+		for (lines, expected) in stacked {
+			let suggestion = try receiptSuggestions(lines.map { ($0, box) }, fixture: fixture)
+			XCTAssertEqual(suggestion.amountText, expected, lines.joined(separator: " / "))
+		}
+		let columns = try receiptSuggestions([
+			("Coffee", CGRect(x: 0.1, y: 0.80, width: 0.2, height: 0.03)),
+			("Tea", CGRect(x: 0.1, y: 0.75, width: 0.2, height: 0.03)),
+			("Total", CGRect(x: 0.1, y: 0.70, width: 0.2, height: 0.03)),
+			("3.50", CGRect(x: 0.7, y: 0.80, width: 0.2, height: 0.03)),
+			("8.00", CGRect(x: 0.7, y: 0.75, width: 0.2, height: 0.03)),
+			("11.50", CGRect(x: 0.7, y: 0.70, width: 0.2, height: 0.03))
+		], fixture: fixture)
+		XCTAssertEqual(columns.amountText, "11.50", "a total printed in the price column must be paired by row")
+		let orderNumberRow = try receiptSuggestions([
+			("合计", CGRect(x: 0.1, y: 0.70, width: 0.2, height: 0.03)),
+			("123456789012", CGRect(x: 0.6, y: 0.70, width: 0.3, height: 0.03))
+		], fixture: fixture)
+		XCTAssertNil(orderNumberRow.amountText, "an order number next to a label must never become the amount")
+	}
+
+	func testReceiptCurrencyFollowsTheCodeOrSymbolPrintedWithTheTotal() throws {
+		let persistence = PersistenceController(inMemory: true, cloudKitEnabled: false)
+		let fixture = ScanTestFixture(context: persistence.container.viewContext)
+		let box = CGRect(x: 0.1, y: 0.80, width: 0.4, height: 0.03)
+		let china = Locale(identifier: "zh_CN")
+		let cases: [([String], Locale, String?)] = [
+			(["Total: USD 12.50"], china, "USD"),
+			(["TOTAL RMB 12.50"], Locale(identifier: "en_US"), "CNY"),
+			(["TOTAL", "HKD 88.00"], china, "HKD"),
+			(["合计 人民币 30.00"], Locale(identifier: "en_US"), "CNY"),
+			(["合计", "€30.00"], china, "EUR"),
+			(["Total £9.99"], china, "GBP"),
+			(["合计 58.00元"], Locale(identifier: "en_US"), "CNY"),
+			(["Total $12.50"], china, "USD"),
+			(["Total $12.50"], Locale(identifier: "en_HK"), "HKD"),
+			(["合计 ¥58.00"], china, "CNY"),
+			(["合计 ¥58.00"], Locale(identifier: "ja_JP"), "JPY"),
+			(["合计 58.00"], china, nil)
+		]
+		for (lines, locale, expected) in cases {
+			let suggestion = try receiptSuggestions(lines.map { ($0, box) }, fixture: fixture, locale: locale)
+			XCTAssertNotNil(suggestion.amountText, lines.joined(separator: " / "))
+			XCTAssertEqual(suggestion.currency, expected, lines.joined(separator: " / ") + " " + locale.identifier)
+		}
+		XCTAssertEqual(ScanReceipts.draftCurrency(nil, detected: "USD", locale: china), "USD")
+		XCTAssertEqual(ScanReceipts.draftCurrency("EUR", detected: "USD", locale: china), "EUR")
+		XCTAssertEqual(ScanReceipts.draftCurrency(nil, detected: nil, locale: china), "CNY")
+	}
+
+	func testReceiptDateRejectsImpossibleValuesAndBareTimes() throws {
+		let persistence = PersistenceController(inMemory: true, cloudKitEnabled: false)
+		let fixture = ScanTestFixture(context: persistence.container.viewContext)
+		let box = CGRect(x: 0.1, y: 0.80, width: 0.4, height: 0.03)
+		for line in ["card 6222-02-02", "No.1234-5-6789", "price 1299.00-1.5", "2026.13.45", "2026-02-30", "12:30", "下午 2:30", "Mon lunch special"] {
+			XCTAssertNil(try receiptSuggestions([(line, box)], fixture: fixture).date, line)
+		}
+		let later = try receiptSuggestions([("card 6222-02-02", box), ("2025.13.45", box), ("2025/08/15 12:30", box)], fixture: fixture)
+		let parts = Calendar(identifier: .gregorian).dateComponents([.year, .month, .day], from: try XCTUnwrap(later.date))
+		XCTAssertEqual([parts.year, parts.month, parts.day], [2025, 8, 15])
+		for (line, expected) in [("18-Dec-24", [2024, 12, 18]), ("3 Mar 24 14:32", [2024, 3, 3]), ("Dec 18, 2024", [2024, 12, 18]), ("２０２５年８月１５日", [2025, 8, 15])] {
+			let found = try XCTUnwrap(try receiptSuggestions([(line, box)], fixture: fixture).date, line)
+			let day = Calendar(identifier: .gregorian).dateComponents([.year, .month, .day], from: found)
+			XCTAssertEqual([day.year, day.month, day.day], expected, line)
+		}
+	}
+
+	func testReceiptCSVKeepsNegativeAmountNumericAndStillGuardsTextCells() async throws {
+		let persistence = PersistenceController(inMemory: true, cloudKitEnabled: false)
+		let context = persistence.container.viewContext
+		let scan = try ScanTestFixture(context: context).makeScan(pageCount: 0)
+		scan.scanCategory = .receipt
+		scan.merchant = "=SUM(A1)"
+		scan.amountText = "-12.50"
+		scan.receiptCurrency = "CNY"
+		scan.receiptConfirmedAt = Date()
+		var calendar = Calendar(identifier: .gregorian)
+		calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+		let date = calendar.date(from: DateComponents(year: 2025, month: 4, day: 2))!
+		scan.receiptDate = date
+		let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
+		let grant = try await access.authorize(scans: [scan], reason: "receipt refund csv test")
+		let csv = try ScanReceipts(access: access).csv(scans: [scan], month: date, calendar: calendar, grant: grant)
+		let csvText = try XCTUnwrap(String(data: csv, encoding: .utf8))
+		XCTAssertTrue(csvText.contains("'=SUM(A1),2025-04-02,-12.5,CNY,待报销,"), csvText)
+		XCTAssertEqual(ScanReceipts.missingCurrencyCount(in: [scan]), 0)
+		scan.receiptCurrency = " "
+		XCTAssertEqual(ScanReceipts.missingCurrencyCount(in: [scan]), 1)
+	}
+
+	func testReceiptEditorInputAcceptsDecimalCommaAndDefaultsCurrency() {
+		XCTAssertEqual(ScanReceipts.decimal(fromInput: " 12,50 ", decimalSeparator: ","), Decimal(string: "12.50"))
+		XCTAssertEqual(ScanReceipts.decimal(fromInput: "1,234", decimalSeparator: "."), Decimal(1234))
+		XCTAssertEqual(ScanReceipts.decimal(fromInput: "12.50", decimalSeparator: ","), Decimal(string: "12.50"))
+		XCTAssertNil(ScanReceipts.decimal(fromInput: "1.234,50", decimalSeparator: ","))
+		XCTAssertNil(ScanReceipts.decimal(fromInput: "1,2,3", decimalSeparator: ","))
+		XCTAssertEqual(ScanReceipts.draftCurrency(nil, locale: Locale(identifier: "en_US")), "USD")
+		XCTAssertEqual(ScanReceipts.draftCurrency("  ", locale: Locale(identifier: "zh_CN")), "CNY")
+		XCTAssertEqual(ScanReceipts.draftCurrency("EUR", locale: Locale(identifier: "zh_CN")), "EUR")
+	}
+
+	func testReceiptDraftSurvivesOCRCompletionAndKeepsTypedFieldsAfterRealChange() async throws {
+		let database = try ScanTestDatabase.makeTemporarySQLite()
+		defer { database.close() }
+		let context = database.persistence.container.viewContext
+		let scan = try ScanTestFixture(context: context).makeScan(pageCount: 1)
+		scan.scanCategory = .receipt
+		XCTAssertTrue(ScanSave.context(context))
+		let page = try XCTUnwrap(scan.capturesArray.first)
+		let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
+		let grant = try await access.authorize(scans: [scan], reason: "receipt draft test")
+		let service = ScanReceipts(access: access)
+
+		let draft = try XCTUnwrap(ScanReceiptEditorDraft(scan: scan))
+		draft.merchant = "手填商户"
+		page.contentRevision += 1
+		page.ocrRevision = page.imageRevision
+		scan.merchant = "识别商户"
+		scan.amountText = "3.50"
+		XCTAssertTrue(ScanSave.context(context))
+		XCTAssertTrue(draft.matchesOriginalReceipt(scan), "finished text recognition must not invalidate an open draft")
+		try service.confirm(ScanReceiptDraft(merchant: draft.merchant, date: nil, amount: Decimal(string: "11.50"), currency: "CNY", reimbursed: draft.reimbursed, openedState: draft.confirmationBaseline), for: scan, grant: grant)
+		XCTAssertEqual(scan.merchant, "手填商户")
+		XCTAssertEqual(scan.amountText, "11.5")
+
+		let reopened = try XCTUnwrap(ScanReceiptEditorDraft(scan: scan))
+		reopened.merchant = "改后的商户"
+		page.imageRevision += 1
+		page.contentRevision += 1
+		XCTAssertTrue(ScanSave.context(context))
+		try service.setReimbursed(true, for: scan, grant: grant)
+		XCTAssertFalse(reopened.matchesOriginalReceipt(scan))
+		XCTAssertThrowsError(try service.confirm(ScanReceiptDraft(merchant: reopened.merchant, date: nil, amount: Decimal(string: "11.50"), currency: reopened.currency, reimbursed: reopened.reimbursed, openedState: reopened.confirmationBaseline), for: scan, grant: grant)) { error in
+			guard case .stale? = error as? ScanExportError else { return XCTFail("Expected a stale draft, got \(error)") }
+		}
+		XCTAssertTrue(reopened.rebase(onto: scan))
+		XCTAssertEqual(reopened.merchant, "改后的商户", "typed fields must survive a real change")
+		XCTAssertEqual(reopened.amount, "11.5")
+		XCTAssertTrue(reopened.reimbursed, "untouched fields must follow the newer stored value")
+		XCTAssertNotNil(reopened.notice)
+		XCTAssertTrue(reopened.matchesOriginalReceipt(scan))
+		try service.confirm(ScanReceiptDraft(merchant: reopened.merchant, date: nil, amount: Decimal(string: "11.50"), currency: reopened.currency, reimbursed: reopened.reimbursed, openedState: reopened.confirmationBaseline), for: scan, grant: grant)
+		XCTAssertEqual(scan.merchant, "改后的商户")
+		XCTAssertEqual(scan.reimbursementRaw, "reimbursed")
+	}
+
+	func testSensitiveRowCrossingThePageEdgeIsMaskedInsteadOfFailingTheExport() async throws {
+		let (scan, context, access, grant) = try await makeSource(pageCount: 1)
+		let page = scan.capturesArray[0]
+		let pageID = try XCTUnwrap(page.id)
+		try ScanTestFixture(context: context).setLines([
+			("卡号：6222 0212 3456 7890", CGRect(x: -0.004, y: 0.4, width: 0.7, height: 0.2)),
+			("Keep this", CGRect(x: 0.1, y: 0.8, width: 0.3, height: 0.1))
+		], on: page)
+		let service = ScanExportService(access: access)
+		var imageRequest = makeRequest(scan, kind: .jpeg)
+		imageRequest.options.redactDigits = true
+		imageRequest.manualReviewRevisions = [pageID: Int64(page.contentRevision)]
+		let imageArtifact = try await service.prepare(imageRequest, grant: grant, context: context) { _, _ in }
+		defer { service.release(imageArtifact) }
+		let image = try XCTUnwrap(UIImage(contentsOfFile: try XCTUnwrap(imageArtifact.urls.first).path)?.cgImage)
+		XCTAssertTrue(pixelIsDark(image, atVisionPoint: CGPoint(x: 0.3, y: 0.5)), "a number row cut by the page edge must still be masked")
+		XCTAssertTrue(pixelIsLight(image, atVisionPoint: CGPoint(x: 0.3, y: 0.9)))
+		var textRequest = makeRequest(scan, kind: .text)
+		textRequest.options.redactDigits = true
+		textRequest.manualReviewRevisions = [pageID: Int64(page.contentRevision)]
+		let textArtifact = try await service.prepare(textRequest, grant: grant, context: context) { _, _ in }
+		defer { service.release(textArtifact) }
+		let text = try String(contentsOf: try XCTUnwrap(textArtifact.urls.first), encoding: .utf8)
+		XCTAssertFalse(text.contains("6222"))
+		XCTAssertTrue(text.contains("Keep this"))
+	}
+
+	func testExportFileNameFallsBackWhenTitleIsEmptyOrHidden() async throws {
+		let (scan, context, access, grant) = try await makeSource(pageCount: 1)
+		let service = ScanExportService(access: access)
+		for title in ["", "  ", "/:*?", ".hidden"] {
+			var request = makeRequest(scan, kind: .pdf)
+			request.displayName = title
+			let artifact = try await service.prepare(request, grant: grant, context: context) { _, _ in }
+			let name = try XCTUnwrap(artifact.urls.first).lastPathComponent
+			service.release(artifact)
+			XCTAssertFalse(name.hasPrefix("."), title)
+			XCTAssertTrue(name.hasSuffix(".pdf"), title)
+			XCTAssertGreaterThan(name.count, ".pdf".count, title)
+		}
+	}
+
+	func testArchiveLabelsAreASCIIAndFallBackWhenEmpty() throws {
+		XCTAssertEqual(ScanExportArchive.asciiLabel("Passport scan", fallback: "document"), "Passport-scan")
+		XCTAssertEqual(ScanExportArchive.asciiLabel("…/", fallback: "document"), "document")
+		let label = ScanExportArchive.asciiLabel("毕业证书/学位证", fallback: "document")
+		XCTAssertNotEqual(label, "document")
+		XCTAssertTrue(label.unicodeScalars.allSatisfy(\.isASCII), label)
+		let member = "001-\(label).pdf"
+		XCTAssertEqual(try ScanExportArchive.normalizeMemberName(member), member)
+	}
+
+	func testStalePreviewSweepRemovesOnlyPreviewFiles() throws {
+		let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+		try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+		defer { try? FileManager.default.removeItem(at: folder) }
+		let stale = folder.appendingPathComponent("scan-preview-\(UUID().uuidString).jpg")
+		let other = folder.appendingPathComponent("keep.jpg")
+		try Data("page".utf8).write(to: stale)
+		try Data("keep".utf8).write(to: other)
+		ScanExportTemporaryStorage.removeStalePreviews(in: folder)
+		XCTAssertFalse(FileManager.default.fileExists(atPath: stale.path))
+		XCTAssertTrue(FileManager.default.fileExists(atPath: other.path))
+	}
+
+	func testExportThumbnailIsDownsampledAndMissingFilesReturnNil() throws {
+		let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+		try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+		defer { try? FileManager.default.removeItem(at: folder) }
+		let format = UIGraphicsImageRendererFormat()
+		format.scale = 1
+		let page = UIGraphicsImageRenderer(size: CGSize(width: 1200, height: 1600), format: format).image { renderer in
+			UIColor.white.setFill()
+			renderer.fill(CGRect(x: 0, y: 0, width: 1200, height: 1600))
+		}
+		let url = folder.appendingPathComponent("page.jpg")
+		try XCTUnwrap(page.jpegData(compressionQuality: 0.8)).write(to: url)
+		let thumbnail = try XCTUnwrap(ScanExportThumbnail.image(at: url, maxPixelSize: 400)?.cgImage)
+		XCTAssertEqual(thumbnail.width, 300)
+		XCTAssertEqual(thumbnail.height, 400)
+		XCTAssertNil(ScanExportThumbnail.image(at: folder.appendingPathComponent("missing.jpg"), maxPixelSize: 400))
+	}
+
+	func testIdentityEditsAreKeptOnlyForPagesWhoseRevisionIsUnchanged() {
+		let kept = UUID()
+		let changed = UUID()
+		let removed = UUID()
+		let mask = [CGRect(x: 0.1, y: 0.1, width: 0.2, height: 0.1)]
+		let edits = [kept: mask, changed: mask, removed: mask]
+		let previous: [UUID: Int32] = [kept: 3, changed: 3, removed: 1]
+		let current: [UUID: Int32] = [kept: 3, changed: 4]
+		let result = ScanIdentityReviewState.retaining(edits, previous: previous, current: current)
+		XCTAssertEqual(Array(result.keys), [kept])
+		XCTAssertEqual(result[kept], mask)
+	}
+
+	func testExportErrorsDescribeTheFailureInPlainWords() {
+		let reference = ScanPageReference(scanID: UUID(), pageID: UUID())
+		let errors: [ScanExportError] = [
+			.invalidRequest, .stale, .unavailablePage, .corruptPage, .ocrReviewRequired, .cancelled, .artifactReleased,
+			.pageFailed(reference: reference, reason: .corruptImage),
+			.pageFailed(reference: reference, reason: .renderFailed),
+			.pageFailed(reference: reference, reason: .pdfDecodeFailed)
+		]
+		for error in errors {
+			let text = (error as Error).localizedDescription
+			XCTAssertFalse(text.isEmpty)
+			XCTAssertFalse(text.contains("ScanExportError"), text)
+		}
+		XCTAssertTrue(ScanExportError.corruptPage.isContentFailure)
+		XCTAssertTrue(ScanExportError.pageFailed(reference: reference, reason: .renderFailed).isContentFailure)
+		XCTAssertFalse(ScanExportError.pageFailed(reference: reference, reason: .staleRevision).isContentFailure)
+		XCTAssertFalse(ScanExportError.stale.isContentFailure)
+	}
+
+	private func receiptSuggestions(_ lines: [(String, CGRect)], fixture: ScanTestFixture, locale: Locale = .current) throws -> ReceiptParser.Suggestions {
+		let scan = try fixture.makeScan(pageCount: 1)
+		scan.scanCategory = .receipt
+		try fixture.setLines(lines, on: try XCTUnwrap(scan.capturesArray.first))
+		return ReceiptParser.suggestions(for: scan, locale: locale)
 	}
 
 	private func makeSource(pageCount: Int = 2) async throws -> (Scan, NSManagedObjectContext, ScanAccessSession, ScanAccessGrant) {

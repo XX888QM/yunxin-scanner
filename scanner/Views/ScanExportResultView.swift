@@ -1,4 +1,5 @@
 import CoreData
+import ImageIO
 import PDFKit
 import QuickLook
 import SwiftUI
@@ -119,12 +120,8 @@ struct ScanExportResultView: View {
 					Text(L10n.t("将保存到扫描件库的图片", "Images saved to the scan library"))
 						.font(.system(size: 13, weight: .semibold)).foregroundColor(ScanTheme.muted)
 					ForEach(Array(identityPreviewURLs.enumerated()), id: \.element.path) { entry in
-						let index = entry.offset
-						let url = entry.element
-						if let image = UIImage(contentsOfFile: url.path) {
-							Image(uiImage: image).resizable().scaledToFit().accessibilityLabel(url.lastPathComponent)
-								.accessibilityIdentifier("identity.saved.image.\(index + 1)")
-						}
+						ScanExportPagePreview(url: entry.element)
+							.accessibilityIdentifier("identity.saved.image.\(entry.offset + 1)")
 					}
 				}
 				if !privacyReviewArtifacts.isEmpty {
@@ -150,9 +147,9 @@ struct ScanExportResultView: View {
 				VStack(alignment: .leading, spacing: 10) {
 					Text(L10n.t("本次证件隐私确认", "Confirm this ID export"))
 						.font(.system(size: 13, weight: .semibold)).foregroundColor(ScanTheme.muted)
-					Text(L10n.t("自动识别可能漏掉证件信息。请核对上方实际文件预览后，再确认本次文件。", "Automatic detection may miss identity information. Review the actual file preview above before confirming this artifact."))
+					Text(L10n.t("自动识别可能漏掉证件信息。请核对上方实际文件预览后，再确认本次文件。", "Automatic detection may miss identity information. Review the actual file preview above before confirming this file."))
 						.font(.system(size: 14)).foregroundColor(ScanTheme.muted)
-					Button(isConfirmedForCurrentArtifact ? L10n.t("已确认本次文件", "Artifact confirmed") : L10n.t("确认上方文件后导出", "Confirm the previewed artifact")) {
+					Button(isConfirmedForCurrentArtifact ? L10n.t("已确认本次文件", "File confirmed") : L10n.t("确认上方文件后导出", "Confirm the previewed file")) {
 						guard canConfirmPrivacy, hasReadyIdentityPreviews,
 						      let privacyConfirmationArtifactID,
 						      let onConfirmPrivacy,
@@ -218,7 +215,7 @@ struct ScanExportResultView: View {
 
 	private var folderTitle: String {
 		if let name = ScanFolderStore.resolvedURL()?.lastPathComponent, !name.isEmpty {
-			return L10n.t("保存到「\(name)」", "Save to “\(name)”.")
+			return L10n.t("保存到「\(name)」", "Save to “\(name)”")
 		}
 		return L10n.t("先去设置选择文件夹", "Choose a folder in Settings first")
 	}
@@ -235,7 +232,7 @@ struct ScanExportResultView: View {
 		}
 		.font(.system(size: 13, weight: .semibold)).foregroundColor(ScanTheme.muted)
 		Text(artifact.kind == .pdf || artifact.kind == .jpeg
-			? L10n.t("\(format) · \(artifact.pageCount) 页", "\(format) · \(artifact.pageCount) pages") : format)
+			? L10n.t("\(format) · \(artifact.pageCount) 页", "\(format) · \(L10n.count(artifact.pageCount, "page"))") : format)
 			.font(.system(size: 13)).foregroundColor(ScanTheme.muted)
 			.accessibilityIdentifier("export.formatAndPages")
 		switch artifact.kind {
@@ -247,14 +244,11 @@ struct ScanExportResultView: View {
 			}
 		case .jpeg:
 			ForEach(Array(artifact.urls.enumerated()), id: \.element.path) { index, url in
-				if let image = UIImage(contentsOfFile: url.path), image.cgImage != nil {
-					Image(uiImage: image).resizable().scaledToFit().accessibilityLabel(url.lastPathComponent)
-						.modifier(ScanExportVisibleRenderProbe { visible in
-							guard requiresIdentityConfirmation, visible, let privacyConfirmationArtifactID else { return }
-							renderedImageKeys.insert("\(artifact.id.uuidString):\(index)")
-							let expected = Set(artifact.urls.indices.map { "\(artifact.id.uuidString):\($0)" })
-							if expected.isSubset(of: renderedImageKeys) { recordPreview(artifact.id, finalArtifactID: privacyConfirmationArtifactID) }
-						})
+				ScanExportPagePreview(url: url) {
+					guard requiresIdentityConfirmation, let privacyConfirmationArtifactID else { return }
+					renderedImageKeys.insert("\(artifact.id.uuidString):\(index)")
+					let expected = Set(artifact.urls.indices.map { "\(artifact.id.uuidString):\($0)" })
+					if expected.isSubset(of: renderedImageKeys) { recordPreview(artifact.id, finalArtifactID: privacyConfirmationArtifactID) }
 				}
 			}
 		case .text, .csv:
@@ -302,6 +296,7 @@ struct ScanExportResultView: View {
 		guard validateAll() else { return false }
 		guard onBegin() else { return false }
 		isConsuming = true
+		status = nil
 		return true
 	}
 
@@ -329,6 +324,12 @@ struct ScanExportResultView: View {
 		onCancel()
 	}
 
+	private func keepAfterCancel(_ message: String) {
+		guard isConsuming else { return }
+		cancelConsumer()
+		status = message
+	}
+
 	private func finishQuickLook() {
 		guard isConsuming else { return }
 		finishConsumer(nil)
@@ -339,11 +340,9 @@ struct ScanExportResultView: View {
 		let controller = UIActivityViewController(activityItems: urls, applicationActivities: nil)
 		controller.completionWithItemsHandler = { _, completed, _, error in
 			Task { @MainActor in
-				let message: String?
-				if let error { message = error.localizedDescription }
-				else if !completed { message = L10n.t("已取消分享。", "Sharing was cancelled.") }
-				else { message = nil }
-				finishConsumer(message)
+				if let error { finishConsumer(error.localizedDescription) }
+				else if !completed { keepAfterCancel(L10n.t("已取消分享。", "Sharing was cancelled.")) }
+				else { finishConsumer(nil) }
 			}
 		}
 		let presented = SharePresenter.present(controller)
@@ -353,7 +352,10 @@ struct ScanExportResultView: View {
 	private func printFiles() {
 		guard beginConsumer() else { return }
 		ScanPrinter.print(urls: urls) { success in
-			Task { @MainActor in finishConsumer(success ? L10n.t("打印任务已完成。", "Print job completed.") : L10n.t("打印已取消或失败。", "Printing was cancelled or failed.")) }
+			Task { @MainActor in
+				if success { finishConsumer(L10n.t("打印任务已完成。", "Print job completed.")) }
+				else { keepAfterCancel(L10n.t("打印已取消或失败。", "Printing was cancelled or failed.")) }
+			}
 		}
 	}
 
@@ -389,6 +391,60 @@ struct ScanExportResultView: View {
 private struct ScanExportVisibleFrameKey: PreferenceKey {
 	static let defaultValue = CGRect.zero
 	static func reduce(value: inout CGRect, nextValue: () -> CGRect) { value = nextValue() }
+}
+
+enum ScanExportThumbnail {
+	static func image(at url: URL, maxPixelSize: Int) -> UIImage? {
+		guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+		      let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+			kCGImageSourceCreateThumbnailFromImageAlways: true,
+			kCGImageSourceCreateThumbnailWithTransform: true,
+			kCGImageSourceThumbnailMaxPixelSize: max(1, maxPixelSize),
+			kCGImageSourceShouldCacheImmediately: true
+		      ] as CFDictionary) else { return nil }
+		return UIImage(cgImage: thumbnail)
+	}
+}
+
+private struct ScanExportPagePreview: View {
+	let url: URL
+	var onRendered: (() -> Void)?
+	@State private var image: UIImage?
+	@State private var aspectRatio: CGFloat = 210.0 / 297.0
+	@State private var isNear = false
+	@State private var isVisible = false
+
+	var body: some View {
+		ZStack {
+			if let image { Image(uiImage: image).resizable().scaledToFit() }
+			else { Color.clear.aspectRatio(aspectRatio, contentMode: .fit) }
+		}
+		.background(GeometryReader { proxy in
+			Color.clear.preference(key: ScanExportVisibleFrameKey.self, value: proxy.frame(in: .global))
+		})
+		.onPreferenceChange(ScanExportVisibleFrameKey.self) { frame in
+			let screen = UIScreen.main.bounds
+			let sized = frame.width > 0 && frame.height > 0
+			let visible = sized && frame.intersects(screen)
+			isVisible = visible
+			isNear = sized && frame.intersects(screen.insetBy(dx: 0, dy: -screen.height))
+			if visible, image != nil { onRendered?() }
+		}
+		.task(id: isNear) {
+			guard isNear else { image = nil; return }
+			guard image == nil else { return }
+			let source = url
+			let limit = Int(min(UIScreen.main.bounds.width, 800) * UIScreen.main.scale * 1.5)
+			let loaded = await Task.detached(priority: .userInitiated) { ScanExportThumbnail.image(at: source, maxPixelSize: limit) }.value
+			guard !Task.isCancelled, let loaded else { return }
+			if loaded.size.width > 0, loaded.size.height > 0 { aspectRatio = loaded.size.width / loaded.size.height }
+			image = loaded
+			if isVisible { onRendered?() }
+		}
+		.accessibilityElement(children: .ignore)
+		.accessibilityLabel(url.lastPathComponent)
+		.accessibilityAddTraits(.isImage)
+	}
 }
 
 private struct ScanExportVisibleRenderProbe: ViewModifier {

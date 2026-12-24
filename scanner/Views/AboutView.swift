@@ -13,6 +13,7 @@ struct SettingsView: View {
 	@ObservedObject private var settings = SettingsStore.shared
 	@ObservedObject private var syncStatus = ScanSyncStatus.shared
 	@State private var showFolderPicker = false
+	@State private var confirmingAppLockOff = false
 	
 	var body: some View {
 		NavigationView {
@@ -36,10 +37,13 @@ struct SettingsView: View {
 					}
 					.accessibilityHint(L10n.t("更改应用显示语言", "Change the app display language"))
 					.accessibilityIdentifier("settings.language.open")
-					Toggle(isOn: $settings.faceIDLockApp) {
+					Toggle(isOn: Binding(get: { settings.faceIDLockApp }, set: { enabled in
+						if enabled { settings.faceIDLockApp = true } else { confirmAppLockOff() }
+					})) {
 						settingsRow(title: L10n.t("打开 App 时验证", "Unlock the app"), systemImage: ScanAuth.unlockSystemImage)
 					}
 					.tint(ScanTheme.gold)
+					.disabled(confirmingAppLockOff)
 					.accessibilityHint(L10n.t("用面容或密码保护资料库", "Protect the library with Face ID or passcode"))
 					.onChange(of: settings.faceIDLockApp) { enabled in
 						guard enabled else {
@@ -71,7 +75,7 @@ struct SettingsView: View {
 				} header: {
 					sectionTitle(L10n.t("通用", "General"))
 				} footer: {
-					Text(L10n.t("选定后，「保存到常用文件夹」会直接放进这里。", "After you pick a folder, Save to folder uses it every time."))
+					Text(L10n.t("选定后，导出页的“保存到「文件夹名」”按钮会直接放进这里。", "After you pick a folder, the Save to “folder name” button on the export screen saves here every time."))
 				}
 
 				Section {
@@ -205,6 +209,21 @@ struct SettingsView: View {
 	
 	func pickExportFolder() {
 		showFolderPicker = true
+	}
+	
+	private func confirmAppLockOff() {
+		guard !confirmingAppLockOff else { return }
+		confirmingAppLockOff = true
+		let accessSession = ScanAccessSession.shared
+		Task {
+			defer { confirmingAppLockOff = false }
+			do {
+				try await accessSession.reauthenticate(reason: L10n.t("验证后关闭打开 App 时的验证", "Authenticate to turn off app unlock"))
+				settings.faceIDLockApp = false
+			} catch {
+				if !ScanAuth.isAvailable { AppState.shared.presentError(.biometryUnavailable) }
+			}
+		}
 	}
 	
 	func settingsRow(title: String, systemImage: String, value: String? = nil) -> some View {
@@ -530,10 +549,8 @@ struct HelpView: View {
 	}
 	
 	func openMailOrCopy() {
-		let url = AppBrand.supportMailURL
-		if UIApplication.shared.canOpenURL(url) {
-			UIApplication.shared.open(url)
-		} else {
+		UIApplication.shared.open(AppBrand.supportMailURL) { opened in
+			guard !opened else { return }
 			UIPasteboard.general.string = AppBrand.supportEmail
 			copied = true
 		}
@@ -598,30 +615,50 @@ struct LegalDocumentView: View {
 		case .privacy:
 			return SettingsStore.shared.usesChinese ? [
 				(nil, "生效日期：\(AppBrand.legalEffectiveDate)　最近更新：\(AppBrand.legalEffectiveDate)"),
-				(nil, "云鑫全能扫描（以下简称「本应用」）由云鑫提供，云鑫为本应用的个人信息处理者。我们重视你的隐私，只会为实现扫描功能使用必要权限。"),
-				("我们不收集什么", "本应用不设账号，不要求注册或登录，不收集你的姓名、手机号、身份证号、通讯录或设备标识用于识别你本人。我们也没有接入任何广告或数据统计的第三方组件。"),
-				("相机", "用于拍摄和扫描纸质文件、收据与笔记，以及实时识字、扫码。画面只在你的设备上处理。"),
-				("相册", "仅在你点击「保存到相册」时写入图片。从相册导入照片使用系统选择器，我们不会访问你的整个相册。"),
-				("面容 ID / 密码", "可选。用于锁定资料库和单份扫描件。验证由系统完成，本应用不会读取或保存你的生物特征。"),
-				("文字识别", "文字识别在你的设备本机完成。识别结果不会上传到云鑫服务器；如果你开启 iCloud，会由 Apple 的 CloudKit 同步。"),
-				("数据如何保存", "扫描件、识别文字保存在本机数据库中。如果你在系统里开启了 iCloud，数据会通过你自己的 Apple 账户在你的设备间同步。这一过程由 Apple 的 iCloud（CloudKit）提供，数据存放在你自己的 iCloud 空间，我们无法访问。我们不会把扫描内容上传到自己的服务器，也不会用于广告或出售。"),
-				("你如何删除数据", "在扫描件上左滑或长按可删除，删除后进入「最近删除」，30 天内可恢复，之后自动清除；也可在「最近删除」里立即彻底删除。卸载本应用会清除本机数据；如需清除 iCloud 中的副本，请在系统「设置 — Apple 账户 — iCloud」中管理。"),
-				("撤回同意", "你可以随时在系统「设置」中关闭已授予本应用的相机、相册等权限。关闭后相关功能将不可用，其余功能不受影响。"),
-				("未成年人", "本应用不面向 14 周岁以下儿童。若你是未成年人，请在监护人陪同下阅读本政策并使用本应用。"),
-				("联系我们", "如需了解或行使查阅、复制、更正、删除等与个人信息相关的权利，或对本政策有疑问，请联系 \(AppBrand.supportEmail)，我们会在 15 个工作日内答复。本政策如有更新，将在本页面公示。")
+				(nil, "云鑫全能扫描（以下简称「本应用」）由陕西云鑫实业有限公司（以下简称「我们」）运营。本政策适用于本应用及其配套桌面小组件，说明本应用会在什么情况下处理数据、使用哪些系统权限，以及你如何管理和删除相关数据。"),
+				("我们不会做什么", "本应用不设账号，不要求注册或登录。我们不通过本应用收集或接收你的扫描图片、识别文字、证件号码、票据内容或文件内容，不会把扫描内容上传到我们自己的服务器，不出售、出租扫描内容，也不用于广告画像。本应用没有接入第三方广告、用户行为分析或跨应用追踪组件。"),
+				("联系技术支持时", "你主动发邮件联系技术支持时，我们会收到你的邮件地址、邮件正文和你主动添加的附件，仅用于处理咨询、排查故障和必要的后续沟通。请不要主动发送含有身份证、银行卡、合同、票据原件等敏感信息的扫描件。"),
+				("设备上处理的数据", "为了提供扫描和资料管理功能，本应用会在你的设备上处理并保存：你拍摄或导入的扫描图片、缩略图和文件；扫描件的标题、分类、收藏状态、创建时间和删除状态；本机文字识别产生的文字、位置框以及收据或证件相关识别结果；你添加的签名、标记、水印、号码遮挡和导出设置；语言、隐私确认、锁定开关、导出偏好、评分提示时间等本机设置；以及你主动选择的常用导出文件夹访问凭据。这些数据只用于实现你主动选择的功能，不用于广告或用户画像。"),
+				("相机", "用于拍摄和扫描纸质文件、收据、笔记与证件，以及实时识别文字和二维码。相机画面由设备和 Apple 系统框架处理，不会发送到我们的服务器。"),
+				("相册", "从相册导入时使用 Apple 系统照片选择器，只读取你主动选择的项目；仅在你点击「保存到相册」时请求添加照片权限并写入所选图片，不会浏览整个相册。"),
+				("面容 ID / 设备密码", "可选功能，用于锁定资料库或单份扫描件。身份验证由 Apple 系统完成，本应用只接收验证成功或失败的结果，不读取、保存或上传你的生物特征和设备密码。该功能是应用内访问保护，不代表扫描文件经过本应用单独加密。"),
+				("文件访问", "你从「文件」导入或选择常用导出文件夹时，本应用通过 Apple 系统文件选择器访问你主动选择的文件或文件夹。访问凭据保存在设备上，用于之后向该文件夹保存你主动导出的内容。"),
+				("文字识别", "文字识别使用 Apple Vision / VisionKit 在设备本机完成。识别结果与扫描件一起保存在本地；如果你启用 iCloud，同步范围也可能包含识别结果。"),
+				("iCloud 同步", "本应用使用 Apple 的 iCloud / CloudKit 把本地资料库同步到你同一 Apple 账户下的其他设备。同步由 Apple 系统服务完成，数据位于你 Apple 账户对应的 CloudKit 私有数据库，我们不通过自有服务器接收或使用这些扫描内容。iCloud 的处理还受 Apple 隐私政策和你的 Apple 账户设置约束。"),
+				("系统搜索", "为了方便你在设备上搜索资料，本应用会把未删除且未加锁扫描件的标题、分类和识别文字加入 Apple Spotlight 的本机私有索引；已加锁或已进入「最近删除」的扫描件不会加入该索引。"),
+				("桌面小组件", "桌面小组件只是「开始扫描」的快捷入口，不读取或显示你的扫描件内容。"),
+				("评分提示", "满足一定使用条件后，本应用可能调用 Apple StoreKit 显示系统评分提示。我们不会通过该功能取得你的评分内容或 Apple 账户信息。"),
+				("分享与导出", "当你主动通过系统分享面板发送，保存到相册、「文件」或常用导出文件夹，打印，交给其他应用打开，把文字或二维码内容复制到剪贴板，或发邮件联系技术支持时，你选择的内容会离开本应用，之后由你选择的目标应用、网站或服务按其自身隐私政策处理，我们无法控制后续使用。分享敏感文件前请确认接收方和内容。"),
+				("保存与删除", "扫描件和识别结果默认保存在本机资料库；启用 iCloud 时会通过 CloudKit 同步。在资料库里长按扫描件可删除，删除后进入「最近删除」，30 天内可恢复；超过 30 天后，会在之后打开本应用并清理资料库时删除；也可在「最近删除」里立即永久删除，永久删除后无法恢复。卸载本应用会删除这台设备上的本地数据，但不一定自动删除已同步到 iCloud 或已导出到相册、「文件」和其他应用中的副本。如需删除 iCloud 中的副本，可先在本应用内永久删除并保持联网等待同步，或在系统「设置 — Apple 账户 — iCloud」中管理；已导出的文件请在对应相册、文件夹或目标应用中自行删除。"),
+				("数据共享与披露", "除本政策所述的 Apple 系统服务、你主动选择的分享或导出目标，以及法律法规或有权机关依法要求的情形外，我们不会向其他方提供本应用中的扫描内容，也不出售你的个人信息。"),
+				("信息安全", "我们按最小必要原则使用系统权限，并利用 iOS 沙盒、系统文件选择器、Apple 身份验证和 iCloud / CloudKit 等系统安全机制。任何存储和传输方式都无法保证绝对安全，请及时更新系统、妥善保管设备和 Apple 账户，并为重要文件保留可靠备份。"),
+				("你的权利与撤回同意", "你可以在本应用内查看、更正标题、导出或删除自己的扫描件；在系统「设置」中关闭相机、相册等权限；在本应用设置中关闭锁定或调整相关功能；在系统 iCloud 设置中管理同步。关闭某项权限后，依赖该权限的功能可能无法使用，其他功能不受影响。"),
+				("未成年人", "本应用不是专门面向 14 周岁以下儿童设计的服务，也不会主动收集儿童个人信息。未成年人应在监护人指导下阅读本政策并使用本应用，不应扫描、保存或分享其无权处理的个人信息。"),
+				("政策更新", "我们可能因功能调整、系统要求或法律法规变化更新本政策。更新后的政策会在本页面公示；如有重大变化，会通过应用内适当方式提示。"),
+				("联系我们", "运营方：陕西云鑫实业有限公司\n联系邮箱：\(AppBrand.supportEmail)\n联系地址：陕西省西安市长安区信息大道23号\n\n如对本政策或个人信息保护有疑问、建议或投诉，或需要行使查阅、复制、更正、删除、撤回同意等权利，请通过上述邮箱联系我们。我们会在收到请求后核验必要信息，并在 15 个工作日内答复。")
 			] : [
-				(nil, "Effective: \(AppBrand.legalEffectiveDate)　Last updated: \(AppBrand.legalEffectiveDate)"),
-				(nil, "Yunxin Scanner (“the App”) is provided by Yunxin, the controller of any personal information processed. We only use permissions required for scanning."),
-				("What we do not collect", "The App has no accounts and requires no sign-up. We do not collect your name, phone number, ID number, contacts, or device identifiers to identify you, and we include no advertising or analytics SDKs."),
-				("Camera", "Used to capture paper documents, receipts, and notes, and for live text or QR codes. Frames are processed only on your device."),
-				("Photos", "Only used to write images when you tap Save to Photos. Importing uses the system picker and does not access your whole library."),
-				("Face ID / Passcode", "Optional. Used to lock the library or an individual scan. Authentication is handled by the system; the App never reads or stores biometric data."),
-				("Text recognition", "Text recognition runs entirely on your device. Results are never uploaded to Yunxin servers; if iCloud is enabled, Apple CloudKit syncs them."),
-				("How data is stored", "Scans and recognized text are stored in a local database. If iCloud is enabled on your device, data syncs between your own devices through your Apple Account using Apple’s iCloud (CloudKit). It resides in your own iCloud storage and we cannot access it. We never upload scan contents to our servers, use them for advertising, or sell them."),
-				("How to delete your data", "Swipe or long-press a scan to delete it. Deleted scans move to Recently Deleted, can be restored within 30 days, and are then removed automatically; you can also delete them permanently right away. Deleting the App removes local data. To remove iCloud copies, manage them in Settings › Apple Account › iCloud."),
-				("Withdrawing consent", "You can revoke camera, photo, or other permissions at any time in the system Settings. The related features stop working; everything else is unaffected."),
-				("Minors", "The App is not directed to children under 14. If you are a minor, please read this policy together with your guardian."),
-				("Contact", "To exercise your rights of access, copy, correction, or deletion, or to ask about this policy, contact \(AppBrand.supportEmail). We respond within 15 working days. Updates to this policy are published on this page.")
+				(nil, "Effective: \(AppBrand.legalEffectiveDate) · Last updated: \(AppBrand.legalEffectiveDate)"),
+				(nil, "Yunxin Scanner (“the App”) is operated by Shaanxi Yunxin Industrial Co., Ltd. (陕西云鑫实业有限公司, “we”). This policy covers the App and its Home Screen widget. It explains when the App processes data, which system permissions it uses, and how you can manage and delete your data."),
+				("What we do not do", "The App has no accounts and requires no sign-up. We do not collect or receive your scanned images, recognized text, ID numbers, receipt contents, or file contents through the App. We never upload scan contents to our own servers, never sell or rent them, and never use them for ad profiling. The App includes no third-party advertising, analytics, or cross-app tracking SDKs."),
+				("When you contact support", "If you email support, we receive your email address, the message, and any attachments you add. We use them only to answer your request, troubleshoot, and follow up when needed. Please do not send scans containing ID cards, bank cards, contracts, original receipts, or other sensitive information."),
+				("Data processed on your device", "To provide scanning and library features, the App processes and stores on your device: the images, thumbnails, and files you capture or import; each scan’s title, category, favorite status, creation time, and deletion status; text, bounding boxes, and receipt or ID results from on-device recognition; signatures, markup, watermarks, number masks, and export settings you add; local settings such as language, privacy consent, lock switches, export preferences, and the time of the last rating prompt; and the access credential for an export folder you choose. This data is used only for features you choose, never for advertising or profiling."),
+				("Camera", "Used to capture paper documents, receipts, notes, and IDs, and to recognize live text and QR codes. Camera frames are processed by your device and Apple system frameworks and are never sent to our servers."),
+				("Photos", "Importing uses Apple’s system photo picker and reads only the items you select. Permission to add photos is requested only when you tap Save to Photos, and only the selected images are written. The App never browses your whole library."),
+				("Face ID / Device passcode", "Optional. Used to lock the library or an individual scan. Authentication is handled by Apple’s system; the App only learns whether it succeeded and never reads, stores, or uploads your biometric data or device passcode. This is in-app access protection and does not mean the App separately encrypts your scan files."),
+				("File access", "When you import from Files or choose an export folder, the App uses Apple’s system file picker to access only the files or folder you select. The access credential is stored on your device so the App can later save your exports to that folder."),
+				("Text recognition", "Text recognition runs on your device using Apple Vision / VisionKit. Results are stored locally with the scan; if you enable iCloud, they may be synced as well."),
+				("iCloud sync", "The App uses Apple’s iCloud / CloudKit to sync the local library to your other devices signed in to the same Apple Account. Syncing is performed by Apple’s system services and the data resides in the CloudKit private database of your Apple Account. We do not receive or use this content through our own servers. iCloud processing is also subject to Apple’s privacy policy and your Apple Account settings."),
+				("System search", "To help you find documents on your device, the App adds the title, category, and recognized text of scans that are neither deleted nor locked to Apple Spotlight’s private on-device index. Locked scans and scans in Recently Deleted are not indexed."),
+				("Home Screen widget", "The widget is only a shortcut to start scanning. It does not read or display your scan contents."),
+				("Rating prompt", "After certain usage conditions are met, the App may ask Apple StoreKit to show the system rating prompt. We do not obtain your rating or Apple Account information through it."),
+				("Sharing and exporting", "When you choose to send through the system share sheet, save to Photos, Files, or your export folder, print, open in another app, copy text or QR code contents to the clipboard, or email support, the content you select leaves the App. It is then handled by the destination app, website, or service under its own privacy policy, and we cannot control its further use. Check the recipient and the content before sharing sensitive files."),
+				("Storage and deletion", "Scans and recognition results are stored in the local library by default and synced through CloudKit when iCloud is enabled. Long-press a scan in the library to delete it. Deleted scans move to Recently Deleted and can be restored within 30 days; after 30 days they are removed the next time you open the App and it cleans up the library. You can also delete them permanently right away in Recently Deleted, which cannot be undone. Deleting the App removes local data on this device, but may not remove copies already synced to iCloud or exported to Photos, Files, or other apps. To remove iCloud copies, delete them permanently in the App and stay online until syncing finishes, or manage them in Settings › Apple Account › iCloud. Exported files are yours to manage and delete where you saved them."),
+				("Sharing and disclosure", "Apart from the Apple system services described here, the sharing or export destinations you choose, and cases required by law or by competent authorities, we do not provide scan contents in the App to anyone else. We do not sell your personal information."),
+				("Security", "We use system permissions on a minimum-necessary basis and rely on system safeguards such as the iOS sandbox, system file pickers, Apple authentication, and iCloud / CloudKit. No method of storage or transmission is completely secure. Keep your system up to date, look after your device and Apple Account, and keep reliable backups of important files."),
+				("Your rights and withdrawing consent", "You can view, rename, export, or delete your scans in the App; turn off camera, photo, and other permissions in the system Settings; turn off locking or adjust related features in the App’s settings; and manage syncing in the system iCloud settings. After a permission is turned off, features that depend on it may stop working; everything else is unaffected."),
+				("Minors", "The App is not designed specifically for children under 14 and does not knowingly collect children’s personal information. Minors should read this policy and use the App under a guardian’s guidance and should not scan, store, or share personal information they have no right to handle."),
+				("Policy updates", "We may update this policy when features, system requirements, or laws change. The updated policy is published on this page, and we will give appropriate in-app notice of material changes."),
+				("Contact", "Operator: Shaanxi Yunxin Industrial Co., Ltd. (陕西云鑫实业有限公司)\nEmail: \(AppBrand.supportEmail)\nAddress: No. 23 Xinxi Avenue, Chang’an District, Xi’an, Shaanxi, China (陕西省西安市长安区信息大道23号)\n\nFor questions, suggestions, or complaints about this policy or personal information protection, or to exercise your rights of access, copy, correction, deletion, or withdrawal of consent, contact us at the email above. We will verify the necessary information and respond within 15 working days of receiving your request.")
 			]
 		case .terms:
 			return SettingsStore.shared.usesChinese ? [

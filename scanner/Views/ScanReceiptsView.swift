@@ -14,6 +14,7 @@ struct ScanReceiptsView: View {
 	@State private var selectedMonth = Calendar.current.startOfMonth(for: Date())
 	@State private var statusFilter = ReceiptStatusFilter.all
 	@State private var selectedIDs: Set<UUID> = []
+	@State private var hasSelection = false
 	@State private var exportState = ScanExportBatchState()
 	@State private var exportTask: Task<Void, Never>?
 	@State private var presentedBatch: ScanExportBatch?
@@ -51,6 +52,7 @@ struct ScanReceiptsView: View {
 			}
 		}
 	}
+	private var exportIDs: Set<UUID> { selectedIDs.intersection(visibleMonthlyItems.compactMap(\.id)) }
 	private var totals: [(String, Decimal)] {
 		guard let validGrant, let values = try? service.totals(scans: currentScans, month: selectedMonth, calendar: Calendar.current, grant: validGrant) else { return [] }
 		return values.sorted { $0.key < $1.key }
@@ -99,6 +101,7 @@ struct ScanReceiptsView: View {
 			if validGrant == nil { revokeAccess() }
 		}
 		.onChange(of: receiptKey) { _ in invalidateExport() }
+		.onChange(of: statusFilter) { _ in invalidateExport() }
 		.onDisappear { invalidateExport() }
 		.onChange(of: editorPresentation.applicationPhase) { phase in
 			if phase != .active { revokeAccess() }
@@ -114,7 +117,8 @@ struct ScanReceiptsView: View {
 			if let grant = validGrant,
 				let items = try? service.monthlyItems(scans: currentScans, month: month, calendar: calendar, grant: grant) {
 				selectedIDs = Set(items.filter { $0.receiptConfirmedAt != nil }.compactMap(\.id))
-			} else { selectedIDs = [] }
+				hasSelection = true
+			} else { selectedIDs = []; hasSelection = false }
 			invalidateExport()
 		}
 		.sheet(isPresented: exportResultBinding, onDismiss: dismissPresentedResult) {
@@ -176,7 +180,7 @@ struct ScanReceiptsView: View {
 			}
 			if !visibleMonthlyItems.isEmpty {
 				Button(isExporting ? L10n.t("正在准备…", "Preparing…") : L10n.t("预览并导出 CSV + 票据 ZIP", "Preview and export CSV + receipt ZIP"), action: prepareExport)
-					.buttonStyle(SettingsPressStyle()).disabled(isExporting || selectedIDs.isEmpty)
+					.buttonStyle(SettingsPressStyle()).disabled(isExporting || exportIDs.isEmpty)
 					.accessibilityIdentifier("receipts.export")
 			}
 		}
@@ -192,6 +196,11 @@ struct ScanReceiptsView: View {
 					HStack { Text(currency); Spacer(); Text(NSDecimalNumber(decimal: amount).stringValue) }
 						.font(.system(size: 17, weight: .semibold)).foregroundColor(ScanTheme.ink)
 				}
+			}
+			let missing = ScanReceipts.missingCurrencyCount(in: monthlyItems)
+			if missing > 0 {
+				Text(L10n.t("有 \(missing) 张已确认收据未填币种，未计入合计；点「编辑字段」补上币种即可。", "\(missing) confirmed receipt(s) have no currency and are not in the totals. Use Edit fields to add one."))
+					.font(.system(size: 13)).foregroundColor(ScanTheme.muted)
 			}
 		}
 	}
@@ -307,7 +316,9 @@ struct ScanReceiptsView: View {
 			let authorized = try await access.authorize(scans: currentScans, reason: L10n.t("查看收据台账", "View the receipt ledger"))
 			try access.validate(authorized, scans: currentScans)
 			grant = authorized
-			selectedIDs = Set(try service.monthlyItems(scans: currentScans, month: selectedMonth, calendar: Calendar.current, grant: authorized).filter { $0.receiptConfirmedAt != nil }.compactMap(\.id))
+			let confirmed = Set(try service.monthlyItems(scans: currentScans, month: selectedMonth, calendar: Calendar.current, grant: authorized).filter { $0.receiptConfirmedAt != nil }.compactMap(\.id))
+			selectedIDs = hasSelection ? selectedIDs.intersection(confirmed) : confirmed
+			hasSelection = true
 			errorMessage = nil
 		} catch {
 			grant = nil
@@ -317,19 +328,18 @@ struct ScanReceiptsView: View {
 
 	private func revokeAccess() {
 		grant = nil
-		selectedIDs = []
 		invalidateExport()
 		if editorPresentation.isForegroundActive { Task { await authorize() } }
 	}
 
 	private func prepareExport() {
-		guard let grant = validGrant, !isExporting, !selectedIDs.isEmpty else { return }
+		let selection = exportIDs
+		guard let grant = validGrant, !isExporting, !selection.isEmpty else { return }
 		let generation = exportState.beginGeneration()
 		if let released = generation.released { exportService.releaseGroup(released.artifacts) }
 		let token = generation.token
 		let scans = currentScans
 		let month = selectedMonth
-		let selection = selectedIDs
 		let calendar = Calendar.current
 		closeResultSheet()
 		isExporting = true
@@ -350,7 +360,7 @@ struct ScanReceiptsView: View {
 				if !showExportResult && !isResultDismissing { presentResult(batch) }
 			} catch {
 				if exportState.accepts(token), !Task.isCancelled {
-					if error is ScanExportError { exportMessage = L10n.t("收据或访问状态已变化，已取消本次导出，请重新预览。", "Receipt data or access changed. Export cancelled; prepare a new preview.") }
+					if let exportError = error as? ScanExportError, !exportError.isContentFailure { exportMessage = L10n.t("收据或访问状态已变化，已取消本次导出，请重新预览。", "Receipt data or access changed. Export cancelled; prepare a new preview.") }
 					else { exportMessage = L10n.t("收据导出失败：\(error.localizedDescription)", "Receipt export failed: \(error.localizedDescription)") }
 				}
 			}
@@ -425,8 +435,9 @@ private struct ScanReceiptOriginalPreviewRequest: Identifiable {
 
 @MainActor
 final class ScanReceiptEditorDraft: ObservableObject {
-	let confirmationBaseline: ScanReceiptConfirmationBaseline
+	private(set) var confirmationBaseline: ScanReceiptConfirmationBaseline
 	private let scanObjectID: NSManagedObjectID
+	@Published private(set) var notice: String?
 	@Published var merchant: String
 	@Published var amount: String
 	@Published var currency: String
@@ -441,7 +452,7 @@ final class ScanReceiptEditorDraft: ObservableObject {
 		scanObjectID = scan.objectID
 		merchant = baseline.merchant ?? ""
 		amount = baseline.amountText ?? ""
-		currency = baseline.currency ?? ""
+		currency = ScanReceipts.draftCurrency(baseline.currency, detected: ReceiptParser.suggestions(for: scan).currency)
 		receiptDate = baseline.date ?? Date()
 		hasDate = baseline.date != nil
 		reimbursed = baseline.reimbursement == "reimbursed"
@@ -449,7 +460,25 @@ final class ScanReceiptEditorDraft: ObservableObject {
 
 	func matchesOriginalReceipt(_ scan: Scan) -> Bool {
 		scan.objectID == scanObjectID
-			&& (try? ScanReceipts().confirmationBaseline(for: scan, includeOriginalPages: true)) == confirmationBaseline
+			&& (try? ScanReceipts().confirmationBaseline(for: scan, includeOriginalPages: true)).map { confirmationBaseline.isStillCurrent($0) } == true
+	}
+
+	func rebase(onto scan: Scan) -> Bool {
+		let old = confirmationBaseline
+		guard scan.objectID == scanObjectID,
+			let fresh = try? ScanReceipts().confirmationBaseline(for: scan, includeOriginalPages: true),
+			fresh.locked == old.locked else { return false }
+		if merchant == (old.merchant ?? "") { merchant = fresh.merchant ?? "" }
+		if amount == (old.amountText ?? "") { amount = fresh.amountText ?? "" }
+		if currency == ScanReceipts.draftCurrency(old.currency) { currency = ScanReceipts.draftCurrency(fresh.currency, detected: ReceiptParser.suggestions(for: scan).currency) }
+		if hasDate == (old.date != nil), !hasDate || receiptDate == old.date {
+			hasDate = fresh.date != nil
+			if let date = fresh.date { receiptDate = date }
+		}
+		if reimbursed == (old.reimbursement == "reimbursed") { reimbursed = fresh.reimbursement == "reimbursed" }
+		confirmationBaseline = fresh
+		notice = L10n.t("收据已变化，你填写的内容已保留；请核对后再点确认。", "The receipt changed. What you entered was kept; review it, then confirm again.")
+		return true
 	}
 }
 
@@ -474,6 +503,7 @@ struct ScanReceiptEditorView: View {
 					TextField(L10n.t("商户", "Merchant"), text: $draft.merchant)
 						.accessibilityIdentifier("receipts.editor.merchant")
 					TextField(L10n.t("金额", "Amount"), text: $draft.amount).keyboardType(.decimalPad).accessibilityIdentifier("receipts.editor.amount")
+					if !validAmount { Text(L10n.t("金额格式无效或数值超出范围。", "The amount is invalid or out of range.")).font(.system(size: 13)).foregroundColor(.red) }
 					TextField(L10n.t("币种代码（例如 CNY）", "Currency code (for example, CNY)"), text: $draft.currency).textInputAutocapitalization(.characters).autocorrectionDisabled().accessibilityIdentifier("receipts.editor.currency")
 					Button(L10n.t("重新采用机器识别建议", "Adopt machine suggestions"), action: adoptSuggestions)
 						.disabled(scan.totalRecognizedItems == 0)
@@ -495,7 +525,7 @@ struct ScanReceiptEditorView: View {
 						.disabled(originalCapture == nil || !hasCurrentAccess)
 						.accessibilityIdentifier("receipts.editor.original")
 				}
-				if let errorMessage { Section { Text(errorMessage).foregroundColor(.red) } }
+				if let message = errorMessage ?? draft.notice { Section { Text(message).foregroundColor(.red) } }
 				Section {
 					Text(L10n.t("未填写的日期保持未知，不会自动使用今天。金额只接受完整数字。", "An empty date stays unknown; it is never set to today automatically. Amounts must be complete numbers."))
 						.font(.system(size: 13)).foregroundColor(ScanTheme.muted)
@@ -546,13 +576,14 @@ struct ScanReceiptEditorView: View {
 		return pages[draft.originalPageIndex]
 	}
 
-	private var validAmount: Bool { draft.amount.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || ScanReceipts.decimal(from: draft.amount) != nil }
+	private var validAmount: Bool { draft.amount.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || ScanReceipts.decimal(fromInput: draft.amount) != nil }
 
 	private func adoptSuggestions() {
 		guard hasCurrentAccess else { return }
 		let suggestion = ReceiptParser.suggestions(for: scan)
 		draft.merchant = suggestion.merchant ?? ""
 		draft.amount = suggestion.amountText ?? ""
+		if let currency = suggestion.currency { draft.currency = currency }
 		draft.hasDate = suggestion.date != nil
 		if let date = suggestion.date { draft.receiptDate = date }
 		errorMessage = L10n.t("识别建议已填入草稿；确认后才会保存。", "Recognition suggestions are in the draft and will be saved only when confirmed.")
@@ -565,7 +596,7 @@ struct ScanReceiptEditorView: View {
 		let confirmation = ScanReceiptDraft(
 			merchant: draft.merchant,
 			date: draft.hasDate ? draft.receiptDate : nil,
-			amount: trimmedAmount.isEmpty ? nil : ScanReceipts.decimal(from: trimmedAmount),
+			amount: trimmedAmount.isEmpty ? nil : ScanReceipts.decimal(fromInput: trimmedAmount),
 			currency: draft.currency,
 			reimbursed: draft.reimbursed,
 			openedState: draft.confirmationBaseline
@@ -575,7 +606,9 @@ struct ScanReceiptEditorView: View {
 			onConfirm()
 			onClose()
 		}
-		catch ScanExportError.stale { errorMessage = L10n.t("收据已变化；草稿仍保留，请核对后重新打开。", "The receipt changed. Your draft is preserved; review it after reopening.") }
+		catch ScanExportError.stale {
+			errorMessage = draft.rebase(onto: scan) ? nil : L10n.t("收据已变化，无法在这里保存；请关闭后重新打开。", "The receipt changed and cannot be saved here. Close this and reopen it.")
+		}
 		catch { errorMessage = L10n.t("保存收据失败。", "Could not save the receipt.") }
 	}
 }

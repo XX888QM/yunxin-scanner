@@ -1,4 +1,5 @@
 import CoreData
+import CoreSpotlight
 import XCTest
 @testable import scanner
 
@@ -8,6 +9,58 @@ final class ScanAccessTests: XCTestCase {
 		let persistence = PersistenceController(inMemory: true, cloudKitEnabled: false)
 		let scan = try ScanTestFixture(context: persistence.container.viewContext).makeScan(locked: locked)
 		return (persistence, scan)
+	}
+
+	func testRootShowsLibraryOnlyAfterConsentAndUnlock() {
+		XCTAssertEqual(ContentView.root(storeFailed: false, privacyAccepted: true, appLock: true, libraryUnlocked: false), .locked)
+		XCTAssertEqual(ContentView.root(storeFailed: false, privacyAccepted: true, appLock: true, libraryUnlocked: true), .library)
+		XCTAssertEqual(ContentView.root(storeFailed: false, privacyAccepted: true, appLock: false, libraryUnlocked: false), .library)
+		XCTAssertEqual(ContentView.root(storeFailed: false, privacyAccepted: false, appLock: true, libraryUnlocked: true), .consent)
+		XCTAssertEqual(ContentView.root(storeFailed: true, privacyAccepted: true, appLock: false, libraryUnlocked: true), .storeError)
+		var libraryStates = 0
+		for storeFailed in [false, true] {
+			for privacyAccepted in [false, true] {
+				for appLock in [false, true] {
+					for libraryUnlocked in [false, true] where ContentView.root(storeFailed: storeFailed, privacyAccepted: privacyAccepted, appLock: appLock, libraryUnlocked: libraryUnlocked) == .library {
+						libraryStates += 1
+						XCTAssertFalse(storeFailed)
+						XCTAssertTrue(privacyAccepted)
+						XCTAssertTrue(!appLock || libraryUnlocked, "A locked library must never be the root view.")
+					}
+				}
+			}
+		}
+		XCTAssertEqual(libraryStates, 3)
+	}
+
+	func testSpotlightActivityResolvesOnlyVisibleScansOfThisStore() throws {
+		let (persistence, scan) = try makeScan()
+		let page = try XCTUnwrap(scan.capturesArray.first)
+		try ScanTestFixture(context: persistence.container.viewContext).setLines([("spotlight routed line", .zero)], on: page)
+		let line = try XCTUnwrap(page.currentOCRItems.first)
+		let (otherPersistence, otherScan) = try makeScan()
+		func activity(_ identifier: String?) -> NSUserActivity {
+			let activity = NSUserActivity(activityType: CSSearchableItemActionType)
+			if let identifier { activity.userInfo = [CSSearchableItemActivityIdentifier: identifier] }
+			return activity
+		}
+		let scanURI = scan.objectID.uriRepresentation().absoluteString
+		let lineURI = line.objectID.uriRepresentation().absoluteString
+		XCTAssertEqual(scannerApp.spotlightScan(for: activity(scanURI), in: persistence), scan)
+		XCTAssertEqual(scannerApp.spotlightScan(for: activity(lineURI), in: persistence), scan, "A recognized-line result must open its parent scan.")
+		XCTAssertNil(scannerApp.spotlightScan(for: activity(nil), in: persistence))
+		XCTAssertNil(scannerApp.spotlightScan(for: activity("not a core data uri"), in: persistence), "A foreign identifier must be ignored, not handed to Core Data.")
+		XCTAssertNil(scannerApp.spotlightScan(for: activity("x-coredata://\(UUID().uuidString)/Scan/p1"), in: persistence))
+		XCTAssertNil(scannerApp.spotlightScan(for: activity(otherScan.objectID.uriRepresentation().absoluteString), in: persistence), "A result from another store must not resolve.")
+
+		scan.scanCategory = .identity
+		XCTAssertNil(scannerApp.spotlightScan(for: activity(scanURI), in: persistence), "An identity scan must not open from system search.")
+		XCTAssertNil(scannerApp.spotlightScan(for: activity(lineURI), in: persistence))
+		scan.scanCategory = .office
+		scan.deletedAt = Date()
+		XCTAssertNil(scannerApp.spotlightScan(for: activity(scanURI), in: persistence), "A trashed scan must not open from system search.")
+		XCTAssertNil(scannerApp.spotlightScan(for: activity(lineURI), in: persistence))
+		withExtendedLifetime(otherPersistence) {}
 	}
 
 	func testCancelledAuthenticationLeavesContentUntouchedAndCanRetry() async throws {
@@ -566,6 +619,53 @@ final class ScanAccessTests: XCTestCase {
 		XCTAssertEqual(SharePresenter.dismissalPriority(for: .foregroundInactive), 1)
 		XCTAssertEqual(SharePresenter.dismissalPriority(for: .background), 2)
 		XCTAssertNil(SharePresenter.dismissalPriority(for: .unattached))
+	}
+
+	func testPageToolsKeepProtectedStateDuringTheirOwnAuthenticationPrompt() {
+		XCTAssertFalse(ScanPageEditorView.shouldClearProtectedState(phase: .inactive, ignoringSceneLock: true), "The app’s own Face ID prompt must not close the export sheet or drop the source grants.")
+		XCTAssertFalse(ScanPageEditorView.shouldClearProtectedState(phase: .active, ignoringSceneLock: false))
+		XCTAssertTrue(ScanPageEditorView.shouldClearProtectedState(phase: .inactive, ignoringSceneLock: false))
+		XCTAssertTrue(ScanPageEditorView.shouldClearProtectedState(phase: .background, ignoringSceneLock: true))
+		XCTAssertTrue(ScanPageEditorView.shouldClearProtectedState(phase: nil, ignoringSceneLock: true))
+	}
+
+	func testReauthenticationAlwaysPromptsAndFailsClosed() async throws {
+		var results = [false, true]
+		var prompts = 0
+		let session = ScanAccessSession(authenticate: { _ in
+			prompts += 1
+			return results.removeFirst()
+		}, isLibraryUnlocked: { true })
+		await XCTAssertThrowsErrorAsync {
+			try await session.reauthenticate(reason: "关闭 App 锁")
+		}
+		try await session.reauthenticate(reason: "关闭 App 锁")
+		XCTAssertEqual(prompts, 2, "An unlocked library must not skip the prompt.")
+		session.sceneDidChange(.background)
+		await XCTAssertThrowsErrorAsync {
+			try await session.reauthenticate(reason: "后台")
+		}
+		XCTAssertEqual(prompts, 2)
+	}
+
+	func testLockedScanFlagsChangeOnlyAfterAuthentication() async throws {
+		let (persistence, scan) = try makeScan(locked: true)
+		var results = [false, true]
+		let session = ScanAccessSession(authenticate: { _ in results.removeFirst() }, isLibraryUnlocked: { true })
+		await XCTAssertThrowsErrorAsync {
+			try await session.toggle(\.fave, of: scan, reason: "收藏")
+		}
+		XCTAssertFalse(scan.fave)
+		try await session.toggle(\.pinned, of: scan, reason: "置顶")
+		XCTAssertTrue(scan.pinned)
+		XCTAssertTrue(scan.locked)
+
+		let (openPersistence, openScan) = try makeScan()
+		let openSession = ScanAccessSession(authenticate: { _ in XCTFail("No authentication expected"); return false }, isLibraryUnlocked: { true })
+		try await openSession.toggle(\.fave, of: openScan, reason: "收藏")
+		XCTAssertTrue(openScan.fave)
+		withExtendedLifetime(persistence) {}
+		withExtendedLifetime(openPersistence) {}
 	}
 }
 

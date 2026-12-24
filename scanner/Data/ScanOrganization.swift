@@ -13,6 +13,7 @@ struct ScanLibraryFilter {
 	var endDate: Date?
 	var folderID: UUID?
 	var tags: [String] = []
+	var textMatches: Set<NSManagedObjectID>?
 
 	func matches(_ scan: Scan, canReadProtectedMetadata: Bool = false) -> Bool {
 		guard scan.deletedAt == nil else { return false }
@@ -25,10 +26,12 @@ struct ScanLibraryFilter {
 		} else if startDate != nil || endDate != nil { return false }
 		let scanTags = Set(scan.tags.map(Self.tagKey))
 		guard tags.allSatisfy({ scanTags.contains(Self.tagKey($0)) }) else { return false }
-		return query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || scan.containsText(query)
+		if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+		guard let textMatches else { return scan.containsText(query) }
+		return scan.containsText(query, testTitleOnly: true) || (!scan.locked && textMatches.contains(scan.objectID))
 	}
 
-	private static func tagKey(_ value: String) -> String {
+	static func tagKey(_ value: String) -> String {
 		value.trimmingCharacters(in: .whitespacesAndNewlines).folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "en_US_POSIX"))
 	}
 }
@@ -60,6 +63,33 @@ enum ScanLibraryTools {
 				return seen.insert(key).inserted ? tag : nil
 			}
 			.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+	}
+
+	static func tagFilter(_ selected: [String], retainingTagsOf scans: [Scan]) -> [String] {
+		let readable = Set(tags(from: scans) { !$0.locked }.map(ScanLibraryFilter.tagKey))
+		return selected.filter { readable.contains(ScanLibraryFilter.tagKey($0)) }
+	}
+
+	static func textMatches(for query: String, coordinator: NSPersistentStoreCoordinator) async throws -> Set<NSManagedObjectID> {
+		let context = NSManagedObjectContext(concurrencyType: .privateQueueConcurrencyType)
+		context.persistentStoreCoordinator = coordinator
+		let candidates = try await context.perform { () throws -> [NSManagedObjectID] in
+			let request = NSFetchRequest<NSManagedObjectID>(entityName: "Scan")
+			request.resultType = .managedObjectIDResultType
+			request.predicate = NSPredicate(format: "deletedAt == nil")
+			return try context.fetch(request)
+		}
+		var matches = Set<NSManagedObjectID>()
+		for objectID in candidates {
+			try Task.checkCancellation()
+			let matched = await context.perform { () -> Bool in
+				defer { context.reset() }
+				guard let scan = try? context.existingObject(with: objectID) as? Scan else { return false }
+				return scan.deletedAt == nil && !scan.locked && scan.containsText(query)
+			}
+			if matched { matches.insert(objectID) }
+		}
+		return matches
 	}
 
 	static func createFolder(_ name: String, in context: NSManagedObjectContext) -> ScanFolder? {
