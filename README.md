@@ -33,7 +33,6 @@
 - 显示名：云鑫全能扫描
 - Bundle ID：`com.yunxin.scanner`
 - 小组件：`com.yunxin.scanner.widget`
-- Team：`GQ88TJ8DVY`
 - iCloud 容器：`iCloud.com.yunxin.scanner`
 - App Group：`group.com.yunxin.scanner`
 
