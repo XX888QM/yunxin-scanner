@@ -9,21 +9,46 @@ jobs:
   build-and-test:
     runs-on: macos-26
     timeout-minutes: 75
-    env:
-      DESTINATION: platform=iOS Simulator,name=iPhone 17 Pro Max,OS=latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
 
+      - name: Prepare iOS Simulator
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool false
+
+          UDID=""
+          for attempt in 1 2 3 4 5; do
+            if UDID=$(xcrun simctl create "CI iPhone 17 Pro Max" "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro-Max") && [[ -n "$UDID" ]]; then
+              break
+            fi
+            if [[ "$attempt" -eq 5 ]]; then
+              xcrun simctl list runtimes >&2
+              exit 1
+            fi
+            sleep $((attempt * 5))
+          done
+
+          xcrun simctl bootstatus "$UDID" -b
+          echo "DESTINATION=platform=iOS Simulator,id=$UDID" >> "$GITHUB_ENV"
+
       - name: Build app, widget and tests
         run: |
           xcodebuild -version
           xcodebuild build-for-testing -project YunxinScanner.xcodeproj -scheme scanner \
-            -configuration Debug -destination "$DESTINATION"
+            -configuration Debug -destination "$DESTINATION" -derivedDataPath "$RUNNER_TEMP/DerivedData"
 
       - name: Run unit and UI tests
+        shell: bash
         run: |
-          defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool false
-          xcodebuild test-without-building -project YunxinScanner.xcodeproj -scheme scanner \
-            -configuration Debug -destination "$DESTINATION" -parallel-testing-enabled NO
+          plans=("$RUNNER_TEMP"/DerivedData/Build/Products/*.xctestrun)
+          test "${#plans[@]}" -eq 1 && test -f "${plans[0]}" || exit 1
+          /usr/libexec/PlistBuddy \
+            -c 'Add :scannerTests:CommandLineArguments: string -appLanguage' \
+            -c 'Add :scannerTests:CommandLineArguments: string zhHans' "${plans[0]}"
+          xcodebuild test-without-building -xctestrun "${plans[0]}" \
+            -destination "$DESTINATION" -parallel-testing-enabled NO

@@ -171,6 +171,23 @@ final class scannerUITests: XCTestCase {
 		XCTAssertTrue(app.buttons["library.export.open"].waitForExistence(timeout: 5), "Closing export must return to the same scan detail.")
 	}
 
+	private func dismissSharePanel(_ panel: XCUIElement) {
+		let dismissRegion = app.otherElements["PopoverDismissRegion"].firstMatch
+		if dismissRegion.exists, panel.exists {
+			let regionFrame = dismissRegion.frame
+			let panelFrame = panel.frame
+			let safeHeight = panelFrame.minY - regionFrame.minY
+			if !regionFrame.isEmpty, !panelFrame.isEmpty, safeHeight > 24, safeHeight <= regionFrame.height {
+				let targetY = safeHeight * 0.5 / regionFrame.height
+				dismissRegion.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: targetY)).tap()
+				return
+			}
+		}
+		let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.72))
+		let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.99))
+		start.press(forDuration: 0.05, thenDragTo: end)
+	}
+
 	func testExportShareAndPrintCancellationPreserveArtifact() {
 		let id = launch(fixture: "export")
 		openScan(id.uuidString)
@@ -198,9 +215,7 @@ final class scannerUITests: XCTestCase {
 		shareEvidence.lifetime = .keepAlways
 		add(shareEvidence)
 		attachScreenshot(named: "Task12 Native Share Panel Open")
-		let shareSheetStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.72))
-		let shareSheetEnd = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.99))
-		shareSheetStart.press(forDuration: 0.05, thenDragTo: shareSheetEnd)
+		dismissSharePanel(nativeSharePanel)
 		let shareDismissed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: nativeSharePanel)
 		XCTAssertEqual(XCTWaiter.wait(for: [shareDismissed], timeout: 5), .completed, "A downward gesture must dismiss the real native share panel without choosing a recipient or action.")
 		XCTAssertTrue(filename.waitForExistence(timeout: 10), "Canceling system share must return to the same export result.")
@@ -249,9 +264,7 @@ final class scannerUITests: XCTestCase {
 		let header = app.navigationBars["UIActivityContentView"]
 		XCTAssertTrue(header.waitForExistence(timeout: 10))
 		attachScreenshot(named: "Quick PDF Native Share")
-		let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.72))
-		let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.99))
-		start.press(forDuration: 0.05, thenDragTo: end)
+		dismissSharePanel(sharePanel)
 		let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: sharePanel)
 		XCTAssertEqual(XCTWaiter.wait(for: [dismissed], timeout: 5), .completed)
 		let pageCount = app.staticTexts["scan.pageCount"]
