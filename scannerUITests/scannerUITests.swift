@@ -6,8 +6,8 @@ final class scannerUITests: XCTestCase {
 
 	override func setUpWithError() throws {
 		continueAfterFailure = false
-		#if !targetEnvironment(simulator)
-		throw XCTSkip("UI fixtures must run only in an isolated iOS Simulator container.")
+		#if !DEBUG || !targetEnvironment(simulator)
+		throw XCTSkip("UI fixtures require a Debug build in an isolated iOS Simulator container.")
 		#endif
 	}
 
@@ -26,7 +26,11 @@ final class scannerUITests: XCTestCase {
 		let consent = app.buttons["library.consent.agree"]
 		XCTAssertTrue(consent.waitForExistence(timeout: 10), "The isolated fixture must reach the normal privacy-consent screen.")
 		let diagnostics = consent.value as? String ?? ""
-		XCTAssertTrue(diagnostics.contains("sqlite=") && diagnostics.contains("tasks=") && diagnostics.contains("defaults=") && diagnostics.contains("cloudKitDisabled=true") && diagnostics.contains("setupError=none"), "Isolation diagnostic missing: \(diagnostics)")
+		let root = "/com.yunxin.scanner.ui-test-runs/\(id.uuidString)"
+		XCTAssertTrue(diagnostics.hasPrefix("run=\(id.uuidString);sqlite=") &&
+			diagnostics.contains("\(root)/Scanner.sqlite;tasks=") &&
+			diagnostics.hasSuffix("\(root)/ImportTasks;defaults=com.yunxin.scanner.uitest.\(id.uuidString);cloudKitDisabled=true;setupError=none"),
+			"Isolation diagnostic missing: \(diagnostics)")
 		consent.tap()
 		guard expectsLibrary else { return id }
 		if fixture == "empty" {
@@ -67,29 +71,34 @@ final class scannerUITests: XCTestCase {
 	}
 
 	private func replaceText(in field: XCUIElement, with value: String) {
-		field.tap()
-		let current = field.value as? String ?? ""
-		if current != field.placeholderValue && !current.isEmpty {
-			field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: current.count))
-		}
+		clearText(in: field, fromEnd: false)
 		field.typeText(value)
 	}
 
 	private func replaceTextAtFieldEnd(in field: XCUIElement, with value: String) {
-		field.tap()
-		let oldValue = field.value as? String ?? ""
-		if !oldValue.isEmpty && oldValue != field.placeholderValue {
-			field.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: 0.5)).tap()
-			field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: oldValue.count))
-			XCTAssertTrue((field.value as? String ?? "").isEmpty || (field.value as? String) == field.placeholderValue,
-				"The native delete-key replacement must clear the prior draft before typing; actual value: \(field.value ?? "<nil>")")
-		}
+		clearText(in: field, fromEnd: true)
 		field.typeText(value)
+	}
+
+	private func clearText(in field: XCUIElement, fromEnd: Bool) {
+		field.tap()
+		let placeholder = field.placeholderValue
+		var remaining = field.value as? String ?? ""
+		for attempt in 0..<3 {
+			guard !remaining.isEmpty, remaining != placeholder else { break }
+			if fromEnd || attempt > 0 {
+				field.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: 0.5)).tap()
+			}
+			field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: remaining.count))
+			remaining = field.value as? String ?? ""
+		}
+		XCTAssertTrue(remaining.isEmpty || remaining == placeholder,
+			"The native delete-key replacement must clear the prior draft before typing; actual value: \(remaining)")
 	}
 
 	private func dismissKeyboardIfPossible() {
 		let keyboard = app.keyboards.firstMatch
-		guard keyboard.exists else { return }
+		guard !keyboard.waitForNonExistence(timeout: 2) else { return }
 		let viewport = app.frame
 		let candidates = keyboard.buttons.allElementsBoundByIndex.filter { ["完成", "Done", "换行"].contains($0.label) }
 		let visibleAction = candidates.first { $0.isHittable }
@@ -100,7 +109,7 @@ final class scannerUITests: XCTestCase {
 		if let visibleAction {
 			visibleAction.tap()
 			let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-				!keyboard.isHittable || !keyboard.frame.intersects(viewport)
+				!keyboard.exists || !keyboard.isHittable || !keyboard.frame.intersects(viewport)
 			}, object: nil)
 			XCTAssertEqual(XCTWaiter.wait(for: [dismissed], timeout: 5), .completed, "The visible native keyboard action must dismiss the keyboard before the form scrolls.")
 			return
@@ -231,11 +240,17 @@ final class scannerUITests: XCTestCase {
 		quickShare.tap()
 		let sharePanel = app.descendants(matching: .any).matching(identifier: "ShareSheet.RemoteContainerView").firstMatch
 		XCTAssertTrue(sharePanel.waitForExistence(timeout: 15), "Quick sharing must present the native share sheet.")
+		let header = app.navigationBars["UIActivityContentView"]
+		XCTAssertTrue(header.waitForExistence(timeout: 10))
 		attachScreenshot(named: "Quick PDF Native Share")
-		app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35)).tap()
+		let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.72))
+		let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.99))
+		start.press(forDuration: 0.05, thenDragTo: end)
 		let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: sharePanel)
 		XCTAssertEqual(XCTWaiter.wait(for: [dismissed], timeout: 5), .completed)
-		XCTAssertTrue(app.staticTexts["scan.pageCount"].isHittable, "Dismissing sharing must return to the same scan.")
+		let pageCount = app.staticTexts["scan.pageCount"]
+		let returned = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in pageCount.isHittable }, object: nil)
+		XCTAssertEqual(XCTWaiter.wait(for: [returned], timeout: 5), .completed, "Dismissing sharing must return to the same scan.")
 		XCTAssertTrue(app.buttons["library.export.open"].isHittable, "Advanced export must remain available.")
 		app.navigationBars.buttons["BackButton"].tap()
 		XCTAssertTrue(app.textFields["library.search"].waitForExistence(timeout: 5))
@@ -279,6 +294,8 @@ final class scannerUITests: XCTestCase {
 		let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: notice)
 		XCTAssertEqual(XCTWaiter.wait(for: [dismissed], timeout: 5), .completed)
 		XCTAssertTrue(healthyTask.exists)
+		let row = app.buttons["library.scan.\(scanID.uuidString.lowercased())"]
+		for _ in 0..<5 where !row.isHittable { app.swipeUp() }
 		openScan(scanID.uuidString)
 		XCTAssertTrue(app.buttons["pages.edit"].waitForExistence(timeout: 5))
 		XCTAssertEqual(app.staticTexts["scan.pageCount"].label, "1 页")
@@ -382,6 +399,30 @@ final class scannerUITests: XCTestCase {
 		let secondContent = app.staticTexts["First synthetic page"]
 		XCTAssertTrue(firstContent.waitForExistence(timeout: 5))
 		XCTAssertLessThan(firstContent.frame.minY, secondContent.frame.minY, "Reordered page order must persist after leaving page tools.")
+	}
+
+	func testDetailPageDeletionCanBeUndone() {
+		let id = launch(fixture: "pages")
+		openScan(id.uuidString)
+		let count = app.staticTexts["scan.pageCount"]
+		XCTAssertEqual(count.label, "2 页")
+		let menu = app.buttons["library.page.menu.1"]
+		XCTAssertTrue(menu.waitForExistence(timeout: 5))
+		menu.tap()
+		let delete = app.buttons["library.page.delete.1"].firstMatch
+		XCTAssertTrue(delete.waitForExistence(timeout: 5))
+		delete.tap()
+		let undo = app.buttons["library.page.undo"]
+		XCTAssertTrue(undo.waitForExistence(timeout: 5))
+		XCTAssertEqual(count.label, "1 页")
+		undo.tap()
+		let restored = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "2 页"), object: count)
+		XCTAssertEqual(XCTWaiter.wait(for: [restored], timeout: 5), .completed)
+		let first = app.staticTexts["First synthetic page"]
+		let second = app.staticTexts["Second synthetic page"]
+		XCTAssertTrue(first.waitForExistence(timeout: 5))
+		XCTAssertTrue(second.exists)
+		XCTAssertLessThan(first.frame.minY, second.frame.minY)
 	}
 
 	func testPageSplitAndCrossScanMergePreserveBothSources() {
@@ -489,6 +530,7 @@ final class scannerUITests: XCTestCase {
 		replaceText(in: app.textFields["identity.purpose"], with: "UI acceptance only")
 		replaceTextAtFieldEnd(in: app.textFields["identity.title"], with: "Test identity copy")
 		XCTAssertEqual(app.textFields["identity.title"].value as? String, "Test identity copy")
+		app.textFields["identity.title"].typeText("\n")
 		dismissKeyboardIfPossible()
 		app.buttons["identity.confirmWatermark"].tap()
 		let reviewAll = app.buttons["identity.reviewAll"]
@@ -599,6 +641,8 @@ final class scannerUITests: XCTestCase {
 		pageTwoViewport.lifetime = .keepAlways
 		add(pageTwoViewport)
 		XCTAssertTrue(secondPageFullyVisible(), "The whole second output image, not just its heading or a hittable edge, must fit between the navigation bar and scroll viewport bottom.")
+		let loaded = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "图片已加载"), object: secondOutputPage)
+		XCTAssertEqual(XCTWaiter.wait(for: [loaded], timeout: 8), .completed, "The second image must finish decoding before the preview is accepted.")
 		attachScreenshot(named: "Task12 Identity Final Safety Copy Page Two")
 		let confirmExport = app.buttons["export.privacy.confirm"]
 		let exportForm = app.scrollViews.containing(.button, identifier: "export.privacy.confirm").firstMatch
@@ -692,8 +736,13 @@ final class scannerUITests: XCTestCase {
 		let copyWithLines = app.buttons["pages.ocr.copy.lines"]
 		XCTAssertTrue(copyWithLines.waitForExistence(timeout: 5))
 		copyWithLines.tap()
+		XCTAssertTrue(copyWithLines.waitForNonExistence(timeout: 5))
 		pasteProbe.tap()
+		if !app.keyboards.firstMatch.waitForExistence(timeout: 2) { pasteProbe.tap() }
+		XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
 		pasteProbe.typeKey("v", modifierFlags: .command)
+		let pasted = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value CONTAINS %@", correctedText), object: pasteProbe)
+		XCTAssertEqual(XCTWaiter.wait(for: [pasted], timeout: 5), .completed)
 		attachScreenshot(named: "Task12 Same-App OCR Command-V Paste")
 		let pastedDraft = pasteProbe.value as? String ?? ""
 		let pastedContent = XCTAttachment(string: "targetContainsCorrectedLine=\(pastedDraft.contains(correctedText))\ntargetContainsSecondFixtureLine=\(pastedDraft.contains("QUIRKYTESTMATCHZX91"))\ntextFieldPreservedLineBreak=\(pastedDraft.contains("\n"))")
@@ -804,6 +853,37 @@ final class scannerUITests: XCTestCase {
 		XCTAssertTrue(packageRow.waitForExistence(timeout: 5), "Back must return to the package list with the same fixture package.")
 	}
 
+	func testClosingZIPQuickLookReturnsToPackageDetail() {
+		let id = launch(fixture: "packages")
+		app.buttons["办事材料包"].tap()
+		let row = app.buttons["packages.open.\(id.uuidString.lowercased())"]
+		XCTAssertTrue(row.waitForExistence(timeout: 5))
+		row.tap()
+		let detail = app.scrollViews["packages.detail"]
+		XCTAssertTrue(detail.waitForExistence(timeout: 5))
+		app.buttons["packages.purpose.confirm"].tap()
+		let zip = app.buttons["packages.output.zip"]
+		for _ in 0..<6 where !zip.isHittable { detail.swipeUp() }
+		zip.tap()
+		let proceed = app.buttons["packages.missing.continue"].firstMatch
+		XCTAssertTrue(proceed.waitForExistence(timeout: 5))
+		proceed.tap()
+		let open = app.buttons["打开 ZIP 文件"]
+		XCTAssertTrue(open.waitForExistence(timeout: 30))
+		let sheet = app.navigationBars["材料包交付"]
+		XCTAssertTrue(sheet.isHittable)
+		open.tap()
+		let loaded = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in !sheet.isHittable }, object: nil)
+		XCTAssertEqual(XCTWaiter.wait(for: [loaded], timeout: 5), .completed)
+		let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.16))
+		let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.96))
+		start.press(forDuration: 0.15, thenDragTo: end)
+		let returned = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in !sheet.exists && detail.isHittable }, object: nil)
+		XCTAssertEqual(XCTWaiter.wait(for: [returned], timeout: 5), .completed)
+		app.navigationBars.buttons["BackButton"].tap()
+		XCTAssertTrue(row.waitForExistence(timeout: 5))
+	}
+
 	func testIdentityPackagePDFAndZIPRequireRenderedArtifactConfirmation() {
 		let id = launch(fixture: "identity")
 		app.buttons["办事材料包"].tap()
@@ -815,7 +895,9 @@ final class scannerUITests: XCTestCase {
 		row.tap()
 		let detail = app.scrollViews["packages.detail"]
 		XCTAssertTrue(detail.waitForExistence(timeout: 5))
-		replaceText(in: app.textFields["packages.item.new.title"], with: "Identity document")
+		let title = app.textFields["packages.item.new.title"]
+		replaceText(in: title, with: "Identity document")
+		title.typeText("\n")
 		app.buttons["packages.item.add"].tap()
 		let source = app.buttons["packages.item.0.chooseSource"]
 		for _ in 0..<6 where !source.isHittable { swipeUpInExposedScrollArea(detail) }
@@ -825,9 +907,12 @@ final class scannerUITests: XCTestCase {
 		XCTAssertTrue(select.waitForExistence(timeout: 5))
 		select.tap()
 		let purpose = app.textFields["packages.purpose"]
-		for _ in 0..<6 where !purpose.isHittable { swipeUpInExposedScrollArea(detail) }
+		XCTAssertTrue(detail.waitForExistence(timeout: 5))
+		detail.swipeDown()
+		for _ in 0..<6 where !purpose.isHittable { detail.swipeUp() }
 		XCTAssertTrue(purpose.isHittable)
-		replaceText(in: purpose, with: "Synthetic acceptance only")
+		replaceTextAtFieldEnd(in: purpose, with: "Synthetic acceptance only")
+		purpose.typeText("\n")
 		dismissKeyboardIfPossible()
 		app.buttons["packages.purpose.confirm"].tap()
 		for format in ["pdf", "zip"] {
@@ -1042,6 +1127,34 @@ final class scannerUITests: XCTestCase {
 		XCTAssertEqual(app.staticTexts["scan.pageCount"].label, "1 页", "Deleting checklist rows and the package must never delete its source scan.")
 	}
 
+	func testPackageTemplateIncludesUnsavedItemTitle() {
+		let id = launch(fixture: "packages")
+		app.buttons["办事材料包"].tap()
+		let source = app.buttons["packages.open.\(id.uuidString.lowercased())"]
+		XCTAssertTrue(source.waitForExistence(timeout: 5))
+		source.tap()
+		let template = app.textFields["packages.template.name"]
+		XCTAssertTrue(template.waitForExistence(timeout: 5))
+		replaceText(in: template, with: "QA Saved")
+		let item = app.textFields["packages.item.0.title"]
+		item.tap()
+		item.typeText("XYZ")
+		let draft = item.value as? String
+		XCTAssertTrue(draft?.contains("XYZ") == true)
+		app.buttons["packages.template.save"].tap()
+		app.navigationBars.buttons["BackButton"].tap()
+		replaceText(in: app.textFields["packages.name"], with: "Fresh package")
+		app.buttons["packages.create"].tap()
+		let saved = app.buttons["packages.template.saved.QA Saved"]
+		XCTAssertTrue(saved.waitForExistence(timeout: 5))
+		saved.tap()
+		let row = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Fresh package")).firstMatch
+		XCTAssertTrue(row.waitForExistence(timeout: 5))
+		row.tap()
+		XCTAssertTrue(item.waitForExistence(timeout: 5))
+		XCTAssertEqual(item.value as? String, draft)
+	}
+
 	func testSavedPackageTemplateSurvivesAppRestartAndCreatesFreshChecklist() {
 		_ = launch(fixture: "packages")
 		app.buttons["办事材料包"].tap()
@@ -1244,6 +1357,34 @@ final class scannerUITests: XCTestCase {
 		XCTAssertTrue(ledgerBack.waitForExistence(timeout: 5))
 		ledgerBack.tap()
 		XCTAssertTrue(app.buttons["library.receipts"].waitForExistence(timeout: 5), "Back must return to the same library home.")
+	}
+
+	func testReceiptEditPreservesExportExclusion() {
+		let id = launch(fixture: "receipts").uuidString.lowercased()
+		app.buttons["library.receipts"].tap()
+		let edit = app.buttons["receipts.edit.\(id)"].firstMatch
+		XCTAssertTrue(edit.waitForExistence(timeout: 8))
+		edit.tap()
+		let confirm = app.buttons["receipts.confirm.\(id)"]
+		XCTAssertTrue(confirm.waitForExistence(timeout: 5))
+		confirm.tap()
+		let exclude = app.buttons["从导出清单排除"].firstMatch
+		XCTAssertTrue(exclude.waitForExistence(timeout: 5))
+		exclude.tap()
+		let include = app.buttons["加入导出清单"].firstMatch
+		XCTAssertTrue(include.waitForExistence(timeout: 5))
+		let export = app.buttons["receipts.export"]
+		XCTAssertFalse(export.isEnabled)
+		edit.tap()
+		XCTAssertTrue(confirm.waitForExistence(timeout: 5))
+		replaceTextAtFieldEnd(in: app.textFields["receipts.editor.merchant"], with: "Updated merchant")
+		confirm.tap()
+		XCTAssertTrue(edit.waitForExistence(timeout: 5))
+		XCTAssertEqual(app.staticTexts["receipts.row.merchant.\(id)"].label, "Updated merchant")
+		XCTAssertTrue(include.waitForExistence(timeout: 5))
+		XCTAssertFalse(export.isEnabled)
+		include.tap()
+		XCTAssertTrue(export.isEnabled)
 	}
 
 	func testTaskRecoveryFixtureShowsUnavailableAndResumableChoices() {
@@ -1575,6 +1716,7 @@ final class scannerUITests: XCTestCase {
 		app.buttons["library.bulk.apply"].tap()
 		XCTAssertTrue(begin.waitForExistence(timeout: 8), "Successful archive must leave selection mode.")
 		let tools = app.buttons["library.tools.open"]
+		for _ in 0..<4 where !tools.isHittable { app.swipeDown() }
 		XCTAssertTrue(tools.isHittable)
 		tools.tap()
 		let folderFilter = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "library.folder.filter.")).firstMatch
@@ -1709,7 +1851,10 @@ final class scannerUITests: XCTestCase {
 		let targetScroll = app.scrollViews.containing(.textField, identifier: "export.target.customMB").firstMatch
 		XCTAssertTrue(targetScroll.exists)
 		let applyFrameBeforeScroll = applyTarget.frame
-		for _ in 0..<4 where !applyTarget.isHittable { targetScroll.swipeUp() }
+		for _ in 0..<4 where !applyTarget.isHittable {
+			if applyTarget.frame.minY < targetScroll.frame.minY + 64 { swipeDownInExposedScrollArea(targetScroll) }
+			else { swipeUpInExposedScrollArea(targetScroll) }
+		}
 		let applyViewportEvidence = XCTAttachment(string: "targetScrollFrame=\(targetScroll.frame)\napplyFrameBefore=\(applyFrameBeforeScroll)\napplyFrameAfter=\(applyTarget.frame)\nkeyboardFrame=\(app.keyboards.firstMatch.frame)\nhittable=\(applyTarget.isHittable)")
 		applyViewportEvidence.name = "Task12 Applied Custom Target Visible Above Keyboard"
 		add(applyViewportEvidence)
@@ -1720,9 +1865,11 @@ final class scannerUITests: XCTestCase {
 		}
 		applyTarget.tap()
 		XCTAssertTrue(actualSize.waitForExistence(timeout: 30), "Applying a positive custom target must regenerate a real preview.")
-		for _ in 0..<10 where !app.textFields["export.preset.name"].isHittable { app.scrollViews.firstMatch.swipeDown() }
+		for _ in 0..<10 where !presetName.isHittable { presetScroll.swipeDown() }
 		XCTAssertTrue(presetName.isHittable)
-		replaceText(in: presetName, with: "task12preset")
+		presetScroll.swipeDown()
+		XCTAssertGreaterThan(presetName.frame.minY, scrollFrame.minY + 54)
+		replaceTextAtFieldEnd(in: presetName, with: "task12preset")
 		app.buttons["export.preset.save"].tap()
 		XCTAssertTrue(app.buttons["export.preset.use.task12preset"].exists, "A named preset must be saved in the isolated run settings.")
 		app.buttons["export.close"].tap()
@@ -1774,6 +1921,7 @@ final class scannerUITests: XCTestCase {
 		let savedCount = Int(savedTextCount ?? "")
 		XCTAssertGreaterThanOrEqual(savedCount ?? 0, 1, "At least one committed page must remain after cancellation.")
 		XCTAssertLessThan(savedCount ?? 30, 30, "Cancellation must interrupt before all 30 imported PDF pages are committed.")
+		XCTAssertEqual(savedCount, 1, "The fixture must hold the import immediately after its first durable page commit.")
 		let checkpointAttachment = XCTAttachment(string: "Committed PDF pages retained at pause: \(savedCount ?? -1) / 30")
 		checkpointAttachment.name = "Task12 Paused Import Committed Page Count"
 		checkpointAttachment.lifetime = .keepAlways
@@ -1789,6 +1937,7 @@ final class scannerUITests: XCTestCase {
 		XCTAssertTrue(relaunchedResume.waitForExistence(timeout: 15), "The same run must restore the paused import.")
 		XCTAssertEqual(app.staticTexts["library.task.status"].label, savedText, "Restart must preserve the durable imported-page count.")
 		relaunchedResume.tap()
+		XCTAssertTrue(app.buttons["pages.edit"].waitForExistence(timeout: 120), "The resumed task must open the destination detail before checking its final page count.")
 		let finalCount = app.staticTexts["scan.pageCount"]
 		XCTAssertTrue(finalCount.waitForExistence(timeout: 120), "The resumed task must finish and open the destination scan.")
 		XCTAssertEqual(finalCount.label, "31 页", "The original page plus 30 imported PDF pages must exist exactly once.")
@@ -1796,6 +1945,8 @@ final class scannerUITests: XCTestCase {
 		app.terminate()
 		app.launch()
 		let finalRow = app.buttons["library.scan.\(id.uuidString.lowercased())"]
+		XCTAssertTrue(app.textFields["library.search"].waitForExistence(timeout: 10))
+		for _ in 0..<6 where !finalRow.isHittable { app.scrollViews.firstMatch.swipeUp() }
 		XCTAssertTrue(finalRow.waitForExistence(timeout: 15))
 		XCTAssertTrue(finalRow.label.contains("31 页"), "A same-run restart must not duplicate any of the 30 committed PDF pages.")
 	}

@@ -87,12 +87,11 @@ extension Scan {
 	
 	func searchHit(for query: String) -> String? {
 		let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
-		guard !needle.isEmpty else { return nil }
+		guard !needle.isEmpty, !locked else { return nil }
 		if title?.localizedCaseInsensitiveContains(needle) == true {
 			return L10n.t("标题匹配", "Title match")
 		}
 		// 加锁后不能把识别文字当搜索入口，否则等于没锁。
-		guard !locked else { return nil }
 		for (index, capture) in capturesArray.enumerated() {
 			for item in capture.currentOCRItems {
 				if let text = item.effectiveText, text.localizedCaseInsensitiveContains(needle) {
@@ -166,30 +165,10 @@ extension Scan {
 	}
 	
 	public func containsText(_ text: String, testTitleOnly: Bool = false) -> Bool {
-
-		if text == "" {
-			return true
-		}
-		
-		if let title = title {
-			if title.localizedCaseInsensitiveContains(text) {
-				return true
-			}
-		}
-
-		if locked {
-			return false
-		}
-
-		if !testTitleOnly {
-			for capture in capturesArray {
-				if capture.containsText(text) {
-					return true
-				}
-			}
-		}
-		return false
-		
+		if text.isEmpty { return true }
+		guard !locked else { return false }
+		if title?.localizedCaseInsensitiveContains(text) == true { return true }
+		return !testTitleOnly && capturesArray.contains { $0.containsText(text) }
 	}
 	
 	public func pdfDocument(addWatermark: Bool = false) -> PDFDocument {
@@ -213,22 +192,16 @@ extension Scan {
 		var pages: [(image: UIImage, lines: [ScanRecognizedItem], textBounds: CGRect)] = []
 		for capture in captures {
 			guard let source = capture.image else { return nil }
-			let items = capture.currentOCRItems
-			let redactions = redactDigits ? ScanImageFX.redactionRects(for: items) : []
 			// 同时剔除遮挡区内重复、拆分的 OCR 框，不能只移除命中长号码的那一条。
-			let searchableItems = items.filter { item in
-				let bounds = item.displayBounds
-				return !redactions.contains { $0.intersects(bounds) }
-			}
-			let prepared = ScanImageFX.apply(
+			guard let (searchableItems, redactions) = capture.exportContent(redactDigits: redactDigits) else { return nil }
+			guard let prepared = ScanImageFX.applyExport(
 				source,
 				filter: options.filter,
 				maxWidth: options.quality.maxWidth,
 				quality: options.quality.jpegQuality,
-				watermark: options.watermark ?? watermarkText,
-				redactDigits: redactDigits,
-				boxes: items
-			)
+				watermark: options.watermark ?? resolvedWatermark,
+				redactionRects: redactions
+			) else { return nil }
 			if options.paper == .a4 {
 				pages.append((prepared.fittedOnA4(), searchableItems, ScanA4.contentRect(for: prepared.size)))
 			} else {
@@ -321,16 +294,7 @@ extension Scan {
 		do {
 			try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
 			for (index, capture) in capturesArray.enumerated() {
-				guard let source = capture.image else { throw CocoaError(.fileReadCorruptFile) }
-				let prepared = ScanImageFX.apply(
-					source,
-					filter: options.filter,
-					maxWidth: options.quality.maxWidth,
-					quality: options.quality.jpegQuality,
-					watermark: options.watermark ?? watermarkText,
-					redactDigits: options.redactDigits || scanCategory == .identity,
-					boxes: capture.currentOCRItems
-				)
+				guard let prepared = exportImage(capture, options: options) else { throw CocoaError(.fileReadCorruptFile) }
 				let name = "\((title ?? "scan").sanitized().whitespaceCondensed())-\(index + 1).jpg"
 				let url = folder.appendingPathComponent(name)
 				guard let data = prepared.jpegData(compressionQuality: options.quality.jpegQuality) else {
@@ -359,28 +323,36 @@ extension Scan {
 	}
 	
 	func exportImages(options: ScanExportOptions) -> [UIImage] {
-		capturesArray.compactMap { capture in
-			guard let source = capture.image else { return nil }
-			return ScanImageFX.apply(
-				source,
-				filter: options.filter,
-				maxWidth: options.quality.maxWidth,
-				quality: options.quality.jpegQuality,
-				watermark: options.watermark ?? watermarkText,
-				redactDigits: options.redactDigits || scanCategory == .identity,
-				boxes: capture.currentOCRItems
-			)
+		var images: [UIImage] = []
+		for capture in capturesArray {
+			guard let image = exportImage(capture, options: options) else { return [] }
+			images.append(image)
 		}
+		return images
+	}
+
+	private func exportImage(_ capture: ScanCapture, options: ScanExportOptions) -> UIImage? {
+		let redactDigits = options.redactDigits || scanCategory == .identity
+		guard !redactDigits || capture.ocrRevision == capture.imageRevision, let source = capture.image else { return nil }
+		return ScanImageFX.apply(
+			source,
+			filter: options.filter,
+			maxWidth: options.quality.maxWidth,
+			quality: options.quality.jpegQuality,
+			watermark: options.watermark ?? resolvedWatermark,
+			redactDigits: redactDigits,
+			boxes: capture.currentOCRItems
+		)
 	}
 	
 	/// 证件类导出时能不能真的遮住号码。识别没跑完或没识别到号码时，界面要如实告诉用户。
 	var canRedactSensitiveNumbers: Bool {
-		capturesArray.contains { capture in
-			capture.currentOCRItems.contains { item in
-				let texts = [item.transcript, item.correctedText].compactMap { $0 }
-				return texts.contains(where: ScanImageFX.looksLikeSensitiveNumber) && item.boxWidth > 0
-			}
+		var found = false
+		for capture in capturesArray {
+			guard let rects = ScanImageFX.redactionRects(for: capture.currentOCRItems) else { return false }
+			if !rects.isEmpty { found = true }
 		}
+		return found
 	}
 	
 	func firstPageImage() -> UIImage? {
@@ -407,10 +379,12 @@ extension Scan {
 		
 		// Add all pages to the document
 		for capture in capturesArray {
-			for item in capture.currentOCRItems {
-				str += (item.effectiveText ?? "") + "\n"
+			guard let items = capture.exportContent(redactDigits: scanCategory == .identity)?.items else { return nil }
+			for item in items {
+				if let text = item.effectiveText { str += text + "\n" }
 			}
 		}
+		guard !str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
 
 		// Save file
 		let filename = ((title ?? L10n.t("文档", "Document")) + ".txt").sanitized().whitespaceCondensed()
@@ -495,6 +469,7 @@ extension ScanCapture {
 		if text == "" {
 			return true
 		}
+		guard parent?.locked != true else { return false }
 		for item in currentOCRItems {
 			if let transcript = item.effectiveText {
 				if transcript.localizedCaseInsensitiveContains(text) {
@@ -506,6 +481,7 @@ extension ScanCapture {
 	}
 	
 	public var titleSuggestion: String {
+		guard parent?.locked != true, parent?.scanCategory != .identity else { return L10n.t("扫描文本", "Scanned text") }
 		var title = parent?.title ?? L10n.t("扫描文本", "Scanned text")
 		if let firstItem = currentOCRItems.first {
 			title = firstItem.effectiveText?.sanitized().whitespaceCondensed() ?? title
@@ -517,11 +493,13 @@ extension ScanCapture {
 		var str = ""
 		
 		// Add all page text
-		for item in currentOCRItems {
+		guard let items = exportContent(redactDigits: parent?.scanCategory == .identity)?.items else { return nil }
+		for item in items {
 			if let text = item.effectiveText {
 				str = str + text + "\n"
 			}
 		}
+		guard !str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
 
 		// Save file
 		let filename = (titleSuggestion + ".txt").sanitized().whitespaceCondensed()
@@ -545,14 +523,16 @@ extension ScanCapture {
 extension ScanRecognizedItem {
 	
 	public var titleSuggestion: String {
+		guard parent?.parent?.locked != true, parent?.parent?.scanCategory != .identity else { return L10n.t("扫描文本", "Scanned text") }
 		var title = parent?.titleSuggestion ?? L10n.t("扫描文本", "Scanned text")
-		title = transcript?.sanitized().whitespaceCondensed() ?? title
+		title = effectiveText?.sanitized().whitespaceCondensed() ?? title
 		return title
 	}
 	
 	public var textUrl: URL? {
 
-		guard let str = transcript else { return nil }
+		guard let str = effectiveText, !str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+		      let parent, parent.exportContent(redactDigits: parent.parent?.scanCategory == .identity)?.items.contains(self) == true else { return nil }
 
 		// Save file
 		let filename = titleSuggestion + ".txt"
@@ -649,9 +629,24 @@ extension ScanCapture {
 		guard ocrRevision == imageRevision else { return [] }
 		return recognizedItemsArray
 	}
+
+	fileprivate func exportContent(redactDigits: Bool) -> (items: [ScanRecognizedItem], redactions: [CGRect])? {
+		let items = currentOCRItems
+		guard redactDigits else { return (items, []) }
+		guard ocrRevision == imageRevision, let rects = ScanImageFX.redactionRects(for: items) else { return nil }
+		let visible = items.filter { item in
+			let bounds = item.displayBounds
+			return !rects.contains { $0.intersects(bounds) }
+		}
+		return (visible, rects)
+	}
 }
 
 extension ScanRecognizedItem {
+	var requiresNumberMask: Bool {
+		ScanImageFX.looksLikeSensitiveNumber(transcript ?? "") || ScanImageFX.looksLikeSensitiveNumber(correctedText ?? "")
+	}
+
 	var effectiveText: String? {
 		guard !isSuppressed else { return nil }
 		return correctedText ?? transcript

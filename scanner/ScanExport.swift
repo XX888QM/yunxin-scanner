@@ -104,7 +104,7 @@ struct ScanExportBatchState {
 	}
 }
 
-struct ScanExportPreset: Codable, Identifiable {
+struct ScanExportPreset: Codable, Identifiable, Equatable {
 	var id = UUID()
 	var name: String
 	var kind: ScanExportKind
@@ -126,6 +126,13 @@ struct ScanRedactionPlan: Codable, Equatable {
 	var pageID: UUID
 	var manualRects: [CGRect]
 	var excludedAutomaticItemIDs: Set<UUID>
+
+	static func uniqueItemIDs(_ ids: [UUID]) -> Set<UUID> {
+		var seen = Set<UUID>()
+		var duplicates = Set<UUID>()
+		for id in ids where !seen.insert(id).inserted { duplicates.insert(id) }
+		return seen.subtracting(duplicates)
+	}
 }
 
 struct ScanExportRequest {
@@ -138,6 +145,15 @@ struct ScanExportRequest {
 	var manualReviewRevisions: [UUID: Int64] = [:]
 	var identityLayout: ScanIdentityLayout? = nil
 	var additionalQuarterTurns: [UUID: Int16] = [:]
+
+	static func validatedReferences(for scan: Scan, selection: [ScanPageReference]? = nil) throws -> [ScanPageReference] {
+		guard let active = try? ScanPageIdentityValidation.activeReferences(for: scan), !active.isEmpty else { throw ScanExportError.invalidPageIdentity }
+		if let selection {
+			let requested = Set(selection)
+			guard !requested.isEmpty, requested.count == selection.count, requested.isSubset(of: Set(active)) else { throw ScanExportError.invalidPageIdentity }
+		}
+		return active
+	}
 
 	static func byteTarget(megabytes: Double?) throws -> Int64? {
 		guard let megabytes else { return nil }
@@ -169,6 +185,7 @@ struct ScanExportArtifact {
 
 enum ScanExportError: Error {
 	case invalidRequest, stale, unavailablePage, corruptPage, ocrReviewRequired, cancelled, artifactReleased
+	case invalidPageIdentity, noExportableText, watermarkTooLong
 	case pageFailed(reference: ScanPageReference, reason: ScanExportFailureReason)
 
 	var pageReference: ScanPageReference? {
@@ -183,20 +200,23 @@ enum ScanExportError: Error {
 	var isContentFailure: Bool {
 		switch self {
 		case .corruptPage: return true
-		case .pageFailed(_, let reason): return reason == .corruptImage || reason == .renderFailed || reason == .pdfDecodeFailed
+		case .pageFailed(_, let reason): return reason == .corruptImage || reason == .invalidMask || reason == .renderFailed || reason == .pdfDecodeFailed
 		default: return false
 		}
 	}
 }
 
 enum ScanExportFailureReason: Equatable, Sendable {
-	case unavailablePage, accessRevoked, staleRevision, corruptImage, ocrReviewRequired, renderFailed, pdfDecodeFailed
+	case unavailablePage, accessRevoked, staleRevision, corruptImage, invalidMask, ocrReviewRequired, renderFailed, pdfDecodeFailed
 }
 
 extension ScanExportError: LocalizedError {
 	var errorDescription: String? {
 		switch self {
 		case .invalidRequest: return L10n.t("导出设置无效，请调整后重试。", "The export settings are not valid. Adjust them and try again.")
+		case .invalidPageIdentity: return L10n.t("页面缺失或标识重复，请返回扫描件检查页面后重试。", "A page is missing or has a duplicate ID. Check the pages in the scan and try again.")
+		case .noExportableText: return L10n.t("所选页面没有可导出的文字，请检查文字识别和遮挡，或改用 PDF 或图片。", "There’s no text to export from the selected pages. Check recognition and masks, or choose PDF or images.")
+		case .watermarkTooLong: return L10n.t("水印无法完整显示，请缩短用途或水印文字后重试。", "The watermark won’t fit. Shorten the purpose or watermark text and try again.")
 		case .stale: return L10n.t("内容已变化，请重新生成。", "The content changed. Prepare the export again.")
 		case .unavailablePage: return L10n.t("扫描页已不存在或无法访问。", "A page no longer exists or cannot be opened.")
 		case .corruptPage: return L10n.t("页面图片已损坏，无法导出。", "A page image is damaged and cannot be exported.")
@@ -209,6 +229,7 @@ extension ScanExportError: LocalizedError {
 			case .accessRevoked: return L10n.t("访问授权已失效，请重新验证。", "Access expired. Authenticate again.")
 			case .staleRevision: return L10n.t("页面内容已变化，请重新生成。", "The page changed. Prepare the export again.")
 			case .corruptImage: return L10n.t("页面图片已损坏，无法导出。", "The page image is damaged and cannot be exported.")
+			case .invalidMask: return L10n.t("无法定位号码遮挡区域，请核对这一页的识别结果或重新识别。", "The number mask could not be positioned. Check the recognized text on this page or run recognition again.")
 			case .ocrReviewRequired: return L10n.t("需要先核对这一页，才能导出。", "Review this page before exporting.")
 			case .renderFailed: return L10n.t("页面处理失败，请重试。", "The page could not be processed. Try again.")
 			case .pdfDecodeFailed: return L10n.t("页面无法写入 PDF，请重试。", "The page could not be added to the PDF. Try again.")
@@ -221,12 +242,31 @@ extension ScanExportError: LocalizedError {
 final class ScanExportService {
 	private let access: ScanAccessSession
 	private struct SafePage { let imageURL: URL; let rows: [ScanOCRValue] }
+	private struct SourceSnapshot: Equatable {
+		struct Document: Equatable {
+			let objectID: NSManagedObjectID
+			let locked: Bool
+			let category: String?
+			let watermark: String?
+		}
+		struct Page: Equatable {
+			let objectID: NSManagedObjectID
+			let content: Int32
+			let image: Int32
+			let ocr: Int32
+			let rotation: Int16
+			let order: Int32
+		}
+		var documents: [UUID: Document] = [:]
+		var pages: [ScanPageReference: Page] = [:]
+	}
 	private struct ActiveExport {
 		let directory: URL
 		let artifact: ScanExportArtifact
 		let safePages: [SafePage]?
-		let sourceLocked: Bool
-		let sourceScanIDs: [UUID]
+		let sources: SourceSnapshot
+		var sourceLocked: Bool { sources.documents.values.contains(where: \.locked) }
+		var sourceScanIDs: [UUID] { Array(sources.documents.keys) }
 		let metadataValidator: (@MainActor () throws -> Void)?
 		let dependencies: [UUID]
 	}
@@ -238,6 +278,49 @@ final class ScanExportService {
 	#endif
 
 	init(access: ScanAccessSession = .shared) { self.access = access }
+
+	static func verificationContext(for context: NSManagedObjectContext) throws -> NSManagedObjectContext {
+		guard let coordinator = context.persistentStoreCoordinator else { throw ScanExportError.stale }
+		let verification = NSManagedObjectContext(concurrencyType: .mainQueueConcurrencyType)
+		verification.persistentStoreCoordinator = coordinator
+		verification.stalenessInterval = 0
+		return verification
+	}
+
+	private static func sourceSnapshot(scanIDs: [UUID], references: [ScanPageReference], in context: NSManagedObjectContext) throws -> SourceSnapshot {
+		var snapshot = SourceSnapshot()
+		let documents = Scan.fetchRequest()
+		documents.predicate = NSPredicate(format: "id IN %@", scanIDs as NSArray)
+		let scans = try context.fetch(documents)
+		guard scans.count == scanIDs.count else { throw ScanExportError.stale }
+		for scan in scans {
+			guard !scan.isDeleted, scan.deletedAt == nil, !scan.objectID.isTemporaryID,
+			      let id = scan.id, snapshot.documents[id] == nil else { throw ScanExportError.stale }
+			snapshot.documents[id] = .init(objectID: scan.objectID, locked: scan.locked, category: scan.categoryRaw, watermark: scan.watermarkText)
+		}
+		guard !references.isEmpty else { return snapshot }
+		let selected = Set(references)
+		let pages = ScanCapture.fetchRequest()
+		pages.predicate = NSPredicate(format: "deletedAt == nil AND parent IN %@ AND id IN %@", scans as NSArray, selected.map(\.pageID) as NSArray)
+		pages.propertiesToFetch = ["id", "parent", "deletedAt", "contentRevision", "imageRevision", "ocrRevision", "rotationQuarterTurns", "order"]
+		for page in try context.fetch(pages) {
+			guard !page.isDeleted, page.deletedAt == nil, !page.objectID.isTemporaryID, let pageID = page.id,
+			      let scanID = page.parent?.id, page.parent?.objectID == snapshot.documents[scanID]?.objectID else { throw ScanExportError.stale }
+			let reference = ScanPageReference(scanID: scanID, pageID: pageID)
+			guard selected.contains(reference) else { continue }
+			guard snapshot.pages[reference] == nil else { throw ScanExportError.stale }
+			snapshot.pages[reference] = .init(objectID: page.objectID, content: page.contentRevision, image: page.imageRevision, ocr: page.ocrRevision, rotation: page.rotationQuarterTurns, order: page.order)
+		}
+		guard snapshot.pages.count == selected.count else { throw ScanExportError.stale }
+		return snapshot
+	}
+
+	private static func verifySources(_ expected: SourceSnapshot, in context: NSManagedObjectContext) throws {
+		let scanIDs = Array(expected.documents.keys)
+		let references = Array(expected.pages.keys)
+		guard try sourceSnapshot(scanIDs: scanIDs, references: references, in: context) == expected,
+		      try sourceSnapshot(scanIDs: scanIDs, references: references, in: verificationContext(for: context)) == expected else { throw ScanExportError.stale }
+	}
 
 	func saveIdentityCopy(from artifact: ScanExportArtifact, title: String, grant: ScanAccessGrant, context: NSManagedObjectContext) throws -> Scan {
 		try validate(artifact, grant: grant, context: context)
@@ -300,13 +383,14 @@ final class ScanExportService {
 	}
 
 	func prepare(_ request: ScanExportRequest, grant: ScanAccessGrant, context: NSManagedObjectContext, validateMetadata: (@MainActor () throws -> Void)? = nil, progress: @escaping (Int, Int) -> Void) async throws -> ScanExportArtifact {
+		let pageIDs = Set(request.pages.map(\.pageID))
 		guard !request.pages.isEmpty, request.pages.count <= Int(Int32.max),
-			Set(request.pages.map(\.pageID)).count == request.pages.count,
+			pageIDs.count == request.pages.count,
 			Set(request.redactions.map(\.pageID)).count == request.redactions.count,
-			Set(request.redactions.map(\.pageID)).isSubset(of: Set(request.pages.map(\.pageID))),
+			Set(request.redactions.map(\.pageID)).isSubset(of: pageIDs),
 			request.targetBytes.map({ $0 > 0 }) ?? true,
 			request.redactions.allSatisfy({ $0.manualRects.allSatisfy(request.identityLayout == nil ? Self.validRect : Self.validInputRect) }),
-			request.additionalQuarterTurns.allSatisfy({ Set(request.pages.map(\.pageID)).contains($0.key) && (0...3).contains($0.value) }) else { throw ScanExportError.invalidRequest }
+			request.additionalQuarterTurns.allSatisfy({ pageIDs.contains($0.key) && (0...3).contains($0.value) }) else { throw ScanExportError.invalidRequest }
 		try validateMetadata?()
 		if let layout = request.identityLayout {
 			guard Set(request.pages.map(\.scanID)).count == 1,
@@ -314,7 +398,8 @@ final class ScanExportService {
 			      request.pages.allSatisfy({ request.manualReviewRevisions[$0.pageID] != nil }),
 			      !(request.options.watermark ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw ScanExportError.invalidRequest }
 		}
-		for ref in request.pages { _ = try Self.validatePage(ref, revision: nil, grant: grant, context: context, access: access) }
+		try validatePages(request.pages, revisions: nil, grant: grant, context: context)
+		let sources = try Self.sourceSnapshot(scanIDs: Array(Set(request.pages.map(\.scanID))), references: request.pages, in: context)
 		let taskID = UUID()
 		let root = ScanExportTemporaryStorage.root
 		try ScanExportTemporaryStorage.prepare(root: root)
@@ -326,9 +411,10 @@ final class ScanExportService {
 		var totalBytes: Int64 = 0
 		let quality = request.options.quality
 		var textPages: [String] = []
+		let names = Self.outputNames(request: request, count: request.identityLayout == .frontBack ? 1 : request.pages.count)
+		let plans = Dictionary(uniqueKeysWithValues: request.redactions.map { ($0.pageID, $0) })
 		var renderedPages: [(ScanPageReference, URL, [ScanOCRValue])] = []
 		var identityPages: [(ScanPageReference, URL, [ScanOCRValue])] = []
-		let identitySourceLocked = (try? request.pages.first.map { try Self.fetchPage($0, in: context).scan.locked }) ?? false
 		do {
 			for (index, ref) in request.pages.enumerated() {
 				try Task.checkCancellation()
@@ -336,35 +422,36 @@ final class ScanExportService {
 				guard let imageData = page.capture.imageData else { throw ScanExportError.pageFailed(reference: ref, reason: .corruptImage) }
 				let revision = Int64(page.capture.contentRevision)
 				revisions[ref.pageID] = revision
-				let freshOCR = page.capture.ocrRevision == page.capture.imageRevision
 				let needsPrivacyReview = request.identityLayout != nil || request.options.redactDigits || page.scan.scanCategory == .identity
 				if needsPrivacyReview, request.manualReviewRevisions[ref.pageID] != revision {
 					throw ScanExportError.pageFailed(reference: ref, reason: .ocrReviewRequired)
 				}
-				let items = freshOCR ? page.capture.currentOCRItems : []
-				let plan = request.redactions.first { $0.pageID == ref.pageID }
-				let rows = items.map { item in
-					ScanOCRValue(id: item.id ?? UUID(), order: item.order, text: item.effectiveText ?? "", originalText: item.transcript ?? "", box: CGRect(x: item.boxX, y: item.boxY, width: item.boxWidth, height: item.boxHeight))
+				let plan = plans[ref.pageID]
+				let items = page.capture.currentOCRItems
+				let excluded = plan?.excludedAutomaticItemIDs ?? []
+				guard excluded.isEmpty || (needsPrivacyReview && excluded.isSubset(of: ScanRedactionPlan.uniqueItemIDs(items.compactMap(\.id)))) else {
+					throw ScanExportError.invalidRequest
 				}
+				let turns = Self.totalTurns(page.capture.rotationQuarterTurns, request.additionalQuarterTurns[ref.pageID] ?? 0)
+				var rows: [ScanOCRValue] = []
 				var automaticRects: [CGRect] = []
-				if needsPrivacyReview {
-					for row in rows where plan?.excludedAutomaticItemIDs.contains(row.id) != true && (ScanImageFX.looksLikeSensitiveNumber(row.text) || ScanImageFX.looksLikeSensitiveNumber(row.originalText)) {
-						guard Self.clippedRect(row.box) != nil else { throw ScanExportError.pageFailed(reference: ref, reason: .corruptImage) }
-						let turns = Self.totalTurns(page.capture.rotationQuarterTurns, request.additionalQuarterTurns[ref.pageID] ?? 0)
-						automaticRects.append(ScanPageGeometry.rotated(Self.expanded(row.box), clockwiseQuarterTurns: turns))
+				for item in items {
+					let box = CGRect(x: item.boxX, y: item.boxY, width: item.boxWidth, height: item.boxHeight)
+					if needsPrivacyReview && item.requiresNumberMask {
+						if let id = item.id, excluded.contains(id) { continue }
+						guard let padded = ScanImageFX.numberMaskRect(for: box) else { throw ScanExportError.pageFailed(reference: ref, reason: .invalidMask) }
+						automaticRects.append(ScanPageGeometry.rotated(padded, clockwiseQuarterTurns: turns))
+						continue
 					}
+					guard let text = item.effectiveText, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+					rows.append(ScanOCRValue(id: item.id ?? UUID(), order: item.order, text: text, box: ScanPageGeometry.rotated(box, clockwiseQuarterTurns: turns)))
 				}
 				let manualRects = try (plan?.manualRects ?? []).map { rect -> CGRect in
 					guard let clipped = Self.clippedRect(rect) else { throw ScanExportError.invalidRequest }
-					return ScanPageGeometry.rotated(clipped, clockwiseQuarterTurns: Self.totalTurns(page.capture.rotationQuarterTurns, request.additionalQuarterTurns[ref.pageID] ?? 0))
+					return ScanPageGeometry.rotated(clipped, clockwiseQuarterTurns: turns)
 				}
 				let rects = automaticRects + manualRects
-				let turns = Self.totalTurns(page.capture.rotationQuarterTurns, request.additionalQuarterTurns[ref.pageID] ?? 0)
-				let searchableRows = rows.map { row in
-					ScanOCRValue(id: row.id, order: row.order, text: row.text, originalText: row.originalText, box: ScanPageGeometry.rotated(row.box, clockwiseQuarterTurns: turns))
-				}.filter { row in
-					!row.text.isEmpty && !(needsPrivacyReview && (ScanImageFX.looksLikeSensitiveNumber(row.text) || ScanImageFX.looksLikeSensitiveNumber(row.originalText))) && !rects.contains(where: { $0.intersects(row.box) })
-				}
+				let searchableRows = rows.filter { row in !rects.contains(where: { $0.intersects(row.box) }) }
 				let filter = request.options.filter
 				let watermark = request.identityLayout == .frontBack ? nil : (request.options.watermark ?? page.scan.watermarkText)
 				let renderedData: Data
@@ -372,6 +459,7 @@ final class ScanExportService {
 					renderedData = try await Self.render(imageData: imageData, rotationQuarterTurns: turns, filter: filter, quality: quality, watermark: watermark, rects: rects, kind: request.identityLayout == nil ? request.kind : .jpeg, rows: searchableRows)
 				} catch let error as ScanExportError {
 					if error.isCancellation { throw error }
+					if case .watermarkTooLong = error { throw error }
 					if case .corruptPage = error { throw ScanExportError.pageFailed(reference: ref, reason: .corruptImage) }
 					throw ScanExportError.pageFailed(reference: ref, reason: .renderFailed)
 				} catch {
@@ -393,7 +481,7 @@ final class ScanExportService {
 				} else if request.kind == .text {
 					textPages.append(String(decoding: data, as: UTF8.self))
 				} else {
-					let url = directory.appendingPathComponent(Self.outputNames(request: request, count: request.pages.count)[index])
+					let url = directory.appendingPathComponent(names[index])
 					try data.write(to: url, options: .atomic)
 					published.append(url)
 					let (updatedBytes, overflow) = totalBytes.addingReportingOverflow(Int64(data.count))
@@ -415,16 +503,17 @@ final class ScanExportService {
 				try validateMetadata?()
 				if request.kind == .jpeg {
 					for (index, page) in identityPages.enumerated() {
-						let url = directory.appendingPathComponent(Self.outputNames(request: request, count: identityPages.count)[index])
+						let url = directory.appendingPathComponent(names[index])
 						try FileManager.default.copyItem(at: page.1, to: url); published.append(url)
 						totalBytes += Int64((try Data(contentsOf: url)).count)
 					}
 				} else if request.kind == .text {
+					guard identityPages.contains(where: { !$0.2.isEmpty }) else { throw ScanExportError.noExportableText }
 					let purpose = (request.options.watermark ?? "").split(whereSeparator: \.isWhitespace).joined(separator: " ")
 					let heading = L10n.t("用途标记（文本用途，不是视觉水印）：\(purpose)", "Purpose marker (text only, not a visual watermark): \(purpose)")
 					let text = ([heading] + identityPages.flatMap { $0.2 }.map(\.text)).joined(separator: "\n")
 					let data = text.data(using: .utf8) ?? Data()
-					let url = directory.appendingPathComponent(Self.outputNames(request: request, count: 1)[0]); try data.write(to: url, options: .atomic)
+					let url = directory.appendingPathComponent(names[0]); try data.write(to: url, options: .atomic)
 					published = [url]; totalBytes = Int64(data.count)
 				} else {
 					renderedPages = identityPages
@@ -432,12 +521,13 @@ final class ScanExportService {
 					try Task.checkCancellation()
 					try validateMetadata?()
 					for ref in request.pages { _ = try Self.validatePage(ref, revision: revisions[ref.pageID], grant: grant, context: context, access: access) }
-					let url = directory.appendingPathComponent(Self.outputNames(request: request, count: 1)[0])
+					let url = directory.appendingPathComponent(names[0])
 					try pdf.write(to: url, options: .atomic); published = [url]; totalBytes = Int64(pdf.count)
 				}
 			} else if request.kind == .text {
+				guard textPages.contains(where: { !$0.isEmpty }) else { throw ScanExportError.noExportableText }
 				let data = textPages.joined(separator: "\n\n").data(using: .utf8) ?? Data()
-				let url = directory.appendingPathComponent(Self.outputNames(request: request, count: 1)[0])
+				let url = directory.appendingPathComponent(names[0])
 				try data.write(to: url, options: .atomic)
 				published = [url]
 				totalBytes = Int64(data.count)
@@ -448,22 +538,37 @@ final class ScanExportService {
 				for ref in request.pages {
 					_ = try Self.validatePage(ref, revision: revisions[ref.pageID], grant: grant, context: context, access: access)
 				}
-				let url = directory.appendingPathComponent(Self.outputNames(request: request, count: 1)[0])
+				let url = directory.appendingPathComponent(names[0])
 				try pdf.write(to: url, options: .atomic)
 				published = [url]
 				totalBytes = Int64(pdf.count)
 			}
 			let artifact = ScanExportArtifact(id: taskID, kind: Self.artifactKind(for: request.kind), urls: published, pageCount: request.identityLayout == .frontBack ? 1 : request.pages.count, byteCount: totalBytes, targetMet: request.targetBytes.map { totalBytes <= $0 } ?? true, sourceRevisions: revisions, sourcePages: request.pages)
 			if request.kind != .text, !artifact.targetMet, let lower = Self.lowerQuality(quality) {
-				try? FileManager.default.removeItem(at: directory)
 				var retry = request
 				retry.options.quality = lower
-				return try await prepare(retry, grant: grant, context: context, validateMetadata: validateMetadata, progress: progress)
+				let smaller: ScanExportArtifact?
+				do {
+					smaller = try await prepare(retry, grant: grant, context: context, validateMetadata: validateMetadata, progress: progress)
+				} catch ScanExportError.watermarkTooLong { smaller = nil }
+				if let smaller {
+					do {
+						try Task.checkCancellation()
+						guard activeExports[smaller.id]?.sources == sources else { throw ScanExportError.stale }
+						try validate(smaller, grant: grant, context: context)
+					} catch {
+						release(smaller)
+						throw error
+					}
+					try? FileManager.default.removeItem(at: directory)
+					return smaller
+				}
 			}
 			try Task.checkCancellation()
 			try validateMetadata?()
-			for ref in request.pages { _ = try Self.validatePage(ref, revision: revisions[ref.pageID], grant: grant, context: context, access: access) }
-			activeExports[taskID] = ActiveExport(directory: directory, artifact: artifact, safePages: request.identityLayout == nil ? nil : identityPages.map { SafePage(imageURL: $0.1, rows: $0.2) }, sourceLocked: identitySourceLocked, sourceScanIDs: Array(Set(request.pages.map(\.scanID))), metadataValidator: validateMetadata, dependencies: [])
+			try validatePages(request.pages, revisions: revisions, grant: grant, context: context)
+			try Self.verifySources(sources, in: context)
+			activeExports[taskID] = ActiveExport(directory: directory, artifact: artifact, safePages: request.identityLayout == nil ? nil : identityPages.map { SafePage(imageURL: $0.1, rows: $0.2) }, sources: sources, metadataValidator: validateMetadata, dependencies: [])
 			return artifact
 		} catch {
 			try? FileManager.default.removeItem(at: directory)
@@ -473,15 +578,34 @@ final class ScanExportService {
 	}
 
 	func validate(_ artifact: ScanExportArtifact, grant: ScanAccessGrant, context: NSManagedObjectContext) throws {
+		try validate(artifact, jpegIndex: nil, grant: grant, context: context)
+	}
+
+	func validateForFolderSave(_ artifact: ScanExportArtifact, fileIndex: Int, grant: ScanAccessGrant, context: NSManagedObjectContext) throws {
+		guard artifact.urls.indices.contains(fileIndex) else { throw ScanExportError.invalidRequest }
+		let singlePageFiles = artifact.kind == .jpeg && artifact.urls.count == artifact.sourcePages.count
+		try validate(artifact, jpegIndex: singlePageFiles ? fileIndex : nil, grant: grant, context: context)
+	}
+
+	private func validate(_ artifact: ScanExportArtifact, jpegIndex: Int?, grant: ScanAccessGrant, context: NSManagedObjectContext) throws {
+		let urls = jpegIndex.map { [artifact.urls[$0]] } ?? artifact.urls
 		guard let record = activeExports[artifact.id], Self.sameArtifact(artifact, record.artifact),
-		      artifact.urls.allSatisfy({ $0.deletingLastPathComponent() == record.directory && FileManager.default.fileExists(atPath: $0.path) }) else { throw ScanExportError.artifactReleased }
+		      urls.allSatisfy({ $0.deletingLastPathComponent() == record.directory && FileManager.default.fileExists(atPath: $0.path) }) else { throw ScanExportError.artifactReleased }
 		try validateSources(record.sourceScanIDs, grant: grant, context: context)
-		for (pageID, revision) in artifact.sourceRevisions {
-			guard let reference = Self.reference(for: pageID, artifact: artifact) else { throw ScanExportError.stale }
+		let expected: SourceSnapshot
+		if let jpegIndex {
+			let reference = artifact.sourcePages[jpegIndex]
+			guard let revision = artifact.sourceRevisions[reference.pageID],
+			      let document = record.sources.documents[reference.scanID], let page = record.sources.pages[reference] else { throw ScanExportError.stale }
 			_ = try Self.validatePage(reference, revision: revision, grant: grant, context: context, access: access)
+			expected = SourceSnapshot(documents: [reference.scanID: document], pages: [reference: page])
+		} else {
+			try validatePages(artifact.sourcePages, revisions: artifact.sourceRevisions, grant: grant, context: context)
+			expected = record.sources
 		}
 		try record.metadataValidator?()
 		guard record.dependencies.allSatisfy({ activeExports[$0] != nil }) else { throw ScanExportError.artifactReleased }
+		try Self.verifySources(expected, in: context)
 	}
 
 	func release(_ artifact: ScanExportArtifact) {
@@ -521,7 +645,9 @@ final class ScanExportService {
 			for page in pages { _ = try Self.validatePage(page, revision: revisions[page.pageID], grant: grant, context: context, access: access) }
 			try validateMetadata()
 			let artifact = ScanExportArtifact(id: id, kind: .csv, urls: [url], pageCount: pages.count, byteCount: Int64(data.count), targetMet: true, sourceRevisions: revisions, sourcePages: pages)
-			activeExports[id] = ActiveExport(directory: directory, artifact: artifact, safePages: nil, sourceLocked: scanIDs.compactMap { try? Self.fetchScan($0, in: context) }.contains(where: \.locked), sourceScanIDs: scanIDs, metadataValidator: validateMetadata, dependencies: [])
+			let sources = try Self.sourceSnapshot(scanIDs: scanIDs, references: pages, in: context)
+			try Self.verifySources(sources, in: context)
+			activeExports[id] = ActiveExport(directory: directory, artifact: artifact, safePages: nil, sources: sources, metadataValidator: validateMetadata, dependencies: [])
 			return artifact
 		} catch {
 			try? FileManager.default.removeItem(at: directory)
@@ -595,8 +721,9 @@ final class ScanExportService {
 			try validateMetadata()
 			for artifact in parts { try validate(artifact, grant: grant, context: context) }
 			let byteCount = Int64((try url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
-			let artifact = ScanExportArtifact(id: id, kind: .pdf, urls: [url], pageCount: pageCount, byteCount: byteCount, targetMet: true, sourceRevisions: revisions, sourcePages: pages)
-			activeExports[id] = ActiveExport(directory: directory, artifact: artifact, safePages: nil, sourceLocked: false, sourceScanIDs: scanIDs, metadataValidator: validateMetadata, dependencies: Array(Set(dependencies)))
+			let artifact = ScanExportArtifact(id: id, kind: .pdf, urls: [url], pageCount: pageCount, byteCount: byteCount, targetMet: parts.allSatisfy(\.targetMet), sourceRevisions: revisions, sourcePages: pages)
+			let sources = try Self.sourceSnapshot(scanIDs: scanIDs, references: pages, in: context)
+			activeExports[id] = ActiveExport(directory: directory, artifact: artifact, safePages: nil, sources: sources, metadataValidator: validateMetadata, dependencies: Array(Set(dependencies)))
 			return artifact
 		} catch {
 			try? FileManager.default.removeItem(at: directory)
@@ -647,8 +774,9 @@ final class ScanExportService {
 			try validateSources(scanIDs, grant: grant, context: context)
 			try validateMetadata()
 			let byteCount = try destination.resourceValues(forKeys: [.fileSizeKey]).fileSize.map(Int64.init) ?? 0
-			let artifact = ScanExportArtifact(id: id, kind: .zip, urls: [destination], pageCount: pageCount, byteCount: byteCount, targetMet: true, sourceRevisions: revisions, sourcePages: pages)
-			activeExports[id] = ActiveExport(directory: directory, artifact: artifact, safePages: nil, sourceLocked: false, sourceScanIDs: scanIDs, metadataValidator: validateMetadata, dependencies: Array(Set(dependencies)))
+			let artifact = ScanExportArtifact(id: id, kind: .zip, urls: [destination], pageCount: pageCount, byteCount: byteCount, targetMet: parts.allSatisfy { $0.artifact.targetMet }, sourceRevisions: revisions, sourcePages: pages)
+			let sources = try Self.sourceSnapshot(scanIDs: scanIDs, references: pages, in: context)
+			activeExports[id] = ActiveExport(directory: directory, artifact: artifact, safePages: nil, sources: sources, metadataValidator: validateMetadata, dependencies: Array(Set(dependencies)))
 			return artifact
 		} catch {
 			try? FileManager.default.removeItem(at: directory)
@@ -704,7 +832,7 @@ final class ScanExportService {
 			let image = UIImage(cgImage: cgImage, scale: source.scale, orientation: orientation)
 			try Task.checkCancellation()
 			if kind == .text { return rows.map(\.text).joined(separator: "\n").data(using: .utf8) ?? Data() }
-			let processed = ScanImageFX.applyExport(image, filter: filter, maxWidth: quality.maxWidth, quality: quality.jpegQuality, watermark: watermark, redactionRects: rects)
+			guard let processed = ScanImageFX.applyExport(image, filter: filter, maxWidth: quality.maxWidth, quality: quality.jpegQuality, watermark: watermark, redactionRects: rects) else { throw ScanExportError.watermarkTooLong }
 			try Task.checkCancellation()
 			guard let data = processed.jpegData(compressionQuality: quality.jpegQuality) else { throw ScanExportError.corruptPage }
 			return data
@@ -729,7 +857,8 @@ final class ScanExportService {
 				let (finalBytes, mappedRows) = try autoreleasepool { () throws -> (Data, [ScanOCRValue]) in
 					let placement = ScanImageFX.identityLayout(front: front.size, back: back.size)
 					let composed = ScanImageFX.composeIdentity(front: front, back: back)
-					guard let bytes = ScanImageFX.applyExport(composed, filter: .color, maxWidth: quality.maxWidth, quality: quality.jpegQuality, watermark: watermark, redactionRects: []).jpegData(compressionQuality: quality.jpegQuality) else { throw ScanExportError.corruptPage }
+					guard let processed = ScanImageFX.applyExport(composed, filter: .color, maxWidth: quality.maxWidth, quality: quality.jpegQuality, watermark: watermark, redactionRects: []) else { throw ScanExportError.watermarkTooLong }
+					guard let bytes = processed.jpegData(compressionQuality: quality.jpegQuality) else { throw ScanExportError.corruptPage }
 					let rows = values.enumerated().flatMap { side, page in
 						page.2.map { row -> ScanOCRValue in
 							let frame = side == 0 ? placement.frontRect : placement.backRect
@@ -768,13 +897,27 @@ final class ScanExportService {
 		return try await withTaskCancellationHandler(operation: { try await task.value }, onCancel: { task.cancel() })
 	}
 	private static func fetchPage(_ ref: ScanPageReference, in context: NSManagedObjectContext) throws -> SourcePage {
-		guard let capture = try fetch(ScanCapture.self, id: ref.pageID, key: "id", in: context),
+		let request = ScanCapture.fetchRequest()
+		request.predicate = NSPredicate(format: "id == %@ AND deletedAt == nil AND parent.id == %@ AND parent.deletedAt == nil", ref.pageID as NSUUID, ref.scanID as NSUUID)
+		request.fetchLimit = 2
+		let matches = try context.fetch(request)
+		guard matches.count == 1, let capture = matches.first, !capture.isDeleted, !capture.objectID.isTemporaryID,
 			let scan = capture.parent, scan.id == ref.scanID, capture.deletedAt == nil else { throw ScanExportError.unavailablePage }
 		return SourcePage(scan: scan, capture: capture)
 	}
-	private static func reference(for pageID: UUID, artifact: ScanExportArtifact) -> ScanPageReference? {
-		artifact.sourcePages.first { $0.pageID == pageID }
+
+	private func validatePages(_ pages: [ScanPageReference], revisions: [UUID: Int64]?, grant: ScanAccessGrant, context: NSManagedObjectContext) throws {
+		var checkedScans = Set<UUID>()
+		for reference in pages {
+			let revision = revisions?[reference.pageID]
+			guard revisions == nil || revision != nil else { throw ScanExportError.stale }
+			let page = try Self.validatePage(reference, revision: revision, grant: grant, context: context, access: access)
+			if checkedScans.insert(reference.scanID).inserted {
+				_ = try ScanExportRequest.validatedReferences(for: page.scan)
+			}
+		}
 	}
+
 	private static func validatePage(_ reference: ScanPageReference, revision: Int64?, grant: ScanAccessGrant, context: NSManagedObjectContext, access: ScanAccessSession) throws -> SourcePage {
 		let page: SourcePage
 		do { page = try fetchPage(reference, in: context) }
@@ -785,12 +928,6 @@ final class ScanExportService {
 		do { try access.validate(grant, scans: [page.scan]) }
 		catch { throw ScanExportError.pageFailed(reference: reference, reason: .accessRevoked) }
 		return page
-	}
-	private static func fetch<T: NSManagedObject>(_ type: T.Type, id: UUID, key: String, in context: NSManagedObjectContext) throws -> T? {
-		let request = NSFetchRequest<T>(entityName: String(describing: type))
-		request.predicate = NSPredicate(format: "%K == %@", key, id as NSUUID)
-		request.fetchLimit = 1
-		return try context.fetch(request).first
 	}
 	private static func validInputRect(_ rect: CGRect) -> Bool {
 		rect.origin.x.isFinite && rect.origin.y.isFinite && rect.width.isFinite && rect.height.isFinite && rect.width > 0 && rect.height > 0
@@ -808,10 +945,6 @@ final class ScanExportService {
 	}
 	private static func sameArtifact(_ lhs: ScanExportArtifact, _ rhs: ScanExportArtifact) -> Bool {
 		lhs.id == rhs.id && lhs.kind == rhs.kind && lhs.urls == rhs.urls && lhs.pageCount == rhs.pageCount && lhs.byteCount == rhs.byteCount && lhs.targetMet == rhs.targetMet && lhs.sourceRevisions == rhs.sourceRevisions && lhs.sourcePages == rhs.sourcePages
-	}
-	private static func expanded(_ rect: CGRect) -> CGRect {
-		let padded = rect.insetBy(dx: -rect.width * 0.04, dy: -rect.height * 0.18)
-		return padded.intersection(CGRect(x: 0, y: 0, width: 1, height: 1))
 	}
 	private static func lowerQuality(_ selected: ScanExportQuality) -> ScanExportQuality? {
 		let all = ScanExportQuality.allCases

@@ -203,6 +203,7 @@ struct ScanIdentityExportView: View {
 								if let id = page.id { pageEditor(page, id: id, grant: grant) }
 							}
 							Button(L10n.t("我已核对所有所选页面", "I reviewed every selected page")) {
+								guard selectedReferences() != nil else { return }
 								reviewState.recordReviewedPages(pages.compactMap { page in page.id.map { ($0, Int64(page.contentRevision)) } })
 							}.buttonStyle(SettingsPressStyle()).accessibilityIdentifier("identity.reviewAll")
 							if reviewState.manualReviewRevisions.count == pages.count && !pages.allSatisfy({ $0.ocrRevision == $0.imageRevision }) {
@@ -236,9 +237,9 @@ struct ScanIdentityExportView: View {
 								.accessibilityIdentifier("identity.prepareBlocker")
 						}
 					} else {
-						if grant == nil {
+						if grant == nil && status == nil {
 							ProgressView(L10n.t("正在验证扫描件…", "Verifying scan access…"))
-						} else {
+						} else if grant != nil {
 							Text(L10n.t("扫描件或授权状态已变化。请关闭并重新打开后复核。", "Scan or access state changed. Close and reopen before reviewing again."))
 								.font(.system(size: 14, weight: .semibold)).foregroundColor(ScanTheme.gold)
 						}
@@ -253,7 +254,11 @@ struct ScanIdentityExportView: View {
 			.toolbar { ToolbarItem(placement: .cancellationAction) { Button(L10n.t("关闭", "Close"), action: close).accessibilityIdentifier("identity.close") } }
 			.confirmationDialog(L10n.t("移除自动遮挡？", "Remove automatic mask?"), isPresented: $showExclusionConfirmation) {
 				Button(L10n.t("确认移除", "Confirm removal"), role: .destructive) {
-					if let (pageID, itemID) = pendingExclusion { excludedAutomatic[pageID, default: []].insert(itemID) }
+					defer { pendingExclusion = nil }
+					guard hasCurrentAccess, let (pageID, itemID) = pendingExclusion,
+					      let page = pages.first(where: { $0.id == pageID }),
+					      ScanRedactionPlan.uniqueItemIDs(page.currentOCRItems.compactMap(\.id)).contains(itemID) else { return }
+					excludedAutomatic[pageID, default: []].insert(itemID)
 				}
 				Button(L10n.t("取消", "Cancel"), role: .cancel) { pendingExclusion = nil }
 			} message: { Text(L10n.t("此文字将不再自动遮挡；请确认你已检查该页。", "This text will no longer be masked automatically. Confirm you reviewed the page.")) }
@@ -305,6 +310,8 @@ struct ScanIdentityExportView: View {
 
 	private func invalidateReviewState() {
 		reviewState.invalidate()
+		pendingExclusion = nil
+		showExclusionConfirmation = false
 		clearZoomPreview()
 		resultPresentation = nil
 	}
@@ -338,6 +345,7 @@ struct ScanIdentityExportView: View {
 			return false
 		}
 		guard touchesScan || touchesPage else { return }
+		if grant != nil, selectedReferences() == nil { return }
 		for page in scan.capturesArray {
 			observedSourceObjectIDs.insert(page.objectID)
 			observedSourceObjectIDs.formUnion(page.recognizedItemsArray.map(\.objectID))
@@ -352,14 +360,15 @@ struct ScanIdentityExportView: View {
 	@ViewBuilder
 	private func pageEditor(_ page: ScanCapture, id: UUID, grant: ScanAccessGrant) -> some View {
 		let fresh = page.ocrRevision == page.imageRevision
-		let candidates = fresh ? page.currentOCRItems.filter { item in
-			ScanImageFX.looksLikeSensitiveNumber(item.effectiveText ?? "") || ScanImageFX.looksLikeSensitiveNumber(item.transcript ?? "")
-		} : []
-		let candidateBoxes = candidates.compactMap { item -> (UUID, CGRect)? in
-			guard let itemID = item.id else { return nil }
-			return (itemID, CGRect(x: item.boxX, y: item.boxY, width: item.boxWidth, height: item.boxHeight))
+		let items = page.currentOCRItems
+		let uniqueIDs = ScanRedactionPlan.uniqueItemIDs(items.compactMap(\.id))
+		let candidates = items.filter(\.requiresNumberMask)
+		let candidateBoxes = candidates.compactMap { item -> (UUID?, CGRect)? in
+			let rect = CGRect(x: item.boxX, y: item.boxY, width: item.boxWidth, height: item.boxHeight)
+			guard let padded = ScanImageFX.numberMaskRect(for: rect) else { return nil }
+			return (item.id, padded)
 		}
-		let visibleAutomaticBoxes = ScanIdentityMaskGeometry.visibleAutomaticBoxes(candidateBoxes, excluding: excludedAutomatic[id] ?? [])
+		let visibleAutomaticBoxes = ScanIdentityMaskGeometry.visibleAutomaticBoxes(candidateBoxes, excluding: uniqueIDs.intersection(excludedAutomatic[id] ?? []))
 		let rotation = Int16(((Int(page.rotationQuarterTurns) + Int(turns[id] ?? 0)) % 4 + 4) % 4)
 		VStack(alignment: .leading, spacing: 10) {
 			HStack {
@@ -379,13 +388,17 @@ struct ScanIdentityExportView: View {
 			} else { Text(L10n.t("页面图像无法读取。", "Page image is unavailable." )).foregroundColor(ScanTheme.gold) }
 			if !fresh { Text(L10n.t("此页 OCR 与当前图像不匹配；需添加手动遮挡并核对。", "OCR is stale. Add a manual mask and review this page." )).font(.system(size: 13)).foregroundColor(ScanTheme.gold) }
 			ForEach(candidates, id: \.objectID) { item in
-				let itemID = item.id ?? UUID()
 				HStack {
-					Text(item.effectiveText ?? "").font(.system(size: 13, design: .monospaced)).lineLimit(1)
+					Text(item.effectiveText ?? L10n.t("已隐藏的号码", "Hidden number")).font(.system(size: 13, design: .monospaced)).lineLimit(1)
 					Spacer()
-					Button(excludedAutomatic[id, default: []].contains(itemID) ? L10n.t("已移除", "Excluded") : L10n.t("移除此自动遮挡", "Exclude mask")) {
-						pendingExclusion = (id, itemID); showExclusionConfirmation = true
-					}.disabled(excludedAutomatic[id, default: []].contains(itemID))
+					if let itemID = item.id, uniqueIDs.contains(itemID) {
+						Button(excludedAutomatic[id, default: []].contains(itemID) ? L10n.t("已移除", "Excluded") : L10n.t("移除此自动遮挡", "Exclude mask")) {
+							pendingExclusion = (id, itemID); showExclusionConfirmation = true
+						}.disabled(excludedAutomatic[id, default: []].contains(itemID))
+					} else {
+						Text(L10n.t("无法单独移除遮挡", "This mask can’t be removed individually."))
+							.font(.footnote).foregroundColor(ScanTheme.muted)
+					}
 				}
 			}
 			ForEach(Array((masks[id] ?? []).enumerated()), id: \.offset) { index, _ in
@@ -410,6 +423,7 @@ struct ScanIdentityExportView: View {
 			let authorized = try await access.authorize(scans: [scan], reason: L10n.t("制作证件用途副本", "Prepare an identity copy"))
 			try access.validate(authorized, scans: [scan])
 			guard !ScanAccessSession.shouldRevokeAccess(phase: scenePhase, ignoringSceneLock: ScanAuth.shouldIgnoreSceneLock), scan.scanCategory == sourceCategory, scan.deletedAt == nil, !scan.isDeleted else { return }
+			guard selectedReferences() != nil else { return }
 			grant = authorized
 			accessNeedsReauthorization = false
 			status = nil
@@ -417,12 +431,22 @@ struct ScanIdentityExportView: View {
 		catch { status = L10n.t("无法验证访问权限。", "Could not verify scan access.") }
 	}
 
+	private func selectedReferences() -> [ScanPageReference]? {
+		guard let active = try? ScanExportRequest.validatedReferences(for: scan, selection: seed?.pages),
+		      selected.isSubset(of: Set(active.map(\.pageID))) else {
+			invalidateReviewState()
+			grant = nil
+			status = ScanExportError.invalidPageIdentity.localizedDescription
+			return nil
+		}
+		return active.filter { selected.contains($0.pageID) }
+	}
+
 	private func confirmAndPrepare() {
-		guard readyToConfirm, (identityMode.allowsFormatSelection || kind == .pdf), let scanID = scan.id else { status = L10n.t("请完成用途确认、逐页核对和页面选择。", "Complete purpose, page review, and selection first."); return }
-		let references = pages.compactMap { page -> ScanPageReference? in page.id.map { ScanPageReference(scanID: scanID, pageID: $0) } }
-		guard references.count == pages.count else { return }
-		let plans = pages.compactMap { page -> ScanRedactionPlan? in
-			guard let id = page.id else { return nil }
+		guard readyToConfirm, identityMode.allowsFormatSelection || kind == .pdf else { status = L10n.t("请完成用途确认、逐页核对和页面选择。", "Complete purpose, page review, and selection first."); return }
+		guard let references = selectedReferences() else { return }
+		let plans = references.map { reference in
+			let id = reference.pageID
 			return ScanRedactionPlan(pageID: id, manualRects: masks[id] ?? [], excludedAutomaticItemIDs: excludedAutomatic[id] ?? [])
 		}
 		var options = ScanExportOptions(quality: quality, filter: filter, paper: paper, searchable: searchable, watermark: watermark, redactDigits: true)
@@ -551,6 +575,7 @@ struct ScanIdentityReviewState {
 
 	mutating func confirmPurpose() { watermarkConfirmed = true }
 	mutating func recordReviewedPages(_ revisions: [(UUID, Int64)]) {
+		guard Set(revisions.map { $0.0 }).count == revisions.count else { invalidate(); return }
 		manualReviewRevisions = Dictionary(uniqueKeysWithValues: revisions)
 	}
 	mutating func invalidate() { watermarkConfirmed = false; manualReviewRevisions = [:] }
@@ -587,8 +612,13 @@ enum ScanIdentityMaskGeometry {
 		return CGSize(width: width, height: width / ratio)
 	}
 
-	static func visibleAutomaticBoxes(_ candidates: [(UUID, CGRect)], excluding ids: Set<UUID>) -> [CGRect] {
-		candidates.compactMap { id, rect in ids.contains(id) ? nil : rect }
+	static func visibleAutomaticBoxes(_ candidates: [(UUID?, CGRect)], excluding ids: Set<UUID>) -> [CGRect] {
+		guard !ids.isEmpty else { return candidates.map(\.1) }
+		let excluded = ids.intersection(ScanRedactionPlan.uniqueItemIDs(candidates.compactMap(\.0)))
+		return candidates.compactMap { id, rect in
+			if let id, excluded.contains(id) { return nil }
+			return rect
+		}
 	}
 
 	static func resizeBottomRight(sourceRect: CGRect, translation: CGSize, canvasSize: CGSize, quarterTurns: Int16) -> CGRect {

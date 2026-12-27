@@ -140,7 +140,7 @@ struct QuickLookController: UIViewControllerRepresentable {
 		return Coordinator(parent: self)
 	}
 	
-	class Coordinator: NSObject, @preconcurrency QLPreviewControllerDelegate, @preconcurrency QLPreviewControllerDataSource {
+	class Coordinator: NSObject, @preconcurrency QLPreviewControllerDelegate, QLPreviewControllerDataSource {
 		private struct PreviewBaseline: Equatable {
 			let objectID: NSManagedObjectID
 			let pageID: UUID
@@ -180,7 +180,7 @@ struct QuickLookController: UIViewControllerRepresentable {
 		func numberOfPreviewItems(in controller: QLPreviewController) -> Int { hasCurrentAccess ? 1 : 0 }
 		
 		func previewController(_ controller: QLPreviewController, editingModeFor previewItem: QLPreviewItem) -> QLPreviewItemEditingMode {
-			canEdit ? .updateContents : .disabled
+			canEdit ? .createCopy : .disabled
 		}
 		
 		func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem {
@@ -234,14 +234,19 @@ struct QuickLookController: UIViewControllerRepresentable {
 					message: L10n.t("此页包含手工修订或隐藏的识别结果。继续后会以新页面的识别结果替换这些修订。", "This page has corrected or hidden OCR. Continuing replaces those edits with results from the new image."),
 					preferredStyle: .alert
 				)
-				alert.addAction(UIAlertAction(title: L10n.t("取消", "Cancel"), style: .cancel) { [weak self] _ in self?.pendingEdit = nil })
-				alert.addAction(UIAlertAction(title: L10n.t("继续", "Continue"), style: .destructive) { [weak self] _ in
+				alert.addAction(UIAlertAction(title: L10n.t("取消", "Cancel"), style: .cancel) { [weak self, weak controller] _ in
+					self?.pendingEdit = nil
+					controller?.refreshCurrentPreviewItem()
+				})
+				alert.addAction(UIAlertAction(title: L10n.t("继续", "Continue"), style: .destructive) { [weak self, weak controller] _ in
 					self?.confirmPendingEdit()
+					controller?.refreshCurrentPreviewItem()
 				})
 				controller.present(alert, animated: true)
 				return
 			}
 			persistEditedImage(image, data: imageData, baseline: baseline)
+			controller.refreshCurrentPreviewItem()
 		}
 
 		func confirmPendingEdit() {
@@ -310,7 +315,8 @@ struct QuickLookController: UIViewControllerRepresentable {
 		}
 
 		var hasCurrentAccess: Bool {
-			guard let scan = parent.scanCapture.parent else { return false }
+			guard !parent.scanCapture.isDeleted, parent.scanCapture.deletedAt == nil,
+			      let scan = parent.scanCapture.parent else { return false }
 			do {
 				try accessSession.validate(parent.grant, scans: [scan])
 				return true

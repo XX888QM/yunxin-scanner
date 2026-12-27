@@ -1,5 +1,15 @@
 import Foundation
 import CoreData
+import SwiftUI
+
+extension FetchRequest where Result: NSManagedObject {
+	init(librarySort: [NSSortDescriptor], predicate: NSPredicate? = nil, animation: Animation? = nil) {
+		let request = NSFetchRequest<Result>(entityName: String(describing: Result.self))
+		request.sortDescriptors = librarySort
+		request.predicate = predicate
+		self.init(fetchRequest: request, animation: animation)
+	}
+}
 
 enum ScanBulkFolderChange {
 	case unchanged
@@ -53,6 +63,12 @@ struct ScanSearchMatch {
 }
 
 enum ScanLibraryTools {
+	static func splitTags(_ value: String) -> [String] {
+		value.components(separatedBy: CharacterSet(charactersIn: ",，、;；"))
+			.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+			.filter { !$0.isEmpty }
+	}
+
 	static func tags(from scans: [Scan], canReadProtectedMetadata: (Scan) -> Bool) -> [String] {
 		var seen = Set<String>()
 		return scans
@@ -111,11 +127,28 @@ enum ScanLibraryTools {
 		return true
 	}
 
+	private struct FolderReference {
+		let objectID: NSManagedObjectID
+		let id: UUID
+
+		init(_ folder: ScanFolder, in context: NSManagedObjectContext) throws {
+			guard folder.managedObjectContext === context, !folder.isDeleted, !folder.isInserted,
+				!folder.objectID.isTemporaryID, let id = folder.id else { throw ScanFolderDeletionError.invalidFolder }
+			self.objectID = folder.objectID
+			self.id = id
+		}
+
+		func resolve(in context: NSManagedObjectContext) throws -> ScanFolder {
+			guard let folder = try? context.existingObject(with: objectID) as? ScanFolder,
+				!folder.isDeleted, folder.id == id else { throw ScanFolderDeletionError.stale }
+			return folder
+		}
+	}
+
 	@MainActor
 	static func deleteFolder(_ folder: ScanFolder, access: ScanAccessSession, in context: NSManagedObjectContext) async throws {
-		guard folder.managedObjectContext === context, !folder.isDeleted,
-			!folder.objectID.isTemporaryID, let folderID = folder.id,
-			let coordinator = context.persistentStoreCoordinator else { throw ScanFolderDeletionError.invalidFolder }
+		guard let coordinator = context.persistentStoreCoordinator else { throw ScanFolderDeletionError.invalidFolder }
+		let reference = try FolderReference(folder, in: context)
 		let members = Self.folderMembers(folder)
 		guard !members.contains(where: { $0.isDeleted || $0.deletedAt != nil }) else { throw ScanFolderDeletionError.trashedMember }
 		let frozen = try members.map { scan -> ScanFolderDeletionMember in
@@ -132,9 +165,9 @@ enum ScanLibraryTools {
 		} else {
 			try await access.authorizeLibrary(reason: L10n.t("删除空资料夹", "Delete empty folder"))
 		}
+		guard folder.managedObjectContext === context, !folder.isDeleted, folder.id == reference.id else { throw ScanFolderDeletionError.stale }
 		let currentMembers = Self.folderMembers(folder)
-		guard !folder.isDeleted, folder.id == folderID,
-			Set(currentMembers.map(\.objectID)) == Set(frozen.map(\.objectID)),
+		guard Set(currentMembers.map(\.objectID)) == Set(frozen.map(\.objectID)),
 			currentMembers.allSatisfy({ current in
 				guard let expected = frozen.first(where: { $0.objectID == current.objectID }) else { return false }
 				return current.id == expected.id && current.locked == expected.locked && current.deletedAt == nil
@@ -144,8 +177,7 @@ enum ScanLibraryTools {
 
 		do {
 			try ScanPageTransaction.perform(coordinator: coordinator, mergingInto: [context]) { transaction in
-				guard let persistedFolder = try? transaction.existingObject(with: folder.objectID) as? ScanFolder,
-					!persistedFolder.isDeleted, persistedFolder.id == folderID else { throw ScanFolderDeletionError.stale }
+				let persistedFolder = try reference.resolve(in: transaction)
 				let persistedMembers = Self.folderMembers(persistedFolder)
 				guard Set(persistedMembers.map(\.objectID)) == Set(frozen.map(\.objectID)),
 					persistedMembers.count == frozen.count else { throw ScanFolderDeletionError.stale }
@@ -171,14 +203,21 @@ enum ScanLibraryTools {
 
 	static func renameFolder(_ folder: ScanFolder, to name: String, in context: NSManagedObjectContext) -> Bool {
 		let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-		guard !folder.isDeleted, folder.managedObjectContext === context, !trimmed.isEmpty else { return false }
-		let priorName = folder.name
-		if priorName != trimmed { folder.name = trimmed }
-		guard ScanSave.context(context) else {
-			folder.name = priorName
-			return false
-		}
-		return true
+		return !trimmed.isEmpty && updateFolder(folder, field: \.name, to: trimmed, in: context)
+	}
+
+	private static func updateFolder<Value: Equatable>(_ folder: ScanFolder, field: ReferenceWritableKeyPath<ScanFolder, Value>, to value: Value, in context: NSManagedObjectContext) -> Bool {
+		guard let coordinator = context.persistentStoreCoordinator else { return false }
+		do {
+			let reference = try FolderReference(folder, in: context)
+			let original = folder[keyPath: field]
+			try ScanPageTransaction.perform(coordinator: coordinator, mergingInto: [context]) { transaction in
+				let current = try reference.resolve(in: transaction)
+				guard current[keyPath: field] == original else { throw ScanFolderDeletionError.stale }
+				if original != value { current[keyPath: field] = value }
+			}
+			return true
+		} catch { return false }
 	}
 
 	@MainActor
@@ -195,36 +234,15 @@ enum ScanLibraryTools {
 	@MainActor
 	static func setFolder(_ folder: ScanFolder?, for scan: Scan, access: ScanAccessSession, grant: ScanAccessGrant?, in context: NSManagedObjectContext) throws -> Bool {
 		guard scan.managedObjectContext === context, !scan.isDeleted, scan.deletedAt == nil else { return false }
-		if let folder {
-			guard !folder.isDeleted, folder.managedObjectContext === context, folder.id != nil else { return false }
-		}
 		_ = try access.ocrAccess(for: scan, grant: grant)
-		let priorFolder = scan.folder
-		let priorLastUpdate = scan.lastUpdate
-		scan.folder = folder
-		scan.lastUpdate = Date()
-		guard ScanSave.context(context) else {
-			scan.folder = priorFolder
-			scan.lastUpdate = priorLastUpdate
-			return false
-		}
-		return true
+		return (try? saveArchive([scan], folderChange: .assign(folder), tags: [], in: context)) != nil
 	}
 
 	@MainActor
 	static func setTags(_ tags: [String], for scan: Scan, access: ScanAccessSession, grant: ScanAccessGrant?, in context: NSManagedObjectContext) -> Bool {
 		guard scan.managedObjectContext === context, !scan.isDeleted, scan.deletedAt == nil,
 			canReadProtectedMetadata(scan, access: access, grant: grant) else { return false }
-		let priorTagsJSON = scan.tagsJSON
-		let priorLastUpdate = scan.lastUpdate
-		scan.tags = tags
-		scan.lastUpdate = Date()
-		guard ScanSave.context(context) else {
-			scan.tagsJSON = priorTagsJSON
-			scan.lastUpdate = priorLastUpdate
-			return false
-		}
-		return true
+		return (try? saveArchive([scan], folderChange: .unchanged, tags: tags, replacingTags: true, in: context)) != nil
 	}
 
 	@MainActor
@@ -233,27 +251,46 @@ enum ScanLibraryTools {
 			scans.allSatisfy({ $0.managedObjectContext === context && !$0.isDeleted && $0.deletedAt == nil }),
 			scans.allSatisfy({ $0.id != nil }),
 			Set(scans.compactMap(\.id)).count == scans.count else { throw ScanAccessError.denied }
-		if case .assign(let folder?) = folderChange {
-			guard folder.managedObjectContext === context, !folder.isDeleted, folder.id != nil else { throw ScanAccessError.denied }
-		}
-		let tag = addingTag?.trimmingCharacters(in: .whitespacesAndNewlines)
-		guard tag?.isEmpty != true else { throw ScanAccessError.denied }
-		if tag == nil, case .unchanged = folderChange { throw ScanAccessError.denied }
+		let tags = addingTag.map(splitTags) ?? []
+		guard addingTag == nil || !tags.isEmpty else { throw ScanAccessError.denied }
+		if tags.isEmpty, case .unchanged = folderChange { throw ScanAccessError.denied }
 		try access.validate(grant, scans: scans)
+		try saveArchive(scans, folderChange: folderChange, tags: tags, in: context)
+	}
 
-		let priorValues = scans.map { (scan: $0, folder: $0.folder, tagsJSON: $0.tagsJSON, lastUpdate: $0.lastUpdate) }
-		for scan in scans {
-			if case .assign(let folder) = folderChange { scan.folder = folder }
-			if let tag { scan.tags.append(tag) }
-			scan.lastUpdate = Date()
+	private static func saveArchive(_ scans: [Scan], folderChange: ScanBulkFolderChange, tags: [String], replacingTags: Bool = false, in context: NSManagedObjectContext) throws {
+		guard let coordinator = context.persistentStoreCoordinator else { throw ScanAccessError.denied }
+		let destination: FolderReference?
+		let changesFolder: Bool
+		switch folderChange {
+		case .unchanged:
+			changesFolder = false
+			destination = nil
+		case .assign(let folder):
+			changesFolder = true
+			destination = try folder.map { try FolderReference($0, in: context) }
 		}
-		guard ScanSave.context(context) else {
-			for value in priorValues {
-				value.scan.folder = value.folder
-				value.scan.tagsJSON = value.tagsJSON
-				value.scan.lastUpdate = value.lastUpdate
+		var fields: Set<String> = ["id", "locked", "deletedAt", "lastUpdate"]
+		if changesFolder { fields.insert("folder") }
+		if replacingTags || !tags.isEmpty { fields.insert("tagsJSON") }
+		let originals = try scans.map { scan in
+			guard !scan.isInserted, !scan.objectID.isTemporaryID, let id = scan.id,
+				fields.isDisjoint(with: scan.changedValues().keys) else { throw ScanAccessError.denied }
+			return (objectID: scan.objectID, id: id, locked: scan.locked,
+				folderID: changesFolder ? scan.folder?.objectID : nil, tagsJSON: replacingTags ? scan.tagsJSON : nil)
+		}
+		try ScanPageTransaction.perform(coordinator: coordinator, mergingInto: [context]) { transaction in
+			let target = try destination?.resolve(in: transaction)
+			for original in originals {
+				guard let scan = try? ScanPageIdentityValidation.uniqueScan(with: original.id, in: transaction, expectedObjectID: original.objectID),
+					scan.deletedAt == nil, scan.locked == original.locked,
+					!changesFolder || scan.folder?.objectID == original.folderID,
+					!replacingTags || scan.tagsJSON == original.tagsJSON else { throw ScanAccessError.denied }
+				if changesFolder { scan.folder = target }
+				if replacingTags { scan.tags = tags }
+				else if !tags.isEmpty { scan.tags.append(contentsOf: tags) }
+				scan.lastUpdate = Date()
 			}
-			throw ScanAccessError.denied
 		}
 	}
 
@@ -267,17 +304,7 @@ enum ScanLibraryTools {
 
 	@discardableResult
 	static func setPinned(_ pinned: Bool, for folder: ScanFolder, in context: NSManagedObjectContext) -> Bool {
-		guard folder.managedObjectContext === context, !folder.isDeleted else { return false }
-		let previous = folder.pinned
-		guard previous != pinned else { return true }
-		folder.pinned = pinned
-		do {
-			_ = try ScanSave.persist(context)
-			return true
-		} catch {
-			folder.pinned = previous
-			return false
-		}
+		updateFolder(folder, field: \.pinned, to: pinned, in: context)
 	}
 
 	static func sorted(_ scans: [Scan]) -> [Scan] {
@@ -330,6 +357,7 @@ struct ScanPackageExportSnapshot: Equatable {
 		let reference: ScanPageReference
 		let order: Int32
 		let revision: Int64
+		let imageRevision: Int32
 		let rotation: Int16
 	}
 	struct Source: Equatable {
@@ -563,7 +591,7 @@ enum ScanPackages {
 					do {
 						let references = try ScanPageIdentityValidation.activeReferences(for: scan)
 						pages = zip(scan.capturesArray, references).map { pair in
-							.init(reference: pair.1, order: pair.0.order, revision: Int64(pair.0.contentRevision), rotation: pair.0.rotationQuarterTurns)
+							.init(reference: pair.1, order: pair.0.order, revision: Int64(pair.0.contentRevision), imageRevision: pair.0.imageRevision, rotation: pair.0.rotationQuarterTurns)
 						}
 					} catch { throw ScanPackageError.stale }
 				} else {
@@ -640,6 +668,12 @@ private struct ScanFolderDeletionMember {
 enum ScanFolderDeletionError: Error { case invalidFolder, trashedMember, stale, saveFailed }
 
 extension Scan {
+	var libraryTitle: String {
+		if locked { return L10n.t("已锁定的扫描件", "Locked scan") }
+		guard let title, !title.isEmpty else { return L10n.t("未命名", "Untitled") }
+		return title
+	}
+
 	func searchMatches(_ query: String) -> [ScanSearchMatch] {
 		let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
 		guard !needle.isEmpty, !locked, !isDeleted, deletedAt == nil, let scanID = id else { return [] }

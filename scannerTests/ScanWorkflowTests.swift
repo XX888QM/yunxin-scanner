@@ -675,6 +675,32 @@ final class ScanWorkflowTests: XCTestCase {
 	}
 
 	func testImportCancellationKeepsActualSavedPageCountAndResumesRemainingSource() async throws {
+		try await assertCancelledImportRecovery(.noOCR)
+	}
+
+	func testImportResumesAfterOCRCommitBeforeProgressUpdate() async throws {
+		try await assertCancelledImportRecovery(.legacyOCR)
+	}
+
+	func testImportResumesAfterRetryingEmptyOCR() async throws {
+		try await assertCancelledImportRecovery(.retryAfterFirstGap)
+	}
+
+	func testSecondOCRCommitGapRecoversInEitherOrder() async throws {
+		try await assertCancelledImportRecovery(.resumeOCRFirst)
+		try await assertCancelledImportRecovery(.resumeImportFirst)
+	}
+
+	func testImportDoesNotReconcileManualEditsOrReplacementsAsOCR() async throws {
+		try await assertCancelledImportRecovery(.corrected)
+		try await assertCancelledImportRecovery(.replaced)
+	}
+
+	private enum PausedImportScenario {
+		case noOCR, legacyOCR, retryAfterFirstGap, resumeOCRFirst, resumeImportFirst, corrected, replaced
+	}
+
+	private func assertCancelledImportRecovery(_ scenario: PausedImportScenario) async throws {
 		let root = FileManager.default.temporaryDirectory.appendingPathComponent("scanner-import-cancel-resume-\(UUID().uuidString)", isDirectory: true)
 		defer { try? FileManager.default.removeItem(at: root) }
 		let store = ScanTaskStore(rootURL: root)
@@ -707,6 +733,68 @@ final class ScanWorkflowTests: XCTestCase {
 		let pending = try XCTUnwrap(resumedStore.loadPending().first)
 		XCTAssertEqual(pending.orderedPageReferences.count, 1)
 		XCTAssertEqual(pending.sources.first?.nextPage, 1)
+		let page = try XCTUnwrap(context.fetch(request).first)
+		let scan = try XCTUnwrap(page.parent)
+		if scenario == .legacyOCR {
+			try OcrQueue.commit([], to: page.objectID, expectedImageRevision: page.imageRevision, expectedContentRevision: page.contentRevision,
+				coordinator: database.persistence.container.persistentStoreCoordinator, mergingInto: [context],
+				access: access.ocrAccess(for: scan, grant: nil), save: { try $0.save() })
+			XCTAssertEqual(page.contentRevision, 1)
+		} else if scenario != .noOCR {
+			let queue = OcrQueue(container: database.persistence.container, taskStore: resumedStore)
+			let pageID = try XCTUnwrap(page.id)
+			let failedPass = scenario == .retryAfterFirstGap ? 1 : 2
+			for pass in 1...2 {
+				let finished = expectation(description: "OCR pass \(pass) exited")
+				var failNextWrite = false
+				queue.recognizeForTesting = { _ in
+					pass == 1 ? [] : [ScanOCRValue(order: 0, text: "重试结果", box: CGRect(x: 0.1, y: 0.2, width: 0.4, height: 0.1))]
+				}
+				queue.afterPageCommitBeforeCheckpointForTesting = { failNextWrite = pass == failedPass }
+				resumedStore.beforeSaveForTesting = {
+					if failNextWrite { failNextWrite = false; throw CocoaError(.fileWriteUnknown) }
+				}
+				queue.runDidFinishForTesting = { DispatchQueue.main.async { finished.fulfill() } }
+				queue.enqueue(scan, access: access, retryEmptyResults: pass == 2)
+				await fulfillment(of: [finished], timeout: 8)
+				resumedStore.beforeSaveForTesting = nil
+				queue.afterPageCommitBeforeCheckpointForTesting = nil
+				queue.runDidFinishForTesting = nil
+				XCTAssertEqual(page.contentRevision, Int32(pass))
+				let importTask = try resumedStore.checkpoint(id: task.id)
+				XCTAssertEqual(importTask.expectedContentRevisions[pageID], Int32(pass == failedPass ? pass - 1 : pass))
+				if pass == failedPass {
+					let ocr = try XCTUnwrap(resumedStore.loadPending().first(where: { $0.kind == .ocr }))
+					let intent = try XCTUnwrap(ocr.pendingOCRCommit)
+					XCTAssertNotNil(intent.commitID)
+					XCTAssertTrue(OcrQueue.matchesCommittedOCR(intent, page: page))
+					if scenario == .resumeOCRFirst {
+						let recovered = expectation(forNotification: .scanOcrDidFinish, object: scan.objectID)
+						XCTAssertTrue(queue.continueRecognition(ocr, for: scan, access: access, grant: nil))
+						await fulfillment(of: [recovered], timeout: 8)
+						XCTAssertEqual(try resumedStore.checkpoint(id: task.id).expectedContentRevisions[pageID], 2)
+						XCTAssertEqual(page.contentRevision, 2)
+					}
+				}
+			}
+			if scenario == .corrected || scenario == .replaced {
+				let grant = try await access.authorize(scans: [scan], reason: "Edit a paused import")
+				if scenario == .corrected {
+					let item = try XCTUnwrap(page.currentOCRItems.first)
+					try ScanPageEdits(access: access).correct(item, text: "手工更正", suppressed: true, grant: grant)
+				} else {
+					try ScanImport.replace(page, with: image, grant: grant, access: access, expectedContentRevision: page.contentRevision)
+				}
+				do {
+					_ = try await ScanImport.runTask(id: task.id, store: resumedStore, context: context, access: access) { _, _, _ in }
+					XCTFail("A user edit must not be accepted as an OCR commit.")
+				} catch ScanTaskError.editedPage { }
+				XCTAssertEqual(try context.fetch(request).count, 1)
+				XCTAssertEqual(page.contentRevision, 3)
+				XCTAssertEqual(try resumedStore.checkpoint(id: task.id).expectedContentRevisions[pageID], 1)
+				return
+			}
+		}
 		let result = try await ScanImport.runTask(id: task.id, store: resumedStore, context: context, access: access) { _, _, _ in }
 		XCTAssertEqual(result.importedPages, 2)
 		XCTAssertEqual(try context.fetch(request).count, 2)
@@ -1069,6 +1157,95 @@ final class ScanWorkflowTests: XCTestCase {
 		queue.recognizeForTesting = nil
 	}
 
+	func testManualOCRRetriesOnlyEmptyResultsAndSurvivesPause() async throws {
+		let database = try ScanTestDatabase.makeTemporarySQLite()
+		defer { database.close() }
+		let context = database.persistence.container.viewContext
+		let fixture = ScanTestFixture(context: context)
+		let scan = try fixture.makeScan(pageCount: 2)
+		let emptyPage = try XCTUnwrap(scan.capturesArray.first)
+		let editedPage = try XCTUnwrap(scan.capturesArray.last)
+		let store = ScanTaskStore(rootURL: database.directoryURL.appendingPathComponent("tasks", isDirectory: true))
+		let queue = OcrQueue(container: database.persistence.container, taskStore: store)
+		let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true }, ocrQueue: queue)
+		let grant = try await access.authorize(scans: [scan], reason: "Retry empty OCR")
+		try OcrQueue.commit([], to: emptyPage.objectID, expectedImageRevision: emptyPage.imageRevision, expectedContentRevision: emptyPage.contentRevision,
+			coordinator: database.persistence.container.persistentStoreCoordinator, mergingInto: [context],
+			access: access.ocrAccess(for: scan, grant: grant), save: { try $0.save() })
+		let box = CGRect(x: 0.1, y: 0.2, width: 0.4, height: 0.1)
+		try fixture.setLines([("原文", box)], on: editedPage)
+		let corrected = try XCTUnwrap(editedPage.currentOCRItems.first)
+		try ScanPageEdits(access: access).correct(corrected, text: "人工更正", suppressed: true, grant: grant)
+		let editedRevision = editedPage.contentRevision
+		var calls = 0
+		let started = expectation(description: "empty page retry started")
+		let release = DispatchSemaphore(value: 0)
+		defer { release.signal() }
+		queue.recognizeForTesting = { _ in
+			calls += 1
+			if calls == 1 {
+				started.fulfill()
+				_ = release.wait(timeout: .now() + 8)
+			}
+			return [ScanOCRValue(order: 0, text: "重试成功", box: box)]
+		}
+		let skipped = expectation(forNotification: .scanOcrDidFinish, object: scan.objectID)
+		let skippedRun = expectation(description: "automatic OCR exited")
+		queue.runDidFinishForTesting = { skippedRun.fulfill() }
+		queue.enqueue(scan, access: access, grant: grant)
+		await fulfillment(of: [skipped, skippedRun], timeout: 8)
+		XCTAssertEqual(calls, 0)
+		let paused = expectation(description: "cancelled retry exited")
+		queue.runDidFinishForTesting = { paused.fulfill() }
+		queue.enqueue(scan, access: access, grant: grant, retryEmptyResults: true)
+		await fulfillment(of: [started], timeout: 8)
+		let running = try XCTUnwrap(store.loadPending().first)
+		XCTAssertFalse(queue.continueRecognition(running, for: scan, access: access, grant: grant))
+		queue.cancel(scanID: scan.objectID)
+		release.signal()
+		await fulfillment(of: [paused], timeout: 8)
+		queue.runDidFinishForTesting = nil
+		let checkpoint = try XCTUnwrap(store.loadPending().first)
+		XCTAssertEqual(checkpoint.retryEmptyOCRResults, true)
+		let finished = expectation(forNotification: .scanOcrDidFinish, object: scan.objectID)
+		XCTAssertTrue(queue.continueRecognition(checkpoint, for: scan, access: access, grant: grant))
+		await fulfillment(of: [finished], timeout: 8)
+		XCTAssertEqual(calls, 2)
+		XCTAssertEqual(emptyPage.currentOCRItems.first?.transcript, "重试成功")
+		XCTAssertEqual(editedPage.contentRevision, editedRevision)
+		XCTAssertEqual(editedPage.currentOCRItems.first?.correctedText, "人工更正")
+		XCTAssertEqual(editedPage.currentOCRItems.first?.isSuppressed, true)
+		XCTAssertTrue(try store.loadPending().isEmpty)
+	}
+
+	func testOCRRejectsAmbiguousPageIDsWithoutReplacingCheckpoint() async throws {
+		let database = try ScanTestDatabase.makeTemporarySQLite()
+		defer { database.close() }
+		let context = database.persistence.container.viewContext
+		let scan = try ScanTestFixture(context: context).makeScan(pageCount: 2)
+		let pages = scan.capturesArray
+		let store = ScanTaskStore(rootURL: database.directoryURL.appendingPathComponent("tasks", isDirectory: true))
+		let queue = OcrQueue(container: database.persistence.container, taskStore: store)
+		let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true }, ocrQueue: queue)
+		let grant = try await access.authorize(scans: [scan], reason: "Validate OCR page IDs")
+		let scanID = try XCTUnwrap(scan.id)
+		let pageID = try XCTUnwrap(pages[0].id)
+		var checkpoint = ScanTaskCheckpoint(kind: .ocr, destinationScanID: scanID)
+		checkpoint.orderedPageReferences = [ScanPageReference(scanID: scanID, pageID: pageID)]
+		checkpoint.expectedContentRevisions = [pageID: pages[0].contentRevision]
+		checkpoint.state = .paused
+		try store.save(checkpoint)
+		pages[1].id = pageID
+		try context.save()
+		queue.enqueue(scan, access: access, grant: grant)
+		queue.enqueue(capture: pages[0], access: access, grant: grant)
+		XCTAssertFalse(queue.enqueueConfirmedReRecognition(capture: pages[0], confirmedContentRevision: pages[0].contentRevision, access: access, grant: grant))
+		XCTAssertFalse(queue.continueRecognition(checkpoint, for: scan, access: access, grant: grant))
+		XCTAssertFalse(queue.isRunning(scan))
+		XCTAssertEqual(try store.loadPending().map(\.id), [checkpoint.id])
+		XCTAssertEqual(try store.checkpoint(id: checkpoint.id).state, .paused)
+	}
+
 	func testOCRStaleLastPageCommitPreservesNewerEditAndNeverReportsItCommitted() async throws {
 		let database = try ScanTestDatabase.makeTemporarySQLite()
 		defer { database.close() }
@@ -1217,14 +1394,23 @@ final class ScanWorkflowTests: XCTestCase {
 	}
 
 	func testOCRPendingResumeThenConfirmedReRecognitionRunsCompletedPrefixPage() async throws {
-		try await assertPendingOCRMergeRunsConfirmedPrefixPage(confirmedRequestFirst: false)
+		try await assertPendingOCRMerge(.confirmLast)
 	}
 
 	func testOCRPendingConfirmedReRecognitionThenResumeKeepsLastRequestSemantics() async throws {
-		try await assertPendingOCRMergeRunsConfirmedPrefixPage(confirmedRequestFirst: true)
+		try await assertPendingOCRMerge(.resumeLast)
 	}
 
-	private func assertPendingOCRMergeRunsConfirmedPrefixPage(confirmedRequestFirst: Bool) async throws {
+	func testOCRPendingResumeThenOrdinaryRequestReopensOnlyReplacedPage() async throws {
+		try await assertPendingOCRMerge(.unchanged)
+		try await assertPendingOCRMerge(.replaced)
+	}
+
+	private enum PendingPrefixRequest {
+		case confirmLast, resumeLast, unchanged, replaced
+	}
+
+	private func assertPendingOCRMerge(_ request: PendingPrefixRequest) async throws {
 		let database = try ScanTestDatabase.makeTemporarySQLite()
 		defer { database.close() }
 		let context = database.persistence.container.viewContext
@@ -1270,31 +1456,43 @@ final class ScanWorkflowTests: XCTestCase {
 		checkpoint.state = .paused
 		try store.save(checkpoint)
 
-		if confirmedRequestFirst {
+		if request == .resumeLast {
 			XCTAssertTrue(queue.enqueueConfirmedReRecognition(capture: prefixPage, confirmedContentRevision: prefixPage.contentRevision, access: access, grant: grant))
 			XCTAssertTrue(queue.resume(checkpoint, for: scan, access: access, grant: grant))
 		} else {
 			XCTAssertTrue(queue.resume(checkpoint, for: scan, access: access, grant: grant))
-			XCTAssertTrue(queue.enqueueConfirmedReRecognition(capture: prefixPage, confirmedContentRevision: prefixPage.contentRevision, access: access, grant: grant))
+			if request == .confirmLast {
+				XCTAssertTrue(queue.enqueueConfirmedReRecognition(capture: prefixPage, confirmedContentRevision: prefixPage.contentRevision, access: access, grant: grant))
+			} else {
+				if request == .replaced {
+					let image = UIGraphicsImageRenderer(size: CGSize(width: 40, height: 48)).image { renderer in
+						UIColor.black.setFill()
+						renderer.fill(CGRect(x: 0, y: 0, width: 40, height: 48))
+					}
+					try ScanImport.replace(prefixPage, with: image, grant: grant, access: access, expectedContentRevision: prefixPage.contentRevision)
+				}
+				queue.enqueue(capture: prefixPage, access: access, grant: grant)
+			}
 		}
+		let shouldRecognize = request == .confirmLast || request == .replaced
+		let expectedRevision = prefixPage.contentRevision + (shouldRecognize ? 1 : 0)
 		releaseActiveRecognition.signal()
 		await fulfillment(of: [runsFinished], timeout: 15)
-		let expectedPrefixText = confirmedRequestFirst ? nil : "active-B"
+		let expectedPrefixText = shouldRecognize ? "active-B" : nil
 		let commitsVisible = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-			prefixPage.contentRevision == (confirmedRequestFirst ? 1 : 2)
+			prefixPage.contentRevision == expectedRevision
 				&& prefixPage.currentOCRItems.first?.transcript == expectedPrefixText
 				&& activePage.currentOCRItems.first?.transcript == "active-B"
 		}, object: nil)
 		await fulfillment(of: [commitsVisible], timeout: 8)
 
-		XCTAssertEqual(activeRecognitionCount, confirmedRequestFirst ? 1 : 2,
-			"Only a confirmed request that remains the last request may replace the completed-prefix skip.")
-		XCTAssertEqual(prefixPage.contentRevision, confirmedRequestFirst ? 1 : 2)
-		XCTAssertEqual(prefixPage.currentOCRItems.first?.transcript, confirmedRequestFirst ? nil : "active-B")
+		XCTAssertEqual(activeRecognitionCount, shouldRecognize ? 2 : 1)
+		XCTAssertEqual(prefixPage.contentRevision, expectedRevision)
+		XCTAssertEqual(prefixPage.ocrRevision, prefixPage.imageRevision)
+		XCTAssertEqual(prefixPage.currentOCRItems.first?.transcript, expectedPrefixText)
 		XCTAssertEqual(activePage.currentOCRItems.first?.transcript, "active-B")
 		XCTAssertTrue(try store.loadPending().isEmpty, "completed merged tasks must be removed")
-		XCTAssertEqual(queue.pageProgress[scan.objectID], ScanOCRPageProgress(processed: 2, committed: 1, total: 2),
-			"The durable prefix is counted once; an explicit re-recognition adds one commit only when it remains the last request.")
+		XCTAssertEqual(queue.pageProgress[scan.objectID], ScanOCRPageProgress(processed: 2, committed: 1, total: 2))
 		queue.recognizeForTesting = nil
 		queue.runDidFinishForTesting = nil
 	}
@@ -1323,10 +1521,16 @@ final class ScanWorkflowTests: XCTestCase {
 		store.beforeSaveForTesting = { throw CocoaError(.fileWriteUnknown) }
 		defer { store.beforeSaveForTesting = nil; queue.recognizeForTesting = nil }
 		XCTAssertFalse(queue.resume(checkpoint, for: scan, access: access, grant: grant))
+		XCTAssertFalse(queue.continueRecognition(checkpoint, for: scan, access: access, grant: grant))
+		page.contentRevision += 1
+		try database.persistence.container.viewContext.save()
+		XCTAssertFalse(queue.continueRecognition(checkpoint, for: scan, access: access, grant: grant))
+		XCTAssertFalse(queue.isRunning(scan))
 		XCTAssertEqual(recognizerCalls, 0)
 		let retained = try XCTUnwrap(store.loadPending().first)
 		XCTAssertEqual(retained.id, checkpoint.id)
 		XCTAssertEqual(retained.state, .paused)
+		XCTAssertEqual(retained.expectedContentRevisions, checkpoint.expectedContentRevisions)
 	}
 
 	func testOCRDurableCommitWithFailedCheckpointReconcilesAfterSQLiteReopen() async throws {
@@ -1627,6 +1831,41 @@ final class ScanWorkflowTests: XCTestCase {
 		XCTAssertNotNil(scan.receiptConfirmedAt)
 	}
 
+	func testConfirmedRecoveryResumesInPlaceAndKeepsTheOriginalOnWriteFailure() async throws {
+		let database = try ScanTestDatabase.makeTemporarySQLite()
+		defer { database.close() }
+		let context = database.persistence.container.viewContext
+		let scan = try ScanTestFixture(context: context).makeScan(pageCount: 1)
+		let page = try XCTUnwrap(scan.capturesArray.first)
+		let pageID = try XCTUnwrap(page.id)
+		let scanID = try XCTUnwrap(scan.id)
+		let store = ScanTaskStore(rootURL: database.directoryURL.appendingPathComponent("tasks", isDirectory: true))
+		let queue = OcrQueue(container: database.persistence.container, taskStore: store)
+		let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true }, ocrQueue: queue)
+		let grant = try await access.authorize(scans: [scan], reason: "test")
+		var task = ScanTaskCheckpoint(kind: .ocr, destinationScanID: scanID)
+		task.state = .paused
+		task.requiresFreshOCRConfirmation = true
+		task.orderedPageReferences = [ScanPageReference(scanID: scanID, pageID: pageID)]
+		task.expectedContentRevisions = [pageID: page.contentRevision]
+		task.expectedImageRevisions = [pageID: page.imageRevision]
+		try store.save(task)
+		let recovery = try XCTUnwrap(ScanOCRRecoveryIntent(scan: scan, checkpoint: task))
+		func resume() -> Bool {
+			queue.enqueueConfirmedReRecognition(capture: page, confirmedContentRevision: page.contentRevision, access: access, grant: grant, recovery: recovery)
+		}
+		store.beforeSaveForTesting = { throw CocoaError(.fileWriteOutOfSpace) }
+		XCTAssertFalse(resume())
+		XCTAssertEqual(try store.checkpoint(id: task.id), task)
+		store.beforeSaveForTesting = nil
+		queue.recognizeForTesting = { _ in [] }
+		let finished = expectation(forNotification: .scanOcrDidFinish, object: scan.objectID)
+		XCTAssertTrue(resume())
+		await fulfillment(of: [finished], timeout: 8)
+		XCTAssertTrue(try store.loadPending().isEmpty)
+		XCTAssertEqual(page.ocrRevision, page.imageRevision)
+	}
+
 	func testOCRRecoveryIntentExcludesOrdinaryRoutesAndPreservesChangedCheckpoint() throws {
 		let database = try ScanTestDatabase.makeTemporarySQLite()
 		defer { database.close() }
@@ -1715,6 +1954,7 @@ final class ScanWorkflowTests: XCTestCase {
 		calendar.timeZone = TimeZone(secondsFromGMT: 0)!
 		let month = calendar.date(from: DateComponents(year: 2025, month: 4, day: 1))!
 		scan.receiptDate = month
+		try context.save()
 		let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
 		let grant = try await access.authorize(scans: [scan], reason: "no page CSV test")
 		let service = ScanExportService(access: access)
@@ -1727,6 +1967,7 @@ final class ScanWorkflowTests: XCTestCase {
 		try service.validate(artifact, grant: grant, context: context)
 		scan.merchant = "编辑后的商户"
 		XCTAssertThrowsError(try service.validate(artifact, grant: grant, context: context), "metadata values must be checked even when no page reference exists")
+		try context.save()
 		let replacement = try await access.authorize(scans: [scan], reason: "no page CSV revoke test")
 		let secondSnapshot = try receipts.businessSnapshot(scans: [scan], grant: replacement)
 		let second = try service.prepareCSV(data: data, displayName: "无页票据2", scanIDs: [try XCTUnwrap(scan.id)], pages: [], grant: replacement, context: context, validateMetadata: ScanReceipts.validator(for: secondSnapshot, in: context))
@@ -2262,5 +2503,482 @@ final class ScanWorkflowTests: XCTestCase {
 
 	private func makeExportBatch() -> ScanExportBatch {
 		ScanExportBatch(artifacts: [makeArtifact()], constituentPDFs: [], manifest: [], summary: "")
+	}
+}
+extension ScanWorkflowTests {
+	func testReceiptReplacementKeepsManualDraftOutOfExportsAfterOCR() async throws {
+		let database = try ScanTestDatabase.makeTemporarySQLite()
+		defer { database.close() }
+		let context = database.persistence.container.viewContext
+		let scan = try ScanTestFixture(context: context).makeScan(pageCount: 1)
+		scan.scanCategory = .receipt
+		try context.save()
+		let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
+		let grant = try await access.authorize(scans: [scan], reason: "receipt replacement")
+		let ledger = ScanReceipts(access: access)
+		let ticket = Date()
+		let draft = ScanReceiptDraft(merchant: "Merch1", date: ticket, amount: 12, currency: "CNY", reimbursed: true)
+		try ledger.confirm(draft, for: scan, grant: grant)
+		let baseline = try ledger.confirmationBaseline(for: scan, includeOriginalPages: true)
+		let page = try XCTUnwrap(scan.capturesArray.first)
+		let image = UIGraphicsImageRenderer(size: CGSize(width: 180, height: 80)).image { renderer in
+			UIColor.white.setFill()
+			renderer.fill(CGRect(x: 0, y: 0, width: 180, height: 80))
+			("Merch2 total 49.99" as NSString).draw(at: CGPoint(x: 10, y: 12))
+		}
+		XCTAssertThrowsError(try ScanImport.replace(page, with: image, grant: grant, access: access, expectedContentRevision: page.contentRevision + 1))
+		XCTAssertNotNil(scan.receiptConfirmedAt)
+		try ScanImport.replace(page, with: image, grant: grant, access: access, expectedContentRevision: page.contentRevision)
+		XCTAssertNil(scan.receiptConfirmedAt)
+		XCTAssertThrowsError(try ledger.confirm(draft, for: scan, baseline: baseline, grant: grant))
+		let box = CGRect(x: 0.1, y: 0.3, width: 0.5, height: 0.1)
+		try OcrQueue.commit([
+			ScanOCRValue(order: 0, text: "Total 49.99", box: box),
+			ScanOCRValue(order: 1, text: "2020-02-29", box: box)
+		], to: page.objectID, expectedImageRevision: page.imageRevision, expectedContentRevision: page.contentRevision,
+			coordinator: try XCTUnwrap(context.persistentStoreCoordinator), mergingInto: [context],
+			access: try access.ocrAccess(for: scan, grant: grant), save: { try $0.save() })
+		XCTAssertEqual(ReceiptParser.suggestions(for: scan).amountText, "49.99")
+		XCTAssertEqual(scan.merchant, "Merch1")
+		XCTAssertEqual(scan.amountText, "12")
+		XCTAssertEqual(scan.receiptDate, ticket)
+		XCTAssertEqual(scan.receiptCurrency, "CNY")
+		XCTAssertEqual(scan.reimbursementRaw, "pending")
+		XCTAssertFalse(try XCTUnwrap(ScanReceiptEditorDraft(scan: scan)).reimbursed)
+		XCTAssertNil(scan.receiptConfirmedAt)
+		let csv = try ledger.csv(scans: [scan], month: ticket, calendar: .current, grant: grant)
+		XCTAssertFalse(String(decoding: csv, as: UTF8.self).contains("Merch1"))
+		XCTAssertTrue(try ledger.totals(scans: [scan], month: ticket, calendar: .current, grant: grant).isEmpty)
+		try ledger.confirm(draft, for: scan, grant: grant)
+		XCTAssertEqual(try ledger.totals(scans: [scan], month: ticket, calendar: .current, grant: grant)["CNY"], 12)
+	}
+
+	func testReceiptPageRemovalAndRestoreEachRequireConfirmation() async throws {
+		let database = try ScanTestDatabase.makeTemporarySQLite()
+		defer { database.close() }
+		let context = database.persistence.container.viewContext
+		let scan = try ScanTestFixture(context: context).makeScan(pageCount: 2)
+		scan.scanCategory = .receipt
+		try context.save()
+		let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
+		let grant = try await access.authorize(scans: [scan], reason: "receipt pages")
+		let edits = ScanPageEdits(access: access)
+		let ledger = ScanReceipts(access: access)
+		let page = try XCTUnwrap(scan.capturesArray.last)
+		let draft = ScanReceiptDraft(merchant: "Market", date: Date(), amount: 12, currency: "CNY", reimbursed: true)
+		try ledger.confirm(draft, for: scan, grant: grant)
+		try edits.trash(page, grant: grant)
+		XCTAssertNil(scan.receiptConfirmedAt)
+		XCTAssertEqual(scan.reimbursementRaw, "pending")
+		try ledger.confirm(draft, for: scan, grant: grant)
+		try edits.restore(page, grant: grant)
+		XCTAssertNil(scan.receiptConfirmedAt)
+		XCTAssertEqual(scan.reimbursementRaw, "pending")
+		XCTAssertEqual(scan.merchant, draft.merchant)
+	}
+
+	func testReceiptDaySurvivesTimeZoneChangesAndInvalidatesOldSnapshots() async throws {
+		let database = try ScanTestDatabase.makeTemporarySQLite()
+		defer { database.close() }
+		let context = database.persistence.container.viewContext
+		let scan = try ScanTestFixture(context: context).makeScan(pageCount: 1)
+		scan.scanCategory = .receipt
+		var calendar = Calendar(identifier: .gregorian)
+		calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 8 * 3600))
+		let ticket = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 5, day: 1)))
+		let may = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 5, day: 18)))
+		let april = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 4, day: 18)))
+		scan.receiptDate = ticket
+		try context.save()
+		let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
+		let grant = try await access.authorize(scans: [scan], reason: "receipt date")
+		let ledger = ScanReceipts(access: access)
+		XCTAssertEqual(scan.receiptDisplayDate(calendar: calendar), ticket)
+		XCTAssertNil(scan.receiptDay)
+		let draft = ScanReceiptDraft(merchant: "Market", date: ticket, amount: 12, currency: "CNY", reimbursed: false, calendar: calendar)
+		try ledger.confirm(draft, for: scan, grant: grant)
+		context.refresh(scan, mergeChanges: false)
+		XCTAssertEqual(scan.receiptDate, ticket)
+		let savedDay = try XCTUnwrap(scan.receiptDay)
+		XCTAssertEqual(ScanReceipts.matchedDay(savedDay, date: ticket), "2026-05-01")
+		for hours in [8, 0, -12, 14] {
+			calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: hours * 3600))
+			XCTAssertEqual(try ledger.monthlyItems(scans: [scan], month: may, calendar: calendar, grant: grant).count, 1)
+			XCTAssertTrue(try ledger.monthlyItems(scans: [scan], month: april, calendar: calendar, grant: grant).isEmpty)
+			let csv = try ledger.csv(scans: [scan], month: may, calendar: calendar, grant: grant)
+			XCTAssertTrue(String(decoding: csv, as: UTF8.self).contains("Market,2026-05-01,12,CNY"))
+			let editor = try XCTUnwrap(ScanReceiptEditorDraft(scan: scan, calendar: calendar))
+			XCTAssertEqual(ScanReceipts.dateString(editor.receiptDate, calendar: calendar), "2026-05-01")
+		}
+		let snapshot = try ledger.businessSnapshot(scans: [scan], grant: grant)
+		let baseline = try ledger.confirmationBaseline(for: scan)
+		scan.receiptDay = "2026-04-30"
+		try context.save()
+		XCTAssertThrowsError(try ScanReceipts.validate(snapshot, in: context))
+		XCTAssertThrowsError(try ledger.confirm(draft, for: scan, baseline: baseline, grant: grant))
+		calendar = draft.calendar
+		XCTAssertEqual(scan.receiptDisplayDate(calendar: calendar), ticket)
+		let previousDay = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 4, day: 30)))
+		scan.setReceiptDate(previousDay, calendar: calendar)
+		try context.save()
+		let aprilDay = try XCTUnwrap(scan.receiptDay)
+		XCTAssertEqual(ScanReceipts.matchedDay(aprilDay, date: previousDay), "2026-04-30")
+		scan.receiptDate = ticket
+		try context.save()
+		context.refresh(scan, mergeChanges: false)
+		XCTAssertEqual(scan.receiptDay, aprilDay)
+		XCTAssertEqual(scan.receiptDisplayDate(calendar: calendar), ticket)
+		XCTAssertTrue(try ledger.monthlyItems(scans: [scan], month: april, calendar: calendar, grant: grant).isEmpty)
+		let updatedCSV = try ledger.csv(scans: [scan], month: may, calendar: calendar, grant: grant)
+		XCTAssertTrue(String(decoding: updatedCSV, as: UTF8.self).contains("Market,2026-05-01,12,CNY"))
+		let updatedEditor = try XCTUnwrap(ScanReceiptEditorDraft(scan: scan, calendar: calendar))
+		XCTAssertEqual(updatedEditor.receiptDate, ticket)
+		try ledger.confirm(draft, for: scan, baseline: updatedEditor.confirmationBaseline, grant: grant)
+		XCTAssertEqual(scan.receiptDay, savedDay)
+		calendar.timeZone = .gmt
+		XCTAssertEqual(try ledger.monthlyItems(scans: [scan], month: may, calendar: calendar, grant: grant).count, 1)
+		scan.setReceiptDate(ticket.addingTimeInterval(0.0008), calendar: draft.calendar)
+		scan.receiptDate = ticket
+		XCTAssertEqual(try ledger.monthlyItems(scans: [scan], month: may, calendar: calendar, grant: grant).count, 1)
+		scan.receiptDate = april
+		XCTAssertEqual(scan.receiptDisplayDate(calendar: calendar), april)
+		scan.setReceiptDate(nil)
+		XCTAssertNil(scan.receiptDay)
+		XCTAssertNil(scan.receiptDisplayDate(calendar: calendar))
+	}
+
+	func testReceiptOCRStoresThePrintedDayAndAccessKeyTracksLockAndMembership() async throws {
+		let persistence = PersistenceController(inMemory: true, cloudKitEnabled: false)
+		let fixture = ScanTestFixture(context: persistence.container.viewContext)
+		let first = try fixture.makeScan(pageCount: 1)
+		first.scanCategory = .receipt
+		try fixture.setLines([("2020-02-29", CGRect(x: 0.1, y: 0.2, width: 0.5, height: 0.1))], on: try XCTUnwrap(first.capturesArray.first))
+		ReceiptParser.apply(to: first)
+		XCTAssertEqual(ScanReceipts.matchedDay(first.receiptDay, date: first.receiptDate), "2020-02-29")
+		var allowAuthentication = false
+		let access = ScanAccessSession(authenticate: { _ in allowAuthentication }, isLibraryUnlocked: { true })
+		let grant = try await access.authorize(scans: [first], reason: "initial ledger")
+		let oldKey = Set([ScanReceiptAccessKey(first)])
+		let second = try fixture.makeScan(pageCount: 1)
+		second.scanCategory = .receipt
+		let scans = [first, second]
+		let newKey = Set(scans.map(ScanReceiptAccessKey.init))
+		XCTAssertNotEqual(oldKey, newKey)
+		XCTAssertThrowsError(try access.validate(grant, scans: scans))
+		let expanded = try await access.renew(grant, scans: scans, reason: "new receipt")
+		first.locked = true
+		XCTAssertNotEqual(newKey, Set(scans.map(ScanReceiptAccessKey.init)))
+		XCTAssertThrowsError(try access.validate(expanded, scans: scans))
+		do {
+			_ = try await access.renew(expanded, scans: scans, reason: "locked receipt")
+			XCTFail("A rejected authentication must not grant ledger access.")
+		} catch ScanAccessError.denied {}
+		allowAuthentication = true
+		let renewed = try await access.renew(expanded, scans: scans, reason: "retry ledger")
+		XCTAssertNoThrow(try access.validate(renewed, scans: scans))
+	}
+}
+
+
+extension ScanWorkflowTests {
+	func testImportRejectsDuplicateDestinationAndPageIdentifiers() async throws {
+		for duplicateScan in [true, false] {
+			let database = try ScanTestDatabase.makeTemporarySQLite()
+			defer { database.close() }
+			let context = database.persistence.container.viewContext
+			let fixture = ScanTestFixture(context: context)
+			let target = try fixture.makeScan(pageCount: 2)
+			let store = ScanTaskStore(rootURL: database.directoryURL.appendingPathComponent("tasks", isDirectory: true))
+			let task = try store.createImport(existingDestinationID: XCTUnwrap(target.id), requestedSourceCount: 1)
+			try store.stageData(XCTUnwrap(target.capturesArray[0].imageData), for: task.id, selectionIndex: 0)
+			if duplicateScan {
+				let other = try fixture.makeScan(pageCount: 0)
+				other.id = target.id
+			} else {
+				target.capturesArray[1].id = target.capturesArray[0].id
+			}
+			try context.save()
+			let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
+			do {
+				_ = try await ScanImport.runTask(id: task.id, store: store, context: context, access: access) { _, _, _ in }
+				XCTFail("Ambiguous identifiers must stop the append")
+			} catch ScanTaskError.duplicatePage {}
+			XCTAssertEqual(try context.count(for: ScanCapture.fetchRequest()), 2)
+			XCTAssertEqual(try store.checkpoint(id: task.id).sources.first?.nextPage, 0)
+		}
+	}
+
+	func testImportAfterFirstSaveGapKeepsRecognizedPageWithoutItsStagedSource() async throws {
+		let database = try ScanTestDatabase.makeTemporarySQLite()
+		defer { database.close() }
+		let context = database.persistence.container.viewContext
+		let original = try ScanTestFixture(context: context).makeScan(pageCount: 1)
+		let data = try XCTUnwrap(original.capturesArray.first?.imageData)
+		let store = ScanTaskStore(rootURL: database.directoryURL.appendingPathComponent("tasks", isDirectory: true))
+		let task = try store.createImport(requestedSourceCount: 2)
+		let first = try store.stageData(data, for: task.id, selectionIndex: 0)
+		try store.stageData(data, for: task.id, selectionIndex: 1)
+		let request = NSFetchRequest<ScanCapture>(entityName: "ScanCapture")
+		request.predicate = NSPredicate(format: "importTaskID == %@", task.id as NSUUID)
+		let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
+		store.beforeSaveForTesting = {
+			if try context.count(for: request) == 1 { throw CocoaError(.fileWriteUnknown) }
+		}
+		defer { store.beforeSaveForTesting = nil }
+		do {
+			_ = try await ScanImport.runTask(id: task.id, store: store, context: context, access: access) { _, _, _ in }
+			XCTFail("Expected the post-save checkpoint write to fail")
+		} catch let error as CocoaError { XCTAssertEqual(error.code, .fileWriteUnknown) }
+		store.beforeSaveForTesting = nil
+		XCTAssertTrue(try store.checkpoint(id: task.id).firstPageCommitInFlight)
+		let page = try XCTUnwrap(context.fetch(request).first)
+		let scan = try XCTUnwrap(page.parent)
+		let text = ScanOCRValue(order: 0, text: "Recognition", box: .zero)
+		try OcrQueue.commit([text], to: page.objectID, expectedImageRevision: 0, expectedContentRevision: 0,
+			coordinator: database.persistence.container.persistentStoreCoordinator, mergingInto: [context],
+			access: access.ocrAccess(for: scan, grant: nil), save: { try $0.save() })
+		try FileManager.default.removeItem(at: store.sourceURL(for: first, taskID: task.id))
+		let result = try await ScanImport.runTask(id: task.id, store: store, context: context, access: access) { _, _, _ in }
+		XCTAssertEqual(result.importedPages, 2)
+		XCTAssertEqual(try context.count(for: request), 2)
+		XCTAssertEqual(scan.capturesArray.first?.objectID, page.objectID)
+		XCTAssertEqual(page.recognizedItemsArray.first?.transcript, "Recognition")
+	}
+
+	func testRetryAfterPackageFailureRejectsLaterUserEdits() async throws {
+		for edit in ["reorder", "replace", "correct"] {
+			let database = try ScanTestDatabase.makeTemporarySQLite()
+			defer { database.close() }
+			let context = database.persistence.container.viewContext
+			let target = try ScanTestFixture(context: context).makeScan(pageCount: 1)
+			let data = try XCTUnwrap(target.capturesArray.first?.imageData)
+			let store = ScanTaskStore(rootURL: database.directoryURL.appendingPathComponent("tasks", isDirectory: true))
+			let task = try store.createImport(packageItemID: UUID(), existingDestinationID: XCTUnwrap(target.id), requestedSourceCount: 1)
+			try store.stageData(data, for: task.id, selectionIndex: 0)
+			let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
+			let result = try await ScanImport.runTask(id: task.id, store: store, context: context, access: access) { _, _, _ in }
+			XCTAssertEqual(result.packageAssociationSucceeded, false)
+			let grant = try XCTUnwrap(result.grant)
+			let page = try XCTUnwrap(target.capturesArray.last)
+			let edits = ScanPageEdits(access: access)
+			switch edit {
+			case "reorder":
+				try edits.reorder(Array(target.capturesArray.reversed()), in: target, grant: grant)
+			case "replace":
+				try ScanImport.replace(page, with: XCTUnwrap(UIImage(data: data)), grant: grant, access: access)
+			default:
+				let text = ScanOCRValue(order: 0, text: "Original", box: .zero)
+				try OcrQueue.commit([text], to: page.objectID, expectedImageRevision: 0, expectedContentRevision: 0,
+					coordinator: database.persistence.container.persistentStoreCoordinator, mergingInto: [context],
+					access: access.ocrAccess(for: target, grant: grant), save: { try $0.save() })
+				try store.recordImportOCR(for: page, previousContentRevision: 0)
+				try edits.correct(XCTUnwrap(page.recognizedItemsArray.first), text: "Corrected", suppressed: false, grant: grant)
+			}
+			let checkpoint = try store.checkpoint(id: task.id)
+			do {
+				_ = try await ScanImport.runTask(id: task.id, store: store, context: context, access: access) { _, _, _ in }
+				XCTFail("An edit must not count as an OCR commit")
+			} catch ScanTaskError.editedPage {}
+			XCTAssertEqual(try store.checkpoint(id: task.id), checkpoint)
+			XCTAssertEqual(target.capturesArray.count, 2)
+		}
+	}
+
+	func testPendingOCRDiscardProtectsChangedLiveAndReusedTasks() throws {
+		let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+		defer { try? FileManager.default.removeItem(at: root) }
+		let store = ScanTaskStore(rootURL: root)
+		var expected = ScanTaskCheckpoint(kind: .ocr, destinationScanID: UUID())
+		expected.state = .paused
+		try store.save(expected)
+		ScanTaskStore.setLive([expected.id], true)
+		XCTAssertThrowsError(try store.discardPendingOCR(expected))
+		ScanTaskStore.setLive([expected.id], false)
+		try store.update(expected.id) { $0.retryEmptyOCRResults = true }
+		XCTAssertThrowsError(try store.discardPendingOCR(expected))
+		let changed = try store.checkpoint(id: expected.id)
+		try store.discardPendingOCR(changed)
+		let replacement = try store.createImport(requestedSourceCount: 1, id: expected.id)
+		XCTAssertThrowsError(try store.discardPendingOCR(changed))
+		XCTAssertEqual(try store.checkpoint(id: replacement.id), replacement)
+	}
+}
+
+extension ScanWorkflowTests {
+	func testPendingEmptyOCRRetryCannotExplainAnUncommittedReorder() async throws {
+		let database = try ScanTestDatabase.makeTemporarySQLite()
+		defer { database.close() }
+		let context = database.persistence.container.viewContext
+		let target = try ScanTestFixture(context: context).makeScan(pageCount: 1)
+		let scanID = try XCTUnwrap(target.id)
+		let store = ScanTaskStore(rootURL: database.directoryURL.appendingPathComponent("tasks", isDirectory: true))
+		let task = try store.createImport(packageItemID: UUID(), existingDestinationID: scanID, requestedSourceCount: 1)
+		try store.stageData(XCTUnwrap(target.capturesArray.first?.imageData), for: task.id, selectionIndex: 0)
+		let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
+		let result = try await ScanImport.runTask(id: task.id, store: store, context: context, access: access) { _, _, _ in }
+		XCTAssertEqual(result.packageAssociationSucceeded, false)
+		let page = try XCTUnwrap(target.capturesArray.last)
+		let pageID = try XCTUnwrap(page.id)
+		let grant = try XCTUnwrap(result.grant)
+		let firstCommit = UUID()
+		try OcrQueue.commit([], to: page.objectID, expectedImageRevision: 0, expectedContentRevision: 0,
+			coordinator: database.persistence.container.persistentStoreCoordinator, mergingInto: [context],
+			access: access.ocrAccess(for: target, grant: grant), commitID: firstCommit, save: { try $0.save() })
+		try store.reconcileImportBeforeOCR(for: page)
+		XCTAssertEqual(try store.checkpoint(id: task.id).expectedContentRevisions[pageID], 1)
+		var retry = ScanTaskCheckpoint(kind: .ocr, destinationScanID: scanID)
+		retry.orderedPageReferences = [ScanPageReference(scanID: scanID, pageID: pageID)]
+		retry.expectedContentRevisions[pageID] = 1
+		retry.expectedImageRevisions?[pageID] = 0
+		retry.retryEmptyOCRResults = true
+		retry.pendingOCRCommit = ScanOCRCommitIntent(pageID: pageID, expectedContentRevision: 1, expectedImageRevision: 0,
+			resultDigest: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", commitID: UUID())
+		try store.save(retry)
+		XCTAssertThrowsError(try store.discardPendingOCR(retry)) { error in
+			XCTAssertEqual(error as? ScanTaskError, .pendingImportOCR)
+		}
+		try ScanPageEdits(access: access).reorder(Array(target.capturesArray.reversed()), in: target, grant: grant)
+		XCTAssertEqual(page.contentRevision, 2)
+		XCTAssertEqual(page.ocrStateRaw, firstCommit.uuidString)
+		try store.reconcileImportBeforeOCR(for: page)
+		do {
+			_ = try await ScanImport.runTask(id: task.id, store: store, context: context, access: access) { _, _, _ in }
+			XCTFail("The empty result belongs to the previous commit")
+		} catch ScanTaskError.editedPage {}
+		XCTAssertEqual(try store.checkpoint(id: task.id).expectedContentRevisions[pageID], 1)
+		try store.remove(id: task.id)
+		try store.discardPendingOCR(retry)
+		XCTAssertTrue(try store.loadPending().isEmpty)
+	}
+
+	func testPendingOCRDoesNotDiscardUnrelatedStagedFilesOnReload() throws {
+		let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+		defer { try? FileManager.default.removeItem(at: root) }
+		let store = ScanTaskStore(rootURL: root)
+		let task = ScanTaskCheckpoint(kind: .ocr, destinationScanID: UUID())
+		try store.save(task)
+		let source = root.appendingPathComponent(task.id.uuidString).appendingPathComponent("\(UUID().uuidString).bin")
+		let bytes = Data("retained".utf8)
+		try bytes.write(to: source)
+		XCTAssertEqual(try store.loadPending(), [task])
+		XCTAssertThrowsError(try store.discardPendingOCR(task))
+		XCTAssertEqual(try Data(contentsOf: source), bytes)
+	}
+}
+
+extension ScanWorkflowTests {
+	func testPendingImportRechecksPersistedEditsAndLocksBeforeRetry() async throws {
+		for locked in [true, false] {
+			let database = try ScanTestDatabase.makeTemporarySQLite()
+			defer { database.close() }
+			let context = database.persistence.container.viewContext
+			context.automaticallyMergesChangesFromParent = false
+			let target = try ScanTestFixture(context: context).makeScan(pageCount: 1)
+			let store = ScanTaskStore(rootURL: database.directoryURL.appendingPathComponent("tasks", isDirectory: true))
+			let task = try store.createImport(packageItemID: UUID(), existingDestinationID: XCTUnwrap(target.id), requestedSourceCount: 1)
+			try store.stageData(XCTUnwrap(target.capturesArray.first?.imageData), for: task.id, selectionIndex: 0)
+			let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
+			let result = try await ScanImport.runTask(id: task.id, store: store, context: context, access: access) { _, _, _ in }
+			XCTAssertEqual(result.packageAssociationSucceeded, false)
+			let checkpoint = try store.checkpoint(id: task.id)
+			let page = try XCTUnwrap(target.capturesArray.last)
+			let pageObjectID = page.objectID
+			let writer = database.persistence.container.newBackgroundContext()
+			try writer.performAndWait {
+				let saved = try XCTUnwrap(try writer.existingObject(with: pageObjectID) as? ScanCapture)
+				if locked {
+					saved.parent?.locked = true
+				} else {
+					saved.rotationQuarterTurns = 1
+					saved.contentRevision += 1
+				}
+				try writer.save()
+			}
+			XCTAssertFalse(target.locked)
+			XCTAssertEqual(page.contentRevision, 0)
+			do {
+				_ = try await ScanImport.runTask(id: task.id, store: store, context: context, access: access) { _, _, _ in }
+				XCTFail("A stale library view must not complete a changed import")
+			} catch ScanAccessError.denied { XCTAssertTrue(locked) }
+			catch ScanTaskError.editedPage { XCTAssertFalse(locked) }
+			XCTAssertEqual(try store.checkpoint(id: task.id), checkpoint)
+		}
+	}
+}
+
+extension ScanWorkflowTests {
+	func testReceiptHandoffRejectsSavedAmountBeforeViewContextMerges() async throws {
+		let database = try ScanTestDatabase.makeTemporarySQLite()
+		defer { database.close() }
+		let context = database.persistence.container.viewContext
+		context.automaticallyMergesChangesFromParent = false
+		let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
+		let ledger = ScanReceipts(access: access)
+		let service = ScanExportService(access: access)
+		let ticket = Date()
+		for pageCount in [0, 1] {
+			let scan = try ScanTestFixture(context: context).makeScan(pageCount: pageCount)
+			scan.scanCategory = .receipt
+			try context.save()
+			let grant = try await access.authorize(scans: [scan], reason: "receipt handoff")
+			try ledger.confirm(.init(merchant: "Market", date: ticket, amount: 12, currency: "CNY", reimbursed: false), for: scan, grant: grant)
+			let batch = try await ledger.prepareExport(scans: [scan], month: ticket, calendar: .current, grant: grant, context: context, service: service)
+			defer { service.releaseGroup(batch.artifacts) }
+			let artifacts = batch.artifacts + batch.constituentPDFs
+			XCTAssertEqual(artifacts.map(\.kind), pageCount == 0 ? [.csv] : [.csv, .zip, .pdf])
+			for artifact in artifacts { try service.validate(artifact, grant: grant, context: context) }
+
+			let writer = NSManagedObjectContext(concurrencyType: .mainQueueConcurrencyType)
+			writer.persistentStoreCoordinator = context.persistentStoreCoordinator
+			let stored = try XCTUnwrap(writer.existingObject(with: scan.objectID) as? Scan)
+			stored.amountText = "53"
+			try writer.save()
+			XCTAssertEqual(scan.amountText, "12")
+			for artifact in artifacts {
+				XCTAssertThrowsError(try service.validate(artifact, grant: grant, context: context)) { error in
+					guard case .stale? = error as? ScanExportError else { return XCTFail("Expected stale receipt metadata, got \(error)") }
+				}
+			}
+		}
+	}
+}
+
+extension ScanWorkflowTests {
+	func testSuccessfulAndCompletedOCRQuarantineUnexpectedFiles() async throws {
+		for resume in [true, false] {
+			let database = try ScanTestDatabase.makeTemporarySQLite()
+			defer { database.close() }
+			let context = database.persistence.container.viewContext
+			let scan = try ScanTestFixture(context: context).makeScan(pageCount: 1)
+			let scanID = try XCTUnwrap(scan.id)
+			let page = try XCTUnwrap(scan.capturesArray.first)
+			let pageID = try XCTUnwrap(page.id)
+			let root = database.directoryURL.appendingPathComponent("tasks", isDirectory: true)
+			let store = ScanTaskStore(rootURL: root)
+			var task = ScanTaskCheckpoint(kind: .ocr, destinationScanID: scanID)
+			task.orderedPageReferences = [ScanPageReference(scanID: scanID, pageID: pageID)]
+			task.expectedContentRevisions[pageID] = page.contentRevision
+			task.expectedImageRevisions?[pageID] = page.imageRevision
+			task.state = resume ? .paused : .completed
+			try store.save(task)
+			let filename = "\(UUID().uuidString).bin"
+			let bytes = Data("retained".utf8)
+			let directory = root.appendingPathComponent(task.id.uuidString, isDirectory: true)
+			try bytes.write(to: directory.appendingPathComponent(filename))
+			if resume {
+				let queue = OcrQueue(container: database.persistence.container, taskStore: store)
+				let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true }, ocrQueue: queue)
+				queue.recognizeForTesting = { _ in [] }
+				let finished = expectation(forNotification: .scanOcrDidFinish, object: scan.objectID)
+				XCTAssertTrue(queue.resume(task, for: scan, access: access, grant: nil))
+				await fulfillment(of: [finished], timeout: 8)
+				XCTAssertEqual(page.ocrRevision, page.imageRevision)
+			}
+			XCTAssertTrue(try store.loadPending().isEmpty)
+			XCTAssertEqual(try store.quarantinedTaskIDs(), [task.id])
+			let saved = root.appendingPathComponent(".corrupt-\(task.id.uuidString)", isDirectory: true)
+			XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: saved.path), [filename])
+			XCTAssertEqual(try Data(contentsOf: saved.appendingPathComponent(filename)), bytes)
+		}
 	}
 }

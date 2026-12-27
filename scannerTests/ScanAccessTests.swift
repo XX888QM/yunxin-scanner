@@ -1,5 +1,6 @@
 import CoreData
 import CoreSpotlight
+import QuickLook
 import XCTest
 @testable import scanner
 
@@ -211,6 +212,8 @@ final class ScanAccessTests: XCTestCase {
 			return true
 		}, isLibraryUnlocked: { true })
 		let detailGrant = try await access.authorize(scans: [scan], reason: "open detail")
+		XCTAssertThrowsError(try access.validate(detailGrant, scans: [other]))
+		XCTAssertThrowsError(try access.ocrAccess(for: other, grant: detailGrant))
 		let otherRequest = try XCTUnwrap(ScanTrashRequest(.moveToTrash, scan: other))
 		await XCTAssertThrowsErrorAsync { try await access.authorizeTrash(otherRequest, using: detailGrant) }
 		let request = try XCTUnwrap(ScanTrashRequest(.moveToTrash, scan: scan))
@@ -223,6 +226,56 @@ final class ScanAccessTests: XCTestCase {
 		let restore = try XCTUnwrap(ScanTrashRequest(.restore, scan: scan))
 		await XCTAssertThrowsErrorAsync { try await access.authorizeTrash(restore, using: detailGrant) }
 		XCTAssertThrowsError(try access.validate(detailGrant, scans: [scan]))
+	}
+
+	func testLockProtectsFirstLineInListsAndSearch() async throws {
+		let persistence = try ScanTestDatabase.makePersistentController(for: self)
+		let context = persistence.container.viewContext
+		let scan = try ScanTestFixture(context: context).makeScan(pageCount: 1)
+		let page = try XCTUnwrap(scan.capturesArray.first)
+		let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
+		let grant = try await access.authorize(scans: [scan], reason: "test")
+		let text = "SYNTHETIC PRIVATE FIRST LINE"
+		try OcrQueue.commit([ScanOCRValue(order: 0, text: text, box: CGRect(x: 0.1, y: 0.3, width: 0.5, height: 0.1))],
+			to: page.objectID, expectedImageRevision: page.imageRevision, expectedContentRevision: page.contentRevision,
+			coordinator: persistence.container.persistentStoreCoordinator, mergingInto: [context], setTitleFromFirstPage: true,
+			access: access.ocrAccess(for: scan, grant: grant), save: { try $0.save() })
+		XCTAssertEqual(scan.libraryTitle, text)
+		try ScanPersistentProtection.enable(from: scan, grant: grant, access: access, context: context) { access.invalidate() }
+		XCTAssertEqual(scan.title, text)
+		XCTAssertNotEqual(scan.libraryTitle, text)
+		XCTAssertNil(scan.searchHit(for: text))
+		XCTAssertFalse(ScanLibraryFilter(query: text, textMatches: [scan.objectID]).matches(scan))
+	}
+
+	func testMarkupDoesNotOverwritePreviewBeforeAcceptingCorrectionLoss() async throws {
+		let persistence = try ScanTestDatabase.makePersistentController(for: self)
+		let context = persistence.container.viewContext
+		let fixture = ScanTestFixture(context: context)
+		let scan = try fixture.makeScan(pageCount: 1)
+		let page = try XCTUnwrap(scan.capturesArray.first)
+		try fixture.setLines([("Draft", CGRect(x: 0, y: 0, width: 1, height: 0.5))], on: page)
+		let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
+		let grant = try await access.authorize(scans: [scan], reason: "test")
+		try ScanPageEdits(access: access).correct(XCTUnwrap(page.currentOCRItems.first), text: "Corrected", suppressed: false, grant: grant)
+		let coordinator = QuickLookController(scanCapture: page, grant: grant, accessSession: access, ocrQueue: .shared).makeCoordinator()
+		defer { coordinator.cleanup() }
+		let controller = QLPreviewController()
+		let preview = coordinator.previewController(controller, previewItemAt: 0)
+		XCTAssertEqual(coordinator.previewController(controller, editingModeFor: preview), .createCopy)
+		let url = try XCTUnwrap(preview.previewItemURL)
+		let original = try Data(contentsOf: url)
+		let copy = url.appendingPathExtension("edited.jpg")
+		defer { try? FileManager.default.removeItem(at: copy) }
+		let image = UIGraphicsImageRenderer(size: CGSize(width: 60, height: 80)).image { renderer in
+			UIColor.blue.setFill()
+			renderer.fill(CGRect(x: 0, y: 0, width: 60, height: 80))
+		}
+		try XCTUnwrap(image.jpegData(compressionQuality: 0.9)).write(to: copy)
+		coordinator.previewController(controller, didSaveEditedCopyOf: preview, at: copy)
+		XCTAssertEqual(try Data(contentsOf: url), original)
+		XCTAssertEqual(page.imageRevision, 0)
+		XCTAssertEqual(page.currentOCRItems.first?.correctedText, "Corrected")
 	}
 
 	func testRestoringATrashedScanKeepsItsLockAndCannotReplayTheOldDeleteGrant() async throws {
@@ -649,7 +702,9 @@ final class ScanAccessTests: XCTestCase {
 	}
 
 	func testLockedScanFlagsChangeOnlyAfterAuthentication() async throws {
-		let (persistence, scan) = try makeScan(locked: true)
+		let persistence = try ScanTestDatabase.makePersistentController(for: self)
+		let fixture = ScanTestFixture(context: persistence.container.viewContext)
+		let scan = try fixture.makeScan(locked: true)
 		var results = [false, true]
 		let session = ScanAccessSession(authenticate: { _ in results.removeFirst() }, isLibraryUnlocked: { true })
 		await XCTAssertThrowsErrorAsync {
@@ -660,12 +715,25 @@ final class ScanAccessTests: XCTestCase {
 		XCTAssertTrue(scan.pinned)
 		XCTAssertTrue(scan.locked)
 
-		let (openPersistence, openScan) = try makeScan()
+		let openScan = try fixture.makeScan()
 		let openSession = ScanAccessSession(authenticate: { _ in XCTFail("No authentication expected"); return false }, isLibraryUnlocked: { true })
 		try await openSession.toggle(\.fave, of: openScan, reason: "收藏")
 		XCTAssertTrue(openScan.fave)
-		withExtendedLifetime(persistence) {}
-		withExtendedLifetime(openPersistence) {}
+		let staleAccess = try await openSession.authorize(scans: [openScan], reason: "test")
+		persistence.container.viewContext.automaticallyMergesChangesFromParent = false
+		let objectID = openScan.objectID
+		let writer = persistence.container.newBackgroundContext()
+		try writer.performAndWait {
+			let remote = try XCTUnwrap(try writer.existingObject(with: objectID) as? Scan)
+			remote.locked = true
+			try writer.save()
+		}
+		await XCTAssertThrowsErrorAsync {
+			try await openSession.toggle(\.fave, of: openScan, reason: "test", using: staleAccess)
+		}
+		persistence.container.viewContext.refresh(openScan, mergeChanges: false)
+		XCTAssertTrue(openScan.locked)
+		XCTAssertTrue(openScan.fave)
 	}
 }
 

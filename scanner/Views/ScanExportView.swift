@@ -273,7 +273,7 @@ struct ScanExportSheet: View {
 			} else {
 				previewSection
 			}
-			if let operationMessage {
+			if let operationMessage, scenePhase == .active {
 				Text(operationMessage).font(.system(size: 14, weight: .semibold)).foregroundColor(ScanTheme.ink).fixedSize(horizontal: false, vertical: true)
 			}
 			if let status {
@@ -601,11 +601,15 @@ struct ScanExportSheet: View {
 			      source.deletedAt == nil, !source.isDeleted else { throw ScanExportError.unavailablePage }
 			authorizedSourceCategory = source.scanCategory
 			sourceAccessNeedsReauthorization = false
-			knownSourceObjectIDs = Set([source.objectID] + source.capturesArray.flatMap { [$0.objectID] + $0.recognizedItemsArray.map(\.objectID) })
-			if kind == .text, source.totalRecognizedItems == 0 {
-				status = L10n.t("还没有识别文字。先回到详情点「开始识别」。", "No recognized text yet. Return to the scan and choose Recognize first.")
-				return
+			let active = try ScanExportRequest.validatedReferences(for: source, selection: request.pages)
+			let captures = source.capturesArray
+			knownSourceObjectIDs = Set([source.objectID] + captures.flatMap { [$0.objectID] + $0.recognizedItemsArray.map(\.objectID) })
+			let selected = Set(request.pages)
+			let selectedPages = zip(active, captures).filter { selected.contains($0.0) }
+			if kind == .text, !selectedPages.contains(where: { !$0.1.currentOCRItems.isEmpty }) {
+				throw ScanExportError.noExportableText
 			}
+			let liveRevisions = Dictionary(uniqueKeysWithValues: selectedPages.map { ($0.0.pageID, $0.1.contentRevision) })
 			let next: ScanExportRequest
 			if request.identityLayout != nil {
 				next = request
@@ -614,18 +618,14 @@ struct ScanExportSheet: View {
 				var ordinary = preset.makeRequest(pages: request.pages, displayName: request.displayName)
 				ordinary.options.searchable = request.options.searchable
 				ordinary.options.watermark = requiresPrivacyConfirmation ? source.resolvedWatermark : nil
-				ordinary.options.redactDigits = source.scanCategory == .identity || identityPresetSelected
+				ordinary.options.redactDigits = request.options.redactDigits || source.scanCategory == .identity || identityPresetSelected
 				ordinary.redactions = request.redactions
 				if manualReviewConfirmed {
-					ordinary.manualReviewRevisions = Dictionary(uniqueKeysWithValues: request.pages.compactMap { reference in
-						guard let page = source.capturesArray.first(where: { $0.id == reference.pageID }) else { return nil }
-						return (reference.pageID, Int64(page.contentRevision))
-					})
+					ordinary.manualReviewRevisions = liveRevisions.mapValues { Int64($0) }
 				}
 				next = ordinary
 			}
 			if !quickShare, request.identityLayout == nil, !isConsumerRefresh {
-				let liveRevisions = Dictionary(uniqueKeysWithValues: source.capturesArray.compactMap { page in page.id.map { ($0, page.contentRevision) } })
 				var checkpoint: ScanTaskCheckpoint
 				if let exportTaskID {
 					do {
@@ -638,10 +638,7 @@ struct ScanExportSheet: View {
 				} else {
 					checkpoint = ScanTaskCheckpoint(kind: .export, destinationScanID: source.id)
 					checkpoint.orderedPageReferences = request.pages
-					checkpoint.expectedContentRevisions = Dictionary(uniqueKeysWithValues: request.pages.compactMap { reference in
-						guard let revision = liveRevisions[reference.pageID] else { return nil }
-						return (reference.pageID, revision)
-					})
+					checkpoint.expectedContentRevisions = liveRevisions
 				}
 				checkpoint.preset = ScanExportPreset(name: "resume", kind: kind, quality: quality, filter: filter, paper: paper, targetBytes: targetBytes)
 				checkpoint.state = .running
@@ -747,10 +744,7 @@ struct ScanExportSheet: View {
 	private func sourceScan() throws -> Scan {
 		let scanIDs = Set(request.pages.map(\.scanID))
 		guard scanIDs.count == 1, let id = scanIDs.first else { throw ScanExportError.invalidRequest }
-		let fetch = NSFetchRequest<Scan>(entityName: "Scan")
-		fetch.fetchLimit = 1
-		fetch.predicate = NSPredicate(format: "id == %@ AND deletedAt == nil", id as CVarArg)
-		guard let result = try context.fetch(fetch).first else { throw ScanExportError.unavailablePage }
+		guard let result = try? ScanPageIdentityValidation.uniqueScan(with: id, in: context), result.deletedAt == nil else { throw ScanExportError.unavailablePage }
 		return result
 	}
 

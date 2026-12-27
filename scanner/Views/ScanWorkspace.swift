@@ -31,6 +31,96 @@ extension ScanUserError {
 	}
 }
 
+struct ScanUndoPageButton: View {
+	@ObservedObject var scan: Scan
+	let restore: (ScanCapture) -> Void
+
+	var body: some View {
+		let pages = scan.restorablePages
+		if let latest = pages.first {
+			Button(pages.count > 1
+				? L10n.t("已删除 \(pages.count) 页 · 撤销最近一次删除", "\(L10n.count(pages.count, "page")) deleted · Undo last delete")
+				: L10n.t("已删除 · 撤销最近一次删除", "Deleted · Undo last delete")) { restore(latest) }
+				.frame(maxWidth: .infinity).padding().background(ScanTheme.well)
+		}
+	}
+}
+
+@MainActor
+struct ScanPageReplacement {
+	let page: ScanCapture
+	let baseline: ScanReplacementBaseline
+	let grant: ScanAccessGrant
+
+	static func request(_ page: ScanCapture, grant: ScanAccessGrant, pending: Binding<Self?>) {
+		guard let baseline = ScanReplacementBaseline(page) else {
+			AppState.shared.presentError(.actionFailed(ScanPageEditError.stale))
+			return
+		}
+		let request = Self(page: page, baseline: baseline, grant: grant)
+		if page.hasManualOCR { pending.wrappedValue = request }
+		else { request.present() }
+	}
+
+	func present() {
+		guard let scan = page.parent, ScanReplacementBaseline(page) == baseline,
+		      (try? ScanAccessSession.shared.validate(grant, scans: [scan])) != nil else {
+			AppState.shared.presentError(.actionFailed(ScanPageEditError.stale))
+			return
+		}
+		CameraScanViewModel.shared.present(.replace(page, grant))
+	}
+}
+
+extension View {
+	func confirmPageReplacement(_ pending: Binding<ScanPageReplacement?>) -> some View {
+		alert(L10n.t("重扫这一页？", "Rescan this page?"),
+		      isPresented: Binding(get: { pending.wrappedValue != nil }, set: { if !$0 { pending.wrappedValue = nil } }),
+		      presenting: pending.wrappedValue) { request in
+			Button(L10n.t("取消", "Cancel"), role: .cancel) {}.accessibilityIdentifier("pages.replace.cancel")
+			Button(L10n.t("继续重扫", "Continue"), role: .destructive) { request.present() }.accessibilityIdentifier("pages.replace.confirm")
+		} message: { _ in
+			Text(L10n.t("本页有手动修订或隐藏的文字。重扫后，新图的识别结果会替换这些记录。", "This page has corrected or hidden text. Rescanning replaces those edits with results from the new image."))
+		}
+	}
+}
+
+struct ScanPageExport: Identifiable {
+	let id = UUID()
+	let source: Scan
+	let request: ScanExportRequest
+	let resumed: ScanTaskCheckpoint?
+	let quickShare: Bool
+	let layout: ScanIdentityLayout?
+
+	init(source: Scan, selectedIDs: Set<NSManagedObjectID> = [], resumed: ScanTaskCheckpoint? = nil, quickShare: Bool = false, layout: ScanIdentityLayout? = nil) throws {
+		let active = try ScanExportRequest.validatedReferences(for: source, selection: resumed?.orderedPageReferences)
+		let pages: [ScanPageReference]
+		if selectedIDs.isEmpty {
+			pages = resumed?.orderedPageReferences ?? active
+		} else {
+			pages = zip(source.capturesArray, active).filter { selectedIDs.contains($0.0.objectID) }.map(\.1)
+			guard pages.count == selectedIDs.count else { throw ScanExportError.unavailablePage }
+		}
+		let name = source.title ?? L10n.t("扫描件", "Scan")
+		self.source = source
+		self.resumed = resumed
+		self.quickShare = quickShare
+		self.layout = layout
+		request = resumed?.preset?.makeRequest(pages: pages, displayName: name)
+			?? ScanExportRequest(pages: pages, kind: .pdf, options: ScanExportOptions(), targetBytes: nil, redactions: [], displayName: name)
+	}
+
+	@MainActor @ViewBuilder
+	func sheet(identitySeed: ScanExportRequest? = nil, onDone: @escaping () -> Void) -> some View {
+		if source.scanCategory == .identity || layout != nil {
+			ScanIdentityExportView(scan: source, seed: identitySeed, layout: layout ?? .pages, onDone: onDone)
+		} else {
+			ScanExportSheet(request: request, resumedTask: resumed, quickShare: quickShare)
+		}
+	}
+}
+
 struct ScanDetailView: View {
 	@Environment(\.managedObjectContext) private var viewContext
 	@Environment(\.presentationMode) private var presentationMode
@@ -42,13 +132,13 @@ struct ScanDetailView: View {
 	@ObservedObject private var appState = AppState.shared
 	
 	@State private var titleDraft = ScanTitleDraft()
-	@State private var showExport = false
-	@State private var showQuickShare = false
+	@State private var export: ScanPageExport?
+	@State private var pendingReplacement: ScanPageReplacement?
 	@State private var openingPendingOCRPageTools = false
-	@State private var identityExportLayout: ScanIdentityLayout?
 	@State private var pendingDelete: ScanTrashRequest?
 	@State private var trashAction: ScanTrashRequest?
 	@State private var showUnlockProtectionConfirmation = false
+	@State private var lockFailed = false
 	@State private var revealed = false
 	@State private var accessGrant: ScanAccessGrant?
 	@State private var isAuthorizing = false
@@ -64,8 +154,13 @@ struct ScanDetailView: View {
 		initialMatch?.current(in: scan)
 	}
 
+	private var matchedItemObjectID: NSManagedObjectID? {
+		guard let match = currentInitialMatch else { return nil }
+		return scan.capturesArray.first { $0.id == match.page.pageID }?.currentOCRItems.first { $0.id == match.itemID }?.objectID
+	}
+
 	var hasCurrentAccess: Bool {
-		guard editorPresentation.isForegroundActive, revealed, let accessGrant else { return false }
+		guard scanAvailable, editorPresentation.isForegroundActive, revealed, let accessGrant else { return false }
 		do {
 			try accessSession.validate(accessGrant, scans: [scan])
 			return true
@@ -73,15 +168,26 @@ struct ScanDetailView: View {
 			return false
 		}
 	}
+
+	private var scanAvailable: Bool { scan.managedObjectContext != nil && !scan.isDeleted && scan.deletedAt == nil && scan.id != nil }
 	
 	var body: some View {
 		ZStack {
 			if !hasCurrentAccess {
 				VStack(spacing: 14) {
-					ProgressView()
-					Text(L10n.t("正在验证…", "Authenticating…"))
-						.font(.system(size: 15))
-						.foregroundColor(ScanTheme.muted)
+					if !scanAvailable {
+						Text(ScanPageEditError.missingScan.localizedDescription)
+						Button(L10n.t("返回扫描件列表", "Back to scans"), action: close)
+					} else if isAuthorizing || !editorPresentation.isForegroundActive {
+						ProgressView()
+						Text(L10n.t("正在验证…", "Authenticating…"))
+							.font(.system(size: 15))
+							.foregroundColor(ScanTheme.muted)
+					} else {
+						Text(L10n.t("验证未完成，请重试。", "Authentication did not complete. Try again."))
+						Button(L10n.t("重试验证", "Retry authentication"), action: revealIfAllowed)
+							.accessibilityIdentifier("library.authorization.retry")
+					}
 				}
 				.frame(maxWidth: .infinity, maxHeight: .infinity)
 				.background(ScanTheme.canvas.ignoresSafeArea())
@@ -118,28 +224,17 @@ struct ScanDetailView: View {
 				}
 			}
 		}
-		.sheet(isPresented: $showExport, onDismiss: {
-			identityExportLayout = nil
+		.sheet(item: $export, onDismiss: {
 			if pendingExportForScan != nil { appState.pendingExportTask = nil }
-		}) {
-			if scan.scanCategory == .identity || identityExportLayout != nil {
-				ScanIdentityExportView(scan: scan, layout: identityExportLayout ?? .pages) {
-					showExport = false
-					identityExportLayout = nil
-				}
-			} else {
-				let resumed = pendingExportForScan
-				let pages = resumed?.orderedPageReferences ?? scan.capturesArray.compactMap { capture in
-					guard let scanID = scan.id, let pageID = capture.id else { return nil }
-					return ScanPageReference(scanID: scanID, pageID: pageID)
-				}
-				let request = resumed?.preset?.makeRequest(pages: pages, displayName: scan.title ?? L10n.t("扫描件", "Scan"))
-					?? ScanExportRequest(pages: pages, kind: .pdf, options: ScanExportOptions(), targetBytes: nil, redactions: [], displayName: scan.title ?? L10n.t("扫描件", "Scan"))
-				ScanExportSheet(request: request, resumedTask: resumed)
-			}
+		}) { item in
+			item.sheet { export = nil }
 		}
-		.sheet(isPresented: $showQuickShare) {
-			ScanExportSheet(request: quickShareRequest, quickShare: true)
+		.confirmPageReplacement($pendingReplacement)
+		.alert(L10n.t("锁定失败", "Couldn’t lock scan"), isPresented: $lockFailed) {
+			Button(L10n.t("取消", "Cancel"), role: .cancel) {}
+			Button(L10n.t("重试", "Retry")) { Task { toggleLock() } }.accessibilityIdentifier("library.lock.retry")
+		} message: {
+			Text(L10n.t("未能保存锁定设置，这份扫描件仍未锁定。请重试。", "Lock settings could not be saved. This scan is still unlocked. Please try again."))
 		}
 		.alert(
 			L10n.t("移到最近删除？", "Move to Recently Deleted?"),
@@ -185,10 +280,7 @@ struct ScanDetailView: View {
 			guard !Task.isCancelled, let phase = editorPresentation.applicationPhase else { return }
 			let shouldRelock = Self.shouldRelock(phase: phase, isLocked: scan.locked, ignoringSceneLock: ScanAuth.shouldIgnoreSceneLock)
 			if phase == .background || shouldRelock {
-				accessGrant = nil
-				revealed = false
-				showExport = false
-				pendingDelete = nil
+				clearProtectedState()
 				if shouldRelock { ScanAuth.markLocked() }
 			} else if Self.shouldAuthorizeOnForeground(phase: phase, hasCurrentAccess: hasCurrentAccess) {
 				revealIfAllowed()
@@ -196,9 +288,12 @@ struct ScanDetailView: View {
 		}
 		.onChange(of: accessSession.generation) { _ in
 			guard !hasCurrentAccess else { return }
-			accessGrant = nil
-			revealed = false
+			clearProtectedState()
 			if editorPresentation.isForegroundActive { revealIfAllowed() }
+		}
+		.onChange(of: scanAvailable ? scan.locked : nil) { _ in
+			clearProtectedState()
+			revealIfAllowed()
 		}
 		.onChange(of: editorPresentation.item?.id) { id in
 			if id == nil && editorPresentation.isForegroundActive { revealIfAllowed() }
@@ -224,7 +319,7 @@ struct ScanDetailView: View {
 			appState.pendingExportTask = nil
 			return
 		}
-		showExport = true
+		beginExport(resumed: pendingExportForScan)
 	}
 
 	private func openPendingOCRPageToolsIfNeeded() {
@@ -271,7 +366,7 @@ struct ScanDetailView: View {
 		}
 		.background(ScanTheme.canvas.ignoresSafeArea())
 		.onAppear {
-			guard let itemID = currentInitialMatch?.itemID else { return }
+			guard let itemID = matchedItemObjectID else { return }
 			DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { proxy.scrollTo(itemID, anchor: .center) }
 		}
 		}
@@ -280,9 +375,12 @@ struct ScanDetailView: View {
 	@ViewBuilder
 	var detailToolbar: some View {
 		Button {
-			guard hasCurrentAccess else { return }
-			scan.fave.toggle()
-			ScanSave.context(viewContext)
+			guard hasCurrentAccess, let accessGrant else { return }
+			Task {
+				do {
+					try await accessSession.toggle(\.fave, of: scan, reason: L10n.t("验证后修改这份扫描件的收藏状态", "Authenticate to change this scan’s favorite status"), using: accessGrant)
+				} catch { appState.presentError(.actionFailed(error)) }
+			}
 		} label: {
 			Image(systemName: scan.fave ? "star.fill" : "star")
 				.frame(minWidth: 44, minHeight: 44)
@@ -303,8 +401,7 @@ struct ScanDetailView: View {
 		}
 
 		Button {
-			guard hasCurrentAccess else { return }
-			showExport = true
+			beginExport()
 		} label: {
 			Image(systemName: "square.and.arrow.up")
 				.frame(minWidth: 44, minHeight: 44)
@@ -324,24 +421,22 @@ struct ScanDetailView: View {
 		.disabled(trashAction != nil)
 	}
 
-	private var quickShareRequest: ScanExportRequest {
-		let pages = scan.capturesArray.compactMap { capture -> ScanPageReference? in
-			guard let scanID = scan.id, let pageID = capture.id else { return nil }
-			return ScanPageReference(scanID: scanID, pageID: pageID)
+	private func beginExport(resumed: ScanTaskCheckpoint? = nil, quickShare: Bool = false, layout: ScanIdentityLayout? = nil) {
+		guard hasCurrentAccess else { return }
+		do {
+			export = try ScanPageExport(source: scan, resumed: resumed, quickShare: quickShare, layout: layout)
+		} catch {
+			if resumed != nil { appState.pendingExportTask = nil }
+			appState.presentError(.actionFailed(error))
 		}
-		return ScanExportRequest(
-			pages: pages,
-			kind: .pdf,
-			options: ScanExportOptions(),
-			targetBytes: nil,
-			redactions: [],
-			displayName: scan.title ?? L10n.t("扫描件", "Scan")
-		)
 	}
 	
 	var redactionNotice: String {
 		if scan.canRedactSensitiveNumbers {
 			return L10n.t("导出时会遮住识别到的证件号。请在导出后自行核对一遍。", "The ID number we detected will be covered on export. Please double-check the result.")
+		}
+		if scan.capturesArray.contains(where: { $0.currentOCRItems.contains(where: \.requiresNumberMask) }) {
+			return L10n.t("识别到了证件号，但无法准确定位。请重新识别，并在导出前逐页核对遮挡位置。", "An ID number was detected, but its location is unclear. Recognize the text again and check the masking on each page before exporting.")
 		}
 		if ocr.isRunning(scan) {
 			return L10n.t("正在识别，识别完才能判断能否遮住号码。", "Still recognizing — we’ll know if the number can be covered once it finishes.")
@@ -350,7 +445,7 @@ struct ScanDetailView: View {
 	}
 	
 	func revealIfAllowed() {
-		guard isVisible, editorPresentation.isForegroundActive, !isAuthorizing,
+		guard isVisible, scanAvailable, editorPresentation.isForegroundActive, !isAuthorizing,
 			  !hasCurrentAccess, editorPresentation.item == nil else { return }
 		isAuthorizing = true
 		let requestGeneration = accessSession.generation
@@ -362,7 +457,7 @@ struct ScanDetailView: View {
 			}
 			do {
 				let grant = try await accessSession.authorize(scans: [scan], reason: L10n.t("解锁这份扫描件", "Unlock this scan"))
-				guard isVisible else { return }
+				guard isVisible, scanAvailable else { return }
 				try accessSession.validate(grant, scans: [scan])
 				accessGrant = grant
 				revealed = true
@@ -373,7 +468,7 @@ struct ScanDetailView: View {
 				if let recoveryIntent { appState.discardOCRRecovery(recoveryIntent) }
 				accessGrant = nil
 				revealed = false
-				guard isVisible, requestGeneration == accessSession.generation, editorPresentation.isForegroundActive else { return }
+				guard isVisible, scanAvailable, requestGeneration == accessSession.generation, editorPresentation.isForegroundActive else { return }
 				if scan.locked {
 					AppState.shared.presentError(ScanAuth.unlockFailure)
 					close()
@@ -405,8 +500,7 @@ struct ScanDetailView: View {
 			.foregroundColor(ScanTheme.muted)
 			if scan.scanCategory != .identity && !scan.locked {
 				Button {
-					guard hasCurrentAccess else { return }
-					showQuickShare = true
+					beginExport(quickShare: true)
 				} label: {
 					Label(L10n.t("快速分享 PDF", "Quick share PDF"), systemImage: "paperplane")
 						.frame(maxWidth: .infinity, minHeight: 44)
@@ -485,6 +579,12 @@ struct ScanDetailView: View {
 				.accessibilityLabel(L10n.t("整理页面与 OCR", "Organize pages and OCR"))
 				.accessibilityIdentifier("pages.edit")
 			}
+			ScanUndoPageButton(scan: scan) { page in
+				guard hasCurrentAccess, let accessGrant else { return }
+				do { try ScanPageEdits(access: accessSession).restore(page, grant: accessGrant) }
+				catch { appState.presentError(.actionFailed(error)) }
+			}
+			.accessibilityIdentifier("library.page.undo")
 			ScrollView(.horizontal, showsIndicators: false) {
 				HStack(spacing: 12) {
 					ForEach(Array(scan.capturesArray.enumerated()), id: \.element.objectID) { index, capture in
@@ -531,12 +631,13 @@ struct ScanDetailView: View {
 			}
 			
 			Menu {
-			Button {
-					guard hasCurrentAccess else { return }
-					if let accessGrant { CameraScanViewModel.shared.present(.replace(capture, accessGrant)) }
+				Button {
+					guard hasCurrentAccess, let accessGrant else { return }
+					ScanPageReplacement.request(capture, grant: accessGrant, pending: $pendingReplacement)
 				} label: {
 					Label(L10n.t("重扫这一页", "Rescan page"), systemImage: "camera.rotate")
 				}
+				.accessibilityIdentifier("library.page.rescan.\(Int(capture.order) + 1)")
 				Button {
 					guard hasCurrentAccess else { return }
 					move(capture, by: -1)
@@ -557,6 +658,7 @@ struct ScanDetailView: View {
 					Label(L10n.t("删除此页", "Delete page"), systemImage: "trash")
 				}
 				.disabled(scan.capturesArray.count <= 1)
+				.accessibilityIdentifier("library.page.delete.\(Int(capture.order) + 1)")
 			} label: {
 				HStack(spacing: 4) {
 					Text(L10n.t("第 \(number) 页", "Page \(number)"))
@@ -567,20 +669,22 @@ struct ScanDetailView: View {
 				.frame(minHeight: 44)
 			}
 			.accessibilityLabel(L10n.t("第 \(number) 页的更多操作", "More actions for page \(number)"))
+			.accessibilityIdentifier("library.page.menu.\(Int(capture.order) + 1)")
 		}
 	}
 	
 	var textBlock: some View {
 		VStack(alignment: .leading, spacing: 10) {
+			let matchedID = matchedItemObjectID
 			HStack {
 				Text(L10n.t("识别文字", "Recognized text"))
 					.font(.system(size: 13, weight: .semibold))
 					.foregroundColor(ScanTheme.muted)
 				Spacer()
-				if scan.totalRecognizedItems == 0 || scan.capturesArray.contains(where: { $0.ocrRevision != $0.imageRevision }), !ocr.isRunning(scan) {
+				if scan.capturesArray.contains(where: { $0.ocrRevision != $0.imageRevision || $0.recognizedItemsArray.isEmpty }), !ocr.isRunning(scan) {
 					Button(L10n.t("开始识别", "Recognize")) {
 						guard hasCurrentAccess else { return }
-						OcrQueue.shared.enqueue(scan, access: accessSession, grant: accessGrant)
+						OcrQueue.shared.enqueue(scan, access: accessSession, grant: accessGrant, retryEmptyResults: true)
 					}
 					.font(.system(size: 14, weight: .semibold))
 					.foregroundColor(ScanTheme.ink)
@@ -605,14 +709,14 @@ struct ScanDetailView: View {
 							.font(.system(size: 13, weight: .semibold))
 							.foregroundColor(ScanTheme.gold)
 						ForEach(capture.currentOCRItems, id: \.objectID) { item in
-							if let itemID = item.id, let text = item.effectiveText {
+							if let text = item.effectiveText {
 								Text(text)
 									.font(.system(size: 16))
 									.foregroundColor(ScanTheme.ink)
 									.lineSpacing(4)
 									.padding(.vertical, 2)
-									.background(itemID == currentInitialMatch?.itemID ? ScanTheme.gold.opacity(0.28) : .clear, in: RoundedRectangle(cornerRadius: 4))
-									.id(itemID)
+									.background(item.objectID == matchedID ? ScanTheme.gold.opacity(0.28) : .clear, in: RoundedRectangle(cornerRadius: 4))
+									.id(item.objectID)
 									.textSelection(.enabled)
 							}
 						}
@@ -636,7 +740,7 @@ struct ScanDetailView: View {
 			}
 			HStack {
 				if let amount = scan.amountText { Text(amount) }
-				if let date = scan.receiptDate { Text(date, style: .date) }
+				if let date = scan.receiptDisplayDate() { Text(date, style: .date) }
 			}
 			.foregroundColor(ScanTheme.muted)
 			Button(L10n.t("用这些信息命名", "Use this as the title")) {
@@ -741,11 +845,11 @@ struct ScanDetailView: View {
 				finishRelockAfterSuccess()
 			}
 		} catch ScanAccessError.denied {
-			accessGrant = nil
-			revealed = false
+			clearProtectedState()
+			appState.presentError(.actionFailed(ScanAccessError.denied))
 			close()
 		} catch {
-			AppState.shared.presentError(.saveFailed)
+			lockFailed = true
 		}
 	}
 
@@ -754,15 +858,20 @@ struct ScanDetailView: View {
 		finishRelockAfterSuccess()
 	}
 
-	private func finishRelockAfterSuccess() {
-		accessSession.invalidate()
+	private func clearProtectedState() {
 		accessGrant = nil
 		revealed = false
-		watermarkDraft = ""
-		showExport = false
+		export = nil
+		pendingReplacement = nil
 		pendingDelete = nil
+		lockFailed = false
 		showUnlockProtectionConfirmation = false
-		identityExportLayout = nil
+	}
+
+	private func finishRelockAfterSuccess() {
+		accessSession.invalidate()
+		clearProtectedState()
+		watermarkDraft = ""
 		openingPendingOCRPageTools = false
 		close()
 	}
@@ -808,10 +917,8 @@ struct ScanDetailView: View {
 		watermarkDraft = scan.watermarkText ?? fallback
 	}
 	
-		func composeIdentity() {
-		guard hasCurrentAccess else { return }
-		identityExportLayout = .frontBack
-		showExport = true
+	func composeIdentity() {
+		beginExport(layout: .frontBack)
 	}
 	
 	var isPresentedAsRoot: Bool {
@@ -830,8 +937,11 @@ struct ScanDetailView: View {
 
 struct LiveTextScanView: View {
 	@Environment(\.dismiss) private var dismiss
+	@Environment(\.scenePhase) private var phase
 	@State private var copied = false
 	@State private var cameraStatus = AVCaptureDevice.authorizationStatus(for: .video)
+	@State private var requestingPermission = false
+	@State private var cameraReady = false
 	
 	var body: some View {
 		NavigationView {
@@ -853,18 +963,15 @@ struct LiveTextScanView: View {
 							.background(ScanTheme.cta, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
 					}
 					.padding()
-				} else if DataScannerViewController.isAvailable {
-					LiveTextScannerRepresentable { text in
+				} else if cameraStatus != .authorized || phase != .active {
+					ProgressView()
+				} else if cameraReady {
+					LiveTextScannerRepresentable(onUnavailable: { cameraReady = false }) { text in
+						guard phase == .active, AVCaptureDevice.authorizationStatus(for: .video) == .authorized else { return }
 						UIPasteboard.general.string = text
 						copied = true
 					}
 					.ignoresSafeArea()
-				} else {
-					Text(L10n.t("相机正被占用，请稍后再试。", "The camera is busy. Try again in a moment."))
-						.foregroundColor(ScanTheme.muted)
-						.padding()
-				}
-				if DataScannerViewController.isSupported, cameraStatus != .denied, cameraStatus != .restricted {
 					VStack {
 						Spacer()
 						Text(copied ? L10n.t("已复制", "Copied") : L10n.t("对准文字或二维码，点一下即可复制。", "Point at text or a QR code, then tap to copy."))
@@ -874,6 +981,13 @@ struct LiveTextScanView: View {
 							.background(ScanTheme.card, in: Capsule())
 							.padding(.bottom, 24)
 					}
+				} else {
+					VStack(spacing: 14) {
+						Text(L10n.t("相机暂时不可用，请稍后再试。", "The camera is unavailable. Try again in a moment."))
+							.foregroundColor(ScanTheme.muted)
+						Button(L10n.t("重试", "Retry"), action: refreshCamera)
+					}
+					.padding()
 				}
 			}
 			.navigationTitle(L10n.t("识字 / 扫码", "Live text"))
@@ -883,23 +997,38 @@ struct LiveTextScanView: View {
 					Button(L10n.t("完成", "Done")) { dismiss() }
 				}
 			}
-			.onAppear {
-				if cameraStatus == .notDetermined {
-					AVCaptureDevice.requestAccess(for: .video) { _ in
-						DispatchQueue.main.async {
-							cameraStatus = AVCaptureDevice.authorizationStatus(for: .video)
-						}
-					}
-				}
+			.onAppear(perform: refreshCamera)
+			.onChange(of: phase) { _ in refreshCamera() }
+		}
+	}
+
+	private func refreshCamera() {
+		guard phase == .active, DataScannerViewController.isSupported else {
+			cameraReady = false
+			copied = false
+			return
+		}
+		cameraStatus = AVCaptureDevice.authorizationStatus(for: .video)
+		cameraReady = cameraStatus == .authorized && DataScannerViewController.isAvailable
+		guard cameraStatus == .notDetermined, !requestingPermission else { return }
+		requestingPermission = true
+		ScanLockGate.beginPermissionPrompt()
+		AVCaptureDevice.requestAccess(for: .video) { _ in
+			DispatchQueue.main.async {
+				ScanLockGate.endPermissionPrompt()
+				requestingPermission = false
+				cameraStatus = AVCaptureDevice.authorizationStatus(for: .video)
+				cameraReady = phase == .active && cameraStatus == .authorized && DataScannerViewController.isAvailable
 			}
 		}
 	}
 }
 
 struct LiveTextScannerRepresentable: UIViewControllerRepresentable {
+	var onUnavailable: () -> Void
 	var onText: (String) -> Void
 	
-	func makeCoordinator() -> Coordinator { Coordinator(onText: onText) }
+	func makeCoordinator() -> Coordinator { Coordinator(onUnavailable: onUnavailable, onText: onText) }
 	
 	func makeUIViewController(context: Context) -> DataScannerViewController {
 		let controller = DataScannerViewController(
@@ -910,15 +1039,33 @@ struct LiveTextScannerRepresentable: UIViewControllerRepresentable {
 			isHighlightingEnabled: true
 		)
 		controller.delegate = context.coordinator
-		try? controller.startScanning()
+		do { try controller.startScanning() }
+		catch {
+			DispatchQueue.main.async { [weak controller] in
+				if controller?.delegate != nil { onUnavailable() }
+			}
+		}
 		return controller
+	}
+
+	static func dismantleUIViewController(_ controller: DataScannerViewController, coordinator: Coordinator) {
+		controller.delegate = nil
+		controller.stopScanning()
 	}
 	
 	func updateUIViewController(_ uiViewController: DataScannerViewController, context: Context) {}
 	
 	final class Coordinator: NSObject, DataScannerViewControllerDelegate {
+		let onUnavailable: () -> Void
 		let onText: (String) -> Void
-		init(onText: @escaping (String) -> Void) { self.onText = onText }
+		init(onUnavailable: @escaping () -> Void, onText: @escaping (String) -> Void) {
+			self.onUnavailable = onUnavailable
+			self.onText = onText
+		}
+
+		func dataScanner(_ dataScanner: DataScannerViewController, becameUnavailableWithError error: DataScannerViewController.ScanningUnavailable) {
+			onUnavailable()
+		}
 		
 		func dataScanner(_ dataScanner: DataScannerViewController, didTapOn item: RecognizedItem) {
 			switch item {
@@ -939,7 +1086,7 @@ struct RecentlyDeletedView: View {
 	@Environment(\.managedObjectContext) private var viewContext
 	@ObservedObject private var accessSession = ScanAccessSession.shared
 	@FetchRequest(
-		sortDescriptors: [NSSortDescriptor(keyPath: \Scan.deletedAt, ascending: false)],
+		librarySort: [NSSortDescriptor(keyPath: \Scan.deletedAt, ascending: false)],
 		predicate: NSPredicate(format: "deletedAt != nil"),
 		animation: .default
 	) private var scans: FetchedResults<Scan>
@@ -954,7 +1101,7 @@ struct RecentlyDeletedView: View {
 			}
 			ForEach(scans, id: \.objectID) { scan in
 				VStack(alignment: .leading, spacing: 4) {
-					Text(scan.title ?? L10n.t("未命名", "Untitled"))
+					Text(scan.libraryTitle)
 						.font(.system(size: 17, weight: .semibold))
 					if let deletedAt = scan.deletedAt {
 						Text(L10n.t("删除于 ", "Deleted ") + ScanDateFormat.label(deletedAt))

@@ -17,9 +17,12 @@ enum ScanAccessError: LocalizedError {
 enum ScanPersistentProtection {
 	static func enable(from scan: Scan, grant: ScanAccessGrant, access: ScanAccessSession, context: NSManagedObjectContext, afterPersist: () -> Void) throws {
 		try access.validate(grant, scans: [scan])
-		guard !scan.locked, let coordinator = context.persistentStoreCoordinator else { throw ScanAccessError.denied }
+		guard !scan.locked, scan.managedObjectContext === context, let id = scan.id,
+		      let coordinator = context.persistentStoreCoordinator else { throw ScanAccessError.denied }
+		let objectID = scan.objectID
 		try ScanPageTransaction.perform(coordinator: coordinator, mergingInto: [context]) { transaction in
-			guard let local = try? transaction.existingObject(with: scan.objectID) as? Scan, !local.locked else { throw ScanAccessError.denied }
+			guard let local = try? transaction.existingObject(with: objectID) as? Scan,
+			      local.id == id, local.deletedAt == nil, !local.locked else { throw ScanAccessError.denied }
 			local.locked = true
 			local.lastUpdate = Date()
 		}
@@ -28,9 +31,12 @@ enum ScanPersistentProtection {
 
 	static func remove(from scan: Scan, grant: ScanAccessGrant, access: ScanAccessSession, context: NSManagedObjectContext) throws {
 		try access.validate(grant, scans: [scan])
-		guard scan.locked, let coordinator = context.persistentStoreCoordinator else { throw ScanAccessError.denied }
+		guard scan.locked, scan.managedObjectContext === context, let id = scan.id,
+		      let coordinator = context.persistentStoreCoordinator else { throw ScanAccessError.denied }
+		let objectID = scan.objectID
 		try ScanPageTransaction.perform(coordinator: coordinator, mergingInto: [context]) { transaction in
-			guard let local = try? transaction.existingObject(with: scan.objectID) as? Scan, local.locked else { throw ScanAccessError.denied }
+			guard let local = try? transaction.existingObject(with: objectID) as? Scan,
+			      local.id == id, local.deletedAt == nil, local.locked else { throw ScanAccessError.denied }
 			local.locked = false
 			local.lastUpdate = Date()
 		}
@@ -162,7 +168,7 @@ final class ScanAccessSession: ObservableObject {
 		}
 		guard isForegroundAllowed, requestGeneration == generation,
 			  zip(ids, scans).allSatisfy({ id, scan in
-				scan.id == id && !scan.isDeleted && scan.deletedAt == nil && lockedStates[id] == scan.locked
+				scan.id == id && objectIDs[id] == scan.objectID && !scan.isDeleted && scan.deletedAt == nil && lockedStates[id] == scan.locked
 			  }) else {
 			throw ScanAccessError.denied
 		}
@@ -253,12 +259,25 @@ final class ScanAccessSession: ObservableObject {
 		try await authenticateRequest(reason, automatic: false, generation: generation)
 	}
 
-	func toggle(_ flag: ReferenceWritableKeyPath<Scan, Bool>, of scan: Scan, reason: String) async throws {
-		if scan.locked {
-			let grant = try await authorize(scans: [scan], reason: reason)
-			try validate(grant, scans: [scan])
+	func toggle(_ flag: ReferenceWritableKeyPath<Scan, Bool>, of scan: Scan, reason: String, using detailGrant: ScanAccessGrant? = nil) async throws {
+		guard flag == \.fave || flag == \.pinned,
+		      let context = scan.managedObjectContext, let coordinator = context.persistentStoreCoordinator,
+		      let id = scan.id, !scan.objectID.isTemporaryID else { throw ScanAccessError.denied }
+		let objectID = scan.objectID
+		let locked = scan.locked
+		let previous = scan[keyPath: flag]
+		let grant: ScanAccessGrant
+		if let detailGrant { grant = detailGrant }
+		else { grant = try await authorize(scans: [scan], reason: reason) }
+		try Task.checkCancellation()
+		try validate(grant, scans: [scan])
+		guard scan[keyPath: flag] == previous else { throw ScanAccessError.denied }
+		try ScanPageTransaction.perform(coordinator: coordinator, mergingInto: [context]) { transaction in
+			guard let local = try? transaction.existingObject(with: objectID) as? Scan,
+			      local.id == id, local.deletedAt == nil, local.locked == locked,
+			      local[keyPath: flag] == previous else { throw ScanAccessError.denied }
+			local[keyPath: flag].toggle()
 		}
-		scan[keyPath: flag].toggle()
 	}
 
 	private func authenticateRequest(_ reason: String, automatic: Bool, generation requestGeneration: Int) async throws {
@@ -282,7 +301,8 @@ final class ScanAccessSession: ObservableObject {
 			  Set(ids).isSubset(of: grant.scanIDs),
 			  scans.allSatisfy({ scan in
 				guard let id = scan.id else { return false }
-				return !scan.isDeleted && scan.deletedAt == nil && grant.lockedStates[id] == scan.locked
+				return scan.managedObjectContext != nil && !scan.isDeleted && scan.deletedAt == nil
+					&& grant.objectIDs[id] == scan.objectID && grant.lockedStates[id] == scan.locked
 			  }) else {
 			throw ScanAccessError.denied
 		}

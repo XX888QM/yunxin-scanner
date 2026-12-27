@@ -118,19 +118,123 @@ enum ScanPackageImportTarget {
 	}
 }
 
-@MainActor
-enum ScanPackageSourceAccess {
+struct ScanPackageSourceAccess {
+	private(set) var isAuthorizing = false
+	private(set) var needsAuthorization = true
+
+	mutating func invalidate() { needsAuthorization = true }
+
+	mutating func begin(phase: ScenePhase) -> Bool {
+		guard phase == .active, needsAuthorization, !isAuthorizing else { return false }
+		isAuthorizing = true
+		needsAuthorization = false
+		return true
+	}
+
+	mutating func finish() { isAuthorizing = false }
+
+	static func activeSources(in package: ScanPackage) -> [Scan] {
+		var seen = Set<NSManagedObjectID>()
+		return package.itemsArray.flatMap { item in
+			item.sourcesArray.compactMap { association -> Scan? in
+				guard let scan = association.scan, !scan.isDeleted, scan.deletedAt == nil,
+					seen.insert(scan.objectID).inserted else { return nil }
+				return scan
+			}
+		}
+	}
+
+	@MainActor
 	static func mayDisplayTitles(scans: [Scan], grant: ScanAccessGrant?, access: ScanAccessSession, foreground: Bool) -> Bool {
 		guard foreground, let grant, !scans.isEmpty else { return false }
 		return (try? access.validate(grant, scans: scans)) != nil
+	}
+
+	@MainActor
+	static func isCurrent(_ package: ScanPackage, snapshot: ScanPackageExportSnapshot?, grant: ScanAccessGrant?, access: ScanAccessSession) -> Bool {
+		guard let context = package.managedObjectContext, !package.isDeleted, let grant,
+			(try? access.validate(grant, scans: activeSources(in: package))) != nil else { return false }
+		guard let snapshot else { return true }
+		return (try? ScanPackages.validate(snapshot, package: package, in: context)) != nil
+	}
+}
+
+struct ScanPackageDrafts {
+	private var edits: [NSManagedObjectID: (original: String, value: String)] = [:]
+
+	subscript(id: NSManagedObjectID, saved: String?) -> String {
+		get { edits[id]?.value ?? saved ?? "" }
+		set {
+			let original = edits[id]?.original ?? saved ?? ""
+			edits[id] = newValue == (saved ?? "") ? nil : (original, newValue)
+		}
+	}
+
+	mutating func discard(_ id: NSManagedObjectID) { edits[id] = nil }
+
+	func template(name: String, for package: ScanPackage) throws -> ScanPackageTemplate {
+		let packageID = package.objectID
+		guard !package.isDeleted, !packageID.isTemporaryID, let coordinator = package.managedObjectContext?.persistentStoreCoordinator else { throw ScanPackageError.stale }
+		let packageName = package.name
+		let items = package.itemsArray
+		guard Set(edits.keys).subtracting([packageID]).isSubset(of: items.map(\.objectID)) else { throw ScanPackageError.stale }
+		let entries = try items.map { item in
+			ScanPackageTemplate.Entry(title: try validated(item.objectID, saved: item.title), required: item.required)
+		}
+		let baseline = items.map { (id: $0.objectID, title: $0.title, required: $0.required) }
+		try ScanPageTransaction.perform(coordinator: coordinator, mergingInto: []) { transaction in
+			guard let current = try? transaction.existingObject(with: packageID) as? ScanPackage,
+				!current.isDeleted, current.name == packageName,
+				current.itemsArray.elementsEqual(baseline, by: { item, expected in
+					item.objectID == expected.id && item.title == expected.title && item.required == expected.required
+				}) else { throw ScanPackageError.stale }
+		}
+		return .init(name: name, entries: entries)
+	}
+
+	private func validated(_ id: NSManagedObjectID, saved: String?) throws -> String {
+		if let edit = edits[id], edit.original != (saved ?? ""), edit.value != saved { throw ScanPackageError.stale }
+		let value = self[id, saved].trimmingCharacters(in: .whitespacesAndNewlines)
+		guard !value.isEmpty else { throw ScanPackageError.invalidName }
+		return value
+	}
+
+	mutating func commit(_ package: ScanPackage, only field: NSManagedObjectID? = nil, required: Bool? = nil, in context: NSManagedObjectContext) throws {
+		guard package.managedObjectContext === context, !package.isDeleted, let coordinator = context.persistentStoreCoordinator else { throw ScanPackageError.stale }
+		let packageID = package.objectID
+		if field == nil || field == packageID { _ = try validated(packageID, saved: package.name) }
+		let ids = field.map { [$0] } ?? Array(edits.keys)
+		guard !ids.isEmpty, required != nil || ids.contains(where: { edits[$0] != nil }) else { return }
+		for id in ids where id != packageID {
+			guard let item = try? context.existingObject(with: id) as? ScanPackageItem, !item.isDeleted, item.package == package else { throw ScanPackageError.stale }
+			_ = try validated(id, saved: item.title)
+		}
+		let drafts = self
+		try ScanPageTransaction.perform(coordinator: coordinator, mergingInto: [context]) { transaction in
+			guard let local = try? transaction.existingObject(with: packageID) as? ScanPackage, !local.isDeleted else { throw ScanPackageError.stale }
+			for id in ids {
+				if id == packageID {
+					local.name = try drafts.validated(id, saved: local.name)
+				} else {
+					guard let item = try? transaction.existingObject(with: id) as? ScanPackageItem,
+						!item.isDeleted, item.package == local else { throw ScanPackageError.stale }
+					let title = try drafts.validated(id, saved: item.title)
+					if drafts.edits[id] != nil { item.title = title }
+					if let required { item.required = required }
+				}
+			}
+			if transaction.hasChanges { local.updatedAt = Date() }
+		}
+		for id in ids { discard(id) }
 	}
 }
 
 @MainActor
 struct ScanPackagesView: View {
 	@Environment(\.managedObjectContext) private var context
-	@FetchRequest(sortDescriptors: [NSSortDescriptor(keyPath: \ScanPackage.updatedAt, ascending: false)]) private var packages: FetchedResults<ScanPackage>
+	@FetchRequest(librarySort: [NSSortDescriptor(keyPath: \ScanPackage.updatedAt, ascending: false)]) private var packages: FetchedResults<ScanPackage>
 	@State private var packageName = ""
+	@FocusState private var isNameFocused: Bool
 	@State private var message: String?
 	@State private var activePackageID: NSManagedObjectID?
 	@Binding var importMessage: String?
@@ -150,6 +254,7 @@ struct ScanPackagesView: View {
 			VStack(alignment: .leading, spacing: 16) {
 				VStack(alignment: .leading, spacing: 12) {
 					TextField(L10n.t("材料包名称", "Package name"), text: $packageName)
+						.focused($isNameFocused)
 						.textFieldStyle(.roundedBorder).accessibilityIdentifier("packages.name")
 					Menu {
 						ForEach(examples) { template in
@@ -205,12 +310,14 @@ struct ScanPackagesView: View {
 			}
 			.padding(20)
 		}
+		.scrollDismissesKeyboard(.immediately)
 		.background(ScanTheme.canvas.ignoresSafeArea())
 		.navigationTitle(L10n.t("办事材料包", "Document packages"))
 		.navigationBarTitleDisplayMode(.inline)
 	}
 
 	private func create(_ template: ScanPackageTemplate?) {
+		isNameFocused = false
 		do {
 			let name = packageName.trimmingCharacters(in: .whitespacesAndNewlines)
 			_ = try ScanPackages.create(name: name, template: template, in: context)
@@ -224,6 +331,8 @@ struct ScanPackagesView: View {
 
 @MainActor
 private struct ScanPackageDetailView: View {
+	private enum Field: Hashable { case name, template, newItem, purpose, item(NSManagedObjectID) }
+
 	@Environment(\.managedObjectContext) private var context
 	@Environment(\.dismiss) private var dismiss
 	@Environment(\.scenePhase) private var scenePhase
@@ -244,21 +353,22 @@ private struct ScanPackageDetailView: View {
 	@State private var exportTask: Task<Void, Never>?
 	@State private var exportTaskIdentity = ScanPackageTaskIdentityState()
 	@State private var grant: ScanAccessGrant?
-	@State private var packageNameDraft = ""
+	@FocusState private var focusedField: Field?
+	@State private var drafts = ScanPackageDrafts()
+	@State private var showDraftConflict = false
 	@State private var templateNameDraft = ""
-	@State private var titleDrafts: [NSManagedObjectID: String] = [:]
 	@State private var packagePhotoItems: [PhotosPickerItem] = []
 	@State private var newItemTitle = ""
 	@State private var purpose = L10n.t("仅用于办理业务", "For this application only")
 	@State private var purposeConfirmed = false
-	@State private var isAuthorizing = false
+	@State private var sourceAccess = ScanPackageSourceAccess()
 	@State private var isPreparing = false
 	@State private var errorMessage: String?
 	@State private var preparedMessage: String?
 	@State private var missingConfirmation = false
 	@State private var exportRequestState = ScanPackageExportRequestState()
 	@State private var packageSnapshot: ScanPackageExportSnapshot?
-	@State private var locallyCommittedPackageUpdates = Set<Date>()
+	@State private var locallyCommittedUpdate: Date?
 	@State private var identityRequests: [UUID: ScanIdentityConfirmedRequest] = [:]
 	@State private var identityScan: Scan?
 	@State private var showIdentityEditor = false
@@ -266,31 +376,22 @@ private struct ScanPackageDetailView: View {
 	@State private var activeItem: ScanPackageItem?
 	@State private var showSourcePicker = false
 	@State private var presentedBatch: ScanExportBatch?
-	@State private var presentedBatchID: UUID?
 	@State private var showExportResult = false
-	@State private var isResultDismissing = false
 	@State private var showDeletePackageConfirmation = false
 	@State private var itemPendingDeletion: ScanPackageItem?
 
-	private var activeSources: [Scan] {
-		var result: [Scan] = []
-		var seen = Set<UUID>()
-		for item in package.itemsArray {
-			for association in item.sourcesArray {
-				guard let scan = association.scan, !scan.isDeleted, scan.deletedAt == nil,
-					let id = scan.id, seen.insert(id).inserted else { continue }
-				result.append(scan)
-			}
-		}
-		return result
-	}
+	private var activeSources: [Scan] { ScanPackageSourceAccess.activeSources(in: package) }
 
 	private var canReadSourceTitles: Bool {
 		ScanPackageSourceAccess.mayDisplayTitles(scans: activeSources, grant: grant, access: access, foreground: scenePhase == .active)
 	}
 
+	private var hasCurrentAccess: Bool {
+		ScanPackageSourceAccess.isCurrent(package, snapshot: packageSnapshot, grant: grant, access: access)
+	}
+
 	private var missingItems: [ScanPackageItem] { ScanPackages.missingRequiredItems(in: package) }
-	private var currentBatch: ScanExportBatch? { exportState.currentBatch }
+	private var packageNameDraft: String { drafts[package.objectID, package.name] }
 
 	var body: some View {
 		ScrollView {
@@ -306,6 +407,7 @@ private struct ScanPackageDetailView: View {
 			}
 			.padding(20)
 		}
+		.scrollDismissesKeyboard(.immediately)
 		.background(ScanTheme.canvas.ignoresSafeArea())
 		.accessibilityIdentifier("packages.detail")
 		.navigationTitle(package.name ?? L10n.t("材料包", "Package"))
@@ -326,16 +428,33 @@ private struct ScanPackageDetailView: View {
 			}
 		}
 		.task { await authorizeSources() }
-		.onAppear { packageNameDraft = package.name ?? ""; resetTitleDrafts() }
 		.onChange(of: package.updatedAt) { updatedAt in
-			if let updatedAt, locallyCommittedPackageUpdates.remove(updatedAt) != nil { return }
+			defer { locallyCommittedUpdate = nil }
+			if let updatedAt, locallyCommittedUpdate == updatedAt { return }
 			invalidatePackageWork(clearIdentity: true)
+			sourceAccess.invalidate()
 			Task { await authorizeSources() }
 		}
-		.onChange(of: access.generation) { _ in revokeAccess() }
-		.onChange(of: scenePhase) { phase in if phase != .active { revokeAccess() } else { Task { await authorizeSources() } } }
+		.onReceive(NotificationCenter.default.publisher(for: .NSManagedObjectContextObjectsDidChange, object: context)) { notification in
+			handleSourceContextChange(notification)
+		}
+		.onChange(of: access.generation) { _ in if !hasCurrentAccess { revokeAccess() } }
+		.onChange(of: scenePhase) { phase in
+			if ScanAccessSession.shouldRevokeAccess(phase: phase, ignoringSceneLock: ScanAuth.shouldIgnoreSceneLock) {
+				revokeAccess()
+			} else if phase == .active, sourceAccess.needsAuthorization { Task { await authorizeSources() } }
+		}
 		.onChange(of: isPresented) { presented in if !presented { leaveDetail() } }
-		.sheet(isPresented: $showSourcePicker) {
+		.alert(L10n.t("材料包已在别处更新", "Package updated elsewhere"), isPresented: $showDraftConflict) {
+			Button(L10n.t("放弃本机未保存的名称", "Discard unsaved names"), role: .destructive) { drafts = ScanPackageDrafts() }
+			Button(L10n.t("保留输入", "Keep my edits"), role: .cancel) {}
+		} message: {
+			Text(L10n.t("没有覆盖同步的内容。请核对材料包和清单条目名称后重试。", "Synced changes were preserved. Review the package and item names before trying again."))
+		}
+		.sheet(isPresented: $showSourcePicker, onDismiss: {
+			activeItem = nil
+			Task { await authorizeSources() }
+		}) {
 			if let activeItem {
 				ScanPackageSourcePicker(item: activeItem) { scan in
 					do {
@@ -346,12 +465,12 @@ private struct ScanPackageDetailView: View {
 			}
 		}
 		.sheet(isPresented: $showIdentityEditor, onDismiss: identityEditorDismissed) {
-			if let identityScan {
+			if let identityScan, packageSnapshot != nil, hasCurrentAccess {
 				ScanIdentityExportView(scan: identityScan, initialPurpose: purpose, packagePDFOnly: true, onConfirmedRequest: acceptIdentityRequest)
 			}
 		}
 		.sheet(isPresented: $showExportResult, onDismiss: dismissResult) {
-			if let batch = presentedBatch, let grant {
+			if let batch = presentedBatch, let grant, scenePhase == .active, packageSnapshot != nil, hasCurrentAccess {
 				NavigationView {
 					ScrollView {
 						ScanExportResultView(
@@ -385,7 +504,10 @@ private struct ScanPackageDetailView: View {
 							},
 							onBegin: { beginConsumer(batch) },
 							onFinish: { result in finishConsumer(batch, result: result) },
-							onCancel: { _ = ScanPackageExportConsumer.cancel(batch.id, state: &exportState, service: exportService) },
+							onCancel: {
+								if ScanPackageExportConsumer.cancel(batch.id, state: &exportState, service: exportService),
+									presentedBatch?.id == batch.id { showExportResult = false }
+							},
 							onSaveIdentityCopy: nil,
 							onAcceptOversize: nil
 						).padding(20)
@@ -393,6 +515,12 @@ private struct ScanPackageDetailView: View {
 					.background(ScanTheme.canvas.ignoresSafeArea())
 					.navigationTitle(L10n.t("材料包交付", "Package delivery"))
 					.navigationBarTitleDisplayMode(.inline)
+					.toolbar {
+						ToolbarItem(placement: .cancellationAction) {
+							Button(L10n.t("关闭", "Close")) { showExportResult = false }
+								.accessibilityIdentifier("packages.result.close")
+						}
+					}
 				}
 			}
 		}
@@ -417,11 +545,20 @@ private struct ScanPackageDetailView: View {
 		}
 	}
 
+	private func draftText(_ id: NSManagedObjectID, saved: String?) -> Binding<String> {
+		Binding(get: { drafts[id, saved] }, set: { value in
+			guard value != drafts[id, saved] else { return }
+			drafts[id, saved] = value
+			if exportRequestState.pendingFormat != nil { invalidatePackageWork(clearIdentity: true) }
+		})
+	}
+
 	private var packageNameSection: some View {
 		HStack(spacing: 8) {
-			TextField(L10n.t("材料包名称", "Package name"), text: $packageNameDraft)
-				.textFieldStyle(.roundedBorder).onSubmit { _ = commitPackageName() }.accessibilityIdentifier("packages.name.edit")
-			Button(L10n.t("保存", "Save")) { _ = commitPackageName() }
+			TextField(L10n.t("材料包名称", "Package name"), text: draftText(package.objectID, saved: package.name))
+				.focused($focusedField, equals: .name)
+				.textFieldStyle(.roundedBorder).onSubmit { commitDrafts(only: package.objectID) }.accessibilityIdentifier("packages.name.edit")
+			Button(L10n.t("保存", "Save")) { commitDrafts(only: package.objectID) }
 				.buttonStyle(SettingsPressStyle()).disabled(packageNameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 				.accessibilityIdentifier("packages.name.save")
 		}
@@ -431,6 +568,7 @@ private struct ScanPackageDetailView: View {
 	private var saveTemplateSection: some View {
 		VStack(alignment: .leading, spacing: 8) {
 			TextField(L10n.t("保存当前清单为模板", "Save checklist as template"), text: $templateNameDraft)
+				.focused($focusedField, equals: .template)
 				.textFieldStyle(.roundedBorder).accessibilityIdentifier("packages.template.name")
 			Button(L10n.t("保存模板", "Save template")) { saveTemplate() }
 				.disabled(templateNameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || package.itemsArray.isEmpty)
@@ -440,11 +578,13 @@ private struct ScanPackageDetailView: View {
 	}
 
 	private func saveTemplate() {
-		let entries = package.itemsArray.map { ScanPackageTemplate.Entry(title: $0.title ?? "", required: $0.required) }
+		focusedField = nil
 		do {
-			try ScanPackageTemplateStore.save(.init(name: templateNameDraft, entries: entries), to: ScannerSettingsDefaults.store)
+			try ScanPackageTemplateStore.save(drafts.template(name: templateNameDraft, for: package), to: ScannerSettingsDefaults.store)
 			templateNameDraft = ""
 			errorMessage = nil
+		} catch ScanPackageError.stale {
+			showDraftConflict = true
 		} catch {
 			errorMessage = L10n.t("模板名称或清单无效，现有模板未更改。", "The template name or checklist is invalid; saved templates were unchanged.")
 		}
@@ -463,10 +603,11 @@ private struct ScanPackageDetailView: View {
 			ForEach(package.itemsArray, id: \.objectID) { item in itemRow(item) }
 			HStack(spacing: 8) {
 				TextField(L10n.t("添加自定义条目", "Add a custom item"), text: $newItemTitle).textFieldStyle(.roundedBorder).accessibilityIdentifier("packages.item.new.title")
+					.focused($focusedField, equals: .newItem)
 				Button(L10n.t("添加", "Add"), action: addItem).disabled(newItemTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 					.accessibilityIdentifier("packages.item.add")
 			}
-			if isAuthorizing { ProgressView(L10n.t("正在验证扫描件访问权限…", "Verifying scan access…")) }
+			if sourceAccess.isAuthorizing { ProgressView(L10n.t("正在验证扫描件访问权限…", "Verifying scan access…")) }
 		}
 		.padding(16).frame(maxWidth: .infinity, alignment: .leading)
 		.background(ScanTheme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -475,16 +616,12 @@ private struct ScanPackageDetailView: View {
 	private func itemRow(_ item: ScanPackageItem) -> some View {
 		VStack(alignment: .leading, spacing: 9) {
 			HStack(spacing: 8) {
-				TextField(L10n.t("条目名称", "Item name"), text: Binding(
-					get: { titleDrafts[item.objectID] ?? item.title ?? "" },
-					set: { titleDrafts[item.objectID] = $0 }
-				)).textFieldStyle(.roundedBorder).onSubmit { commit(item) }
+				TextField(L10n.t("条目名称", "Item name"), text: draftText(item.objectID, saved: item.title))
+					.focused($focusedField, equals: .item(item.objectID))
+					.textFieldStyle(.roundedBorder).onSubmit { commitDrafts(only: item.objectID) }
 					.accessibilityIdentifier("packages.item.\(item.order).title")
 				Toggle(L10n.t("必需", "Required"), isOn: Binding(
-					get: { item.required }, set: { value in
-						do { try ScanPackages.update(item, title: titleDrafts[item.objectID] ?? item.title ?? "", required: value, in: context); invalidatePackageWork(clearIdentity: true) }
-						catch { errorMessage = L10n.t("保存清单失败。", "Could not save the checklist.") }
-					}
+					get: { item.required }, set: { commitDrafts(only: item.objectID, required: $0) }
 				)).labelsHidden().accessibilityLabel(L10n.t("必需条目", "Required item"))
 				Button(role: .destructive) { itemPendingDeletion = item } label: { Image(systemName: "trash") }
 					.accessibilityLabel(L10n.t("删除条目", "Delete item"))
@@ -509,8 +646,9 @@ private struct ScanPackageDetailView: View {
 				.padding(.leading, 10)
 			}
 			HStack {
-				Button { activeItem = item; showSourcePicker = true } label: { Label(L10n.t("选择已有扫描件", "Choose existing scan"), systemImage: "doc.badge.plus") }
+				Button { focusedField = nil; activeItem = item; showSourcePicker = true } label: { Label(L10n.t("选择已有扫描件", "Choose existing scan"), systemImage: "doc.badge.plus") }
 					.font(.system(size: 13, weight: .medium))
+					.disabled(sourceAccess.isAuthorizing)
 					.accessibilityIdentifier("packages.item.\(item.order).chooseSource")
 				Menu {
 					ForEach(ScanCategory.allCases) { category in
@@ -545,7 +683,9 @@ private struct ScanPackageDetailView: View {
 				guard value != purpose else { return }
 				purpose = value; purposeConfirmed = false; identityRequests.removeAll(); invalidatePackageWork(clearIdentity: true)
 			})).textFieldStyle(.roundedBorder).accessibilityIdentifier("packages.purpose")
+				.focused($focusedField, equals: .purpose)
 			Button(purposeConfirmed ? L10n.t("已确认本次用途", "Purpose confirmed") : L10n.t("确认本次统一用途", "Confirm this shared purpose")) {
+				focusedField = nil
 				let cleaned = purpose.trimmingCharacters(in: .whitespacesAndNewlines)
 				guard !cleaned.isEmpty else { errorMessage = L10n.t("请先填写用途。", "Enter a purpose first."); return }
 				purpose = cleaned
@@ -560,10 +700,10 @@ private struct ScanPackageDetailView: View {
 		VStack(alignment: .leading, spacing: 10) {
 			Text(L10n.t("交付方式", "Delivery format")).font(.system(size: 15, weight: .semibold)).foregroundColor(ScanTheme.ink)
 			Button { requestExport(.pdf) } label: { Label(L10n.t("制作合并 PDF", "Create combined PDF"), systemImage: "doc.richtext") }
-				.buttonStyle(SettingsPressStyle()).disabled(isPreparing || isAuthorizing || !purposeConfirmed)
+				.buttonStyle(SettingsPressStyle()).disabled(isPreparing || sourceAccess.isAuthorizing || !purposeConfirmed)
 				.accessibilityIdentifier("packages.output.pdf")
 			Button { requestExport(.zip) } label: { Label(L10n.t("制作分文件 ZIP", "Create separate-file ZIP"), systemImage: "archivebox") }
-				.buttonStyle(SettingsPressStyle()).disabled(isPreparing || isAuthorizing || !purposeConfirmed)
+				.buttonStyle(SettingsPressStyle()).disabled(isPreparing || sourceAccess.isAuthorizing || !purposeConfirmed)
 				.accessibilityIdentifier("packages.output.zip")
 			if isPreparing { ProgressView(L10n.t("正在生成安全文件…", "Preparing safe files…")) }
 		}
@@ -578,45 +718,42 @@ private struct ScanPackageDetailView: View {
 	}
 
 	private func sourceTitle(_ association: ScanPackageSource) -> String {
-		guard let scan = association.scan else { return L10n.t("来源扫描件已删除", "Source scan deleted") }
+		guard let scan = association.scan, !scan.isDeleted else { return L10n.t("来源扫描件已删除", "Source scan deleted") }
 		if scan.deletedAt != nil { return L10n.t("来源位于最近删除", "Source is in Recently Deleted") }
 		guard canReadSourceTitles else { return L10n.t("已关联扫描件（等待验证）", "Linked scan (access not verified)") }
 		return scan.title ?? L10n.t("扫描件", "Scan")
 	}
 
 	private func addItem() {
+		focusedField = nil
 		do {
-			let item = try ScanPackages.addItem(title: newItemTitle, to: package, in: context)
-			titleDrafts[item.objectID] = item.title
+			try ScanPackages.addItem(title: newItemTitle, to: package, in: context)
 			newItemTitle = ""; invalidatePackageWork(clearIdentity: true)
 		} catch { errorMessage = L10n.t("请输入有效的条目名称。", "Enter a valid item name.") }
 	}
 
 	@discardableResult
-	private func commitPackageName() -> Bool {
+	private func commitDrafts(only field: NSManagedObjectID? = nil, required: Bool? = nil) -> Bool {
+		focusedField = nil
+		invalidatePackageWork(clearIdentity: true)
 		do {
 			let oldUpdatedAt = package.updatedAt
-			try ScanPackages.rename(package, to: packageNameDraft, in: context)
-			if package.updatedAt != oldUpdatedAt, let updatedAt = package.updatedAt { locallyCommittedPackageUpdates.insert(updatedAt) }
-			packageNameDraft = package.name ?? ""
-			invalidatePackageWork(clearIdentity: true); errorMessage = nil
+			try drafts.commit(package, only: field, required: required, in: context)
+			if package.updatedAt != oldUpdatedAt { locallyCommittedUpdate = package.updatedAt }
+			errorMessage = nil
 			return true
-		} catch { errorMessage = L10n.t("材料包名称不能为空。", "Package names cannot be empty."); return false }
-	}
-
-	private func resetTitleDrafts() {
-		for item in package.itemsArray { titleDrafts[item.objectID] = item.title ?? "" }
-	}
-
-	private func commit(_ item: ScanPackageItem) {
-		do {
-			try ScanPackages.update(item, title: titleDrafts[item.objectID] ?? item.title ?? "", required: item.required, in: context)
-			invalidatePackageWork(clearIdentity: true); errorMessage = nil
-		} catch { errorMessage = L10n.t("条目名称不能为空。", "Item names cannot be empty.") }
+		} catch ScanPackageError.stale {
+			showDraftConflict = true
+		} catch ScanPackageError.invalidName {
+			errorMessage = L10n.t("材料包和条目名称不能为空。", "Package and item names cannot be empty.")
+		} catch {
+			errorMessage = L10n.t("保存清单失败，请重试。", "Could not save the checklist. Try again.")
+		}
+		return false
 	}
 
 	private func delete(_ item: ScanPackageItem) {
-		do { try ScanPackages.delete(item, in: context); titleDrafts.removeValue(forKey: item.objectID); invalidatePackageWork(clearIdentity: true) }
+		do { try ScanPackages.delete(item, in: context); drafts.discard(item.objectID); invalidatePackageWork(clearIdentity: true) }
 		catch { errorMessage = L10n.t("删除条目失败。", "Could not delete the checklist item.") }
 	}
 
@@ -637,30 +774,30 @@ private struct ScanPackageDetailView: View {
 		catch { errorMessage = L10n.t("调整材料顺序失败。", "Could not reorder the materials.") }
 	}
 
-	private func commitDrafts() throws {
-		for item in package.itemsArray {
-			let title = titleDrafts[item.objectID] ?? item.title ?? ""
-			if title != item.title {
-				try ScanPackages.update(item, title: title, required: item.required, in: context)
-				if let updatedAt = package.updatedAt { locallyCommittedPackageUpdates.insert(updatedAt) }
-			}
+	private func authorizeSources() async {
+		guard isPresented, activeItem == nil, !showIdentityEditor, sourceAccess.begin(phase: scenePhase) else { return }
+		defer {
+			sourceAccess.finish()
+			if sourceAccess.needsAuthorization { Task { await authorizeSources() } }
+		}
+		let scans = activeSources
+		guard !scans.isEmpty else { grant = nil; return }
+		if let grant, (try? access.validate(grant, scans: scans)) != nil { return }
+		do {
+			let authorized = try await access.authorize(scans: scans, reason: L10n.t("查看和制作材料包", "View and prepare a document package"))
+			guard isPresented, !Task.isCancelled, !sourceAccess.needsAuthorization else { return }
+			try access.validate(authorized, scans: activeSources)
+			grant = authorized
+		} catch {
+			guard !Task.isCancelled, !sourceAccess.needsAuthorization else { return }
+			grant = nil
+			errorMessage = L10n.t("无法验证扫描件访问权限。", "Could not verify scan access.")
 		}
 	}
 
-	private func authorizeSources() async {
-		let scans = activeSources
-		guard !scans.isEmpty else { grant = nil; isAuthorizing = false; return }
-		if let grant, (try? access.validate(grant, scans: scans)) != nil { isAuthorizing = false; return }
-		isAuthorizing = true
-		defer { isAuthorizing = false }
-		do { grant = try await access.authorize(scans: scans, reason: L10n.t("查看和制作材料包", "View and prepare a document package")) }
-		catch { grant = nil; errorMessage = L10n.t("无法验证扫描件访问权限。", "Could not verify scan access.") }
-	}
-
 	private func requestExport(_ format: ScanPackageOutputFormat) {
-		guard commitPackageName() else { exportRequestState.cancelOrInvalidate(); return }
-		do { try commitDrafts() }
-		catch { exportRequestState.cancelOrInvalidate(); errorMessage = L10n.t("请修正空白条目后再生成。", "Fix blank checklist items before preparing files."); return }
+		guard commitDrafts() else { return }
+		preparedMessage = nil
 		if !exportRequestState.stage(format, hasMissingItems: !missingItems.isEmpty) { missingConfirmation = true; return }
 		startExport(format)
 	}
@@ -671,9 +808,12 @@ private struct ScanPackageDetailView: View {
 		let operationID = exportTaskIdentity.begin()
 		exportTask = Task {
 			defer { if exportTaskIdentity.finish(operationID) { exportTask = nil } }
+			guard !Task.isCancelled, exportTaskIdentity.currentID == operationID else { return }
+			sourceAccess.invalidate()
 			await authorizeSources()
 			guard !Task.isCancelled, exportTaskIdentity.currentID == operationID else { return }
-			guard let grant, !activeSources.isEmpty else { errorMessage = L10n.t("请先关联至少一份有效扫描件。", "Link at least one active scan first."); return }
+			guard !activeSources.isEmpty else { errorMessage = L10n.t("请先关联至少一份有效扫描件。", "Link at least one active scan first."); return }
+			guard let grant else { return }
 			do {
 				try access.validate(grant, scans: activeSources)
 				let snapshot = try ScanPackages.snapshot(package, in: context)
@@ -687,18 +827,19 @@ private struct ScanPackageDetailView: View {
 				try await preparePackage(format, snapshot: snapshot, sources: activeSources, grant: grant, operationID: operationID)
 			} catch {
 				guard !Task.isCancelled, exportTaskIdentity.currentID == operationID else { return }
-				errorMessage = L10n.t("扫描件或清单已变化，请重新核对。", "A source or checklist changed. Review it again.")
+				errorMessage = (error as? ScanExportError)?.errorDescription ?? L10n.t("扫描件或清单已变化，请重新核对。", "A source or checklist changed. Review it again.")
 			}
 		}
 	}
 
 	private func acceptIdentityRequest(_ confirmed: ScanIdentityConfirmedRequest) {
-		guard let packageSnapshot else { errorMessage = L10n.t("材料包已变化，请重新开始。", "The package changed. Start again."); return }
+		guard let packageSnapshot, let grant else { errorMessage = L10n.t("材料包已变化，请重新开始。", "The package changed. Start again."); return }
 		do {
+			try access.validate(grant, scans: activeSources)
 			try ScanPackages.validate(packageSnapshot, package: package, in: context)
 			try ScanPackages.validateIdentityRequest(confirmed, in: context)
 			let watermark = confirmed.request.options.watermark ?? ""
-			guard let scanID = confirmed.request.pages.first?.scanID, purposeConfirmed,
+			guard let scanID = confirmed.request.pages.first?.scanID, scanID == identityScan?.id, purposeConfirmed,
 				watermark == purpose || watermark.hasPrefix(purpose + " ·") else { throw ScanPackageError.stale }
 			identityRequests[scanID] = confirmed
 			receivedIdentityRequest = true
@@ -710,19 +851,13 @@ private struct ScanPackageDetailView: View {
 	}
 
 	private func identityEditorDismissed() {
-		guard isPresented else {
+		guard isPresented, receivedIdentityRequest else {
 			receivedIdentityRequest = false
 			identityScan = nil
 			identityRequests.removeAll()
 			packageSnapshot = nil
 			exportRequestState.cancelOrInvalidate()
-			return
-		}
-		guard receivedIdentityRequest else {
-			identityScan = nil
-			identityRequests.removeAll()
-			packageSnapshot = nil
-			exportRequestState.cancelOrInvalidate()
+			if isPresented, sourceAccess.needsAuthorization { Task { await authorizeSources() } }
 			return
 		}
 		receivedIdentityRequest = false
@@ -732,8 +867,11 @@ private struct ScanPackageDetailView: View {
 			try ScanPackages.validate(packageSnapshot, package: package, in: context)
 			try access.validate(grant, scans: activeSources)
 			if let next = activeSources.first(where: { $0.scanCategory == .identity && identityRequests[$0.id ?? UUID()] == nil }) {
-				identityScan = next
-				DispatchQueue.main.async { showIdentityEditor = true }
+				DispatchQueue.main.async {
+					guard isPresented, self.packageSnapshot == packageSnapshot, exportRequestState.pendingFormat == pendingFormat else { return }
+					identityScan = next
+					showIdentityEditor = true
+				}
 			} else {
 				startPackagePreparation(pendingFormat, snapshot: packageSnapshot, sources: activeSources, grant: grant)
 			}
@@ -751,7 +889,7 @@ private struct ScanPackageDetailView: View {
 			do { try await preparePackage(format, snapshot: snapshot, sources: sources, grant: grant, operationID: operationID) }
 			catch {
 				guard !Task.isCancelled, exportTaskIdentity.currentID == operationID else { return }
-				errorMessage = L10n.t("材料包生成失败，请检查来源后重试。", "Could not prepare the package. Review its sources and try again.")
+				errorMessage = (error as? ScanExportError)?.errorDescription ?? L10n.t("材料包生成失败，请检查来源后重试。", "Could not prepare the package. Review its sources and try again.")
 			}
 		}
 	}
@@ -778,11 +916,16 @@ private struct ScanPackageDetailView: View {
 		let replaced = exportState.publish(batch, token: generation.token)
 		guard exportState.accepts(generation.token) else { exportService.releaseGroup(batch.artifacts); return }
 		if let replaced { exportService.releaseGroup(replaced.artifacts) }
-		presentedBatch = batch; presentedBatchID = batch.id; showExportResult = true
+		if presentedBatch == nil { presentResult(batch) }
+	}
+
+	private func presentResult(_ batch: ScanExportBatch) {
+		presentedBatch = batch
+		showExportResult = true
 	}
 
 	private func beginConsumer(_ batch: ScanExportBatch) -> Bool {
-		guard exportState.beginConsumer(batch.id), let grant else { return false }
+		guard scenePhase == .active, let grant, exportState.beginConsumer(batch.id) else { return false }
 		do {
 			for artifact in batch.artifacts { try exportService.validate(artifact, grant: grant, context: context) }
 			return true
@@ -794,24 +937,48 @@ private struct ScanPackageDetailView: View {
 	}
 
 	private func finishConsumer(_ batch: ScanExportBatch, result: String?) {
-		if let released = exportState.finishConsumer(batch.id) { exportService.releaseGroup(released.artifacts) }
-		if let result { preparedMessage = result }
-		if presentedBatchID == batch.id { presentedBatch = nil; presentedBatchID = nil }
+		guard let released = exportState.finishConsumer(batch.id) else { return }
+		exportService.releaseGroup(released.artifacts)
+		guard presentedBatch?.id == batch.id else { return }
+		if showExportResult, exportState.currentBatch == nil { preparedMessage = result }
+		showExportResult = false
 	}
 
 	private func dismissResult() {
-		guard !isResultDismissing else { isResultDismissing = false; return }
-		if let id = presentedBatchID, let released = exportState.dismiss(id) { exportService.releaseGroup(released.artifacts) }
-		presentedBatch = nil; presentedBatchID = nil
+		if let id = presentedBatch?.id, let released = exportState.dismiss(id) { exportService.releaseGroup(released.artifacts) }
+		presentedBatch = nil
+		if let next = exportState.currentBatch { presentResult(next) }
+		else if exportTaskIdentity.currentID == nil, !showIdentityEditor {
+			packageSnapshot = nil
+			identityRequests.removeAll()
+			exportRequestState.cancelOrInvalidate()
+		}
+	}
+
+	private func handleSourceContextChange(_ notification: Notification) {
+		guard grant != nil, !sourceAccess.isAuthorizing else { return }
+		let keys = [NSInsertedObjectsKey, NSUpdatedObjectsKey, NSDeletedObjectsKey, NSRefreshedObjectsKey, NSInvalidatedObjectsKey]
+		let relevant = keys.contains { key in
+			guard let objects = notification.userInfo?[key] as? Set<NSManagedObject> else { return false }
+			return objects.contains { $0 is Scan || $0 is ScanCapture || $0 is ScanPackageSource || $0 is ScanPackageItem || $0 is ScanPackage }
+		}
+		guard relevant || notification.userInfo?[NSInvalidatedAllObjectsKey] != nil, !hasCurrentAccess else { return }
+		if packageSnapshot != nil {
+			errorMessage = L10n.t("材料来源已变化，请重新生成。", "Package sources changed. Prepare the files again.")
+		}
+		revokeAccess()
 	}
 
 	private func revokeAccess() {
 		grant = nil
+		sourceAccess.invalidate()
 		invalidatePackageWork(clearIdentity: true)
 		if scenePhase == .active { Task { await authorizeSources() } }
 	}
 
 	private func leaveDetail() {
+		grant = nil
+		sourceAccess.invalidate()
 		invalidatePackageWork(clearIdentity: true)
 	}
 
@@ -820,7 +987,10 @@ private struct ScanPackageDetailView: View {
 		if let released = exportState.invalidate() { exportService.releaseGroup(released.artifacts) }
 		packageSnapshot = nil; exportRequestState.cancelOrInvalidate()
 		if clearIdentity { identityRequests.removeAll() }
-		if showExportResult { isResultDismissing = true; showExportResult = false }
+		receivedIdentityRequest = false
+		showIdentityEditor = false
+		showExportResult = false
+		missingConfirmation = false
 	}
 }
 
@@ -831,20 +1001,19 @@ private struct ScanPackageSourcePicker: View {
 	@Environment(\.scenePhase) private var scenePhase
 	@ObservedObject private var access = ScanAccessSession.shared
 	@ObservedObject var item: ScanPackageItem
-	@FetchRequest(sortDescriptors: [NSSortDescriptor(keyPath: \Scan.timestamp, ascending: false)], predicate: NSPredicate(format: "deletedAt == nil")) private var scans: FetchedResults<Scan>
+	@FetchRequest(librarySort: [NSSortDescriptor(keyPath: \Scan.timestamp, ascending: false)], predicate: NSPredicate(format: "deletedAt == nil")) private var scans: FetchedResults<Scan>
 	@State private var grant: ScanAccessGrant?
 	@State private var errorMessage: String?
-	@State private var isAuthorizing = false
-	@State private var needsAuthorizationRefresh = false
+	@State private var sourceAccess = ScanPackageSourceAccess()
 	let onSelect: (Scan) -> Void
 
 	var body: some View {
 		NavigationView {
 			List {
 				if mayDisplayTitles, let grant {
-			ForEach(scans, id: \.objectID) { scan in
-				Button {
-							guard (try? access.validate(grant, scans: [scan])) != nil else { errorMessage = L10n.t("访问权限已失效。", "Scan access expired."); return }
+					ForEach(scans, id: \.objectID) { scan in
+						Button {
+							guard scenePhase == .active, (try? access.validate(grant, scans: [scan])) != nil else { errorMessage = L10n.t("访问权限已失效。", "Scan access expired."); return }
 							onSelect(scan)
 							dismiss()
 						} label: {
@@ -853,28 +1022,25 @@ private struct ScanPackageSourcePicker: View {
 					}
 				} else {
 					if scans.isEmpty { Text(L10n.t("当前没有可选的扫描件。", "There are no scans to choose.")) }
-					else if isAuthorizing { ProgressView(L10n.t("正在验证扫描件访问权限…", "Verifying scan access…")) }
-					else { Text(errorMessage ?? L10n.t("重新验证后显示扫描件。", "Scans are hidden until access is verified again.")) }
+					else if sourceAccess.isAuthorizing { ProgressView(L10n.t("正在验证扫描件访问权限…", "Verifying scan access…")) }
+					else {
+						Text(errorMessage ?? L10n.t("重新验证后显示扫描件。", "Scans are hidden until access is verified again."))
+						Button(L10n.t("重新验证", "Verify again"), action: requestAuthorizationRefresh)
+					}
 				}
-				if let errorMessage { Text(errorMessage).foregroundColor(ScanTheme.gold) }
 			}
 			.navigationTitle(L10n.t("选择扫描件", "Choose a scan"))
 			.navigationBarTitleDisplayMode(.inline)
 			.toolbar { ToolbarItem(placement: .cancellationAction) { Button(L10n.t("取消", "Cancel"), action: dismiss.callAsFunction) } }
 		}
 		.task { await authorize() }
-		.onChange(of: access.generation) { _ in
-			grant = nil
-			requestAuthorizationRefresh()
-		}
+		.onChange(of: access.generation) { _ in requestAuthorizationRefresh() }
 		.onChange(of: scenePhase) { phase in
-			grant = nil
-			requestAuthorizationRefresh()
+			if ScanAccessSession.shouldRevokeAccess(phase: phase, ignoringSceneLock: ScanAuth.shouldIgnoreSceneLock) {
+				requestAuthorizationRefresh()
+			} else if phase == .active, sourceAccess.needsAuthorization { Task { await authorize() } }
 		}
-		.onChange(of: scans.count) { _ in
-			grant = nil
-			requestAuthorizationRefresh()
-		}
+		.onChange(of: Set(scans.map(\.objectID))) { _ in requestAuthorizationRefresh() }
 	}
 
 	private var mayDisplayTitles: Bool {
@@ -882,35 +1048,34 @@ private struct ScanPackageSourcePicker: View {
 	}
 
 	private func authorize() async {
-		guard !scans.isEmpty else { grant = nil; errorMessage = L10n.t("当前没有可选的扫描件。", "There are no scans to choose."); return }
-		isAuthorizing = true
-		let authorizedScans = Array(scans)
+		guard sourceAccess.begin(phase: scenePhase) else { return }
 		defer {
-			isAuthorizing = false
-			if needsAuthorizationRefresh {
-				needsAuthorizationRefresh = false
-				requestAuthorizationRefresh()
-			}
+			sourceAccess.finish()
+			if sourceAccess.needsAuthorization { Task { await authorize() } }
 		}
+		guard !scans.isEmpty else { grant = nil; return }
+		let authorizedScans = Array(scans)
 		do {
 			let newGrant = try await access.authorize(scans: authorizedScans, reason: L10n.t("选择已有材料", "Choose existing material"))
+			guard !Task.isCancelled, !sourceAccess.needsAuthorization else { return }
 			guard Set(authorizedScans.map(\.objectID)) == Set(scans.map(\.objectID)) else {
 				grant = nil
-				needsAuthorizationRefresh = true
+				sourceAccess.invalidate()
 				return
 			}
 			try access.validate(newGrant, scans: authorizedScans)
 			grant = newGrant
 			errorMessage = nil
 		} catch {
+			guard !Task.isCancelled, !sourceAccess.needsAuthorization else { return }
 			grant = nil
 			errorMessage = L10n.t("无法验证扫描件访问权限；扫描件名称已隐藏。", "Could not verify scan access; scan titles are hidden.")
 		}
 	}
 
 	private func requestAuthorizationRefresh() {
-		guard scenePhase == .active else { needsAuthorizationRefresh = false; return }
-		guard !isAuthorizing else { needsAuthorizationRefresh = true; return }
-		Task { await authorize() }
+		grant = nil
+		sourceAccess.invalidate()
+		if scenePhase == .active { Task { await authorize() } }
 	}
 }

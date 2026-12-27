@@ -16,10 +16,9 @@ struct ClassicScanIntent: AppIntent {
 
 	@MainActor
 	func perform() async throws -> some IntentResult & ProvidesDialog {
-		AppState.shared.openScan = nil
-		AppState.shared.pendingCategory = .office
-		AppState.shared.viewState = .Page
-		NavigationManager.shared.openClassic()
+		guard NavigationManager.shared.openClassic() else {
+			return .result(dialog: "请先在云鑫全能扫描中阅读并同意隐私政策和用户协议。")
+		}
 		return .result(dialog: "好的，开始扫描。")
 	}
 }
@@ -31,9 +30,9 @@ struct OpenAppIntent: AppIntent {
 
 	@MainActor
 	func perform() async throws -> some IntentResult & ProvidesDialog {
-		AppState.shared.openScan = nil
-		AppState.shared.viewState = .Home
-		NavigationManager.shared.openApp()
+		guard NavigationManager.shared.openApp() else {
+			return .result(dialog: "请先在云鑫全能扫描中阅读并同意隐私政策和用户协议。")
+		}
 		return .result(dialog: "好的，正在打开云鑫全能扫描。")
 	}
 }

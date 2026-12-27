@@ -97,6 +97,19 @@ struct ScanSyncReducer {
 	var latestExport: ScanCloudEventSnapshot? { latestTerminal(for: .exportData) }
 	var latestSetup: ScanCloudEventSnapshot? { latestTerminal(for: .setup) }
 
+	var hasUnresolvedExportQuotaFailure: Bool {
+		var successfulExports: [String: Date] = [:]
+		for event in events.values where event.kind == .exportData && event.isSuccessful {
+			if let end = event.endDate {
+				successfulExports[event.storeID] = max(successfulExports[event.storeID] ?? .distantPast, end)
+			}
+		}
+		return events.values.contains { event in
+			guard event.kind == .exportData, event.isQuotaFailure, let end = event.endDate else { return false }
+			return (successfulExports[event.storeID] ?? .distantPast) <= end
+		}
+	}
+
 	func observationText(accountStatus: String) -> String {
 		L10n.t("本次观察期间：\(accountStatus)", "During this observation: \(accountStatus)")
 	}
@@ -367,7 +380,7 @@ final class ScanSyncStatus: ObservableObject {
 		latestImportText = describe(reducer.latestImport, successDate: lastSuccessfulImport, label: L10n.t("导入", "Import"))
 		latestExportText = describe(reducer.latestExport, successDate: lastSuccessfulExport, label: L10n.t("导出", "Export"))
 		latestSetupText = describe(reducer.latestSetup, successDate: nil, label: L10n.t("准备", "Setup"))
-		syncWarning = reducer.latestExport?.isQuotaFailure == true
+		syncWarning = reducer.hasUnresolvedExportQuotaFailure
 			? L10n.t("iCloud 储存空间已满，新扫描件目前只保存在这台设备上，还没有传到 iCloud。", "iCloud storage is full. New scans are saved on this device only and have not been uploaded to iCloud.")
 			: nil
 		runPendingTrashPurge()

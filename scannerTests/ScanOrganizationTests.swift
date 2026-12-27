@@ -52,11 +52,11 @@ final class ScanOrganizationTests: XCTestCase {
 		XCTAssertEqual(second.tags, ["发票"])
 
 		let tagGrant = try await access.authorize(scans: [first, second], reason: "test")
-		try ScanLibraryTools.applyBulkArchive(to: [first, second], folderChange: .unchanged, addingTag: "2026", access: access, grant: tagGrant, in: context)
+		try ScanLibraryTools.applyBulkArchive(to: [first, second], folderChange: .unchanged, addingTag: "2026，差旅", access: access, grant: tagGrant, in: context)
 		XCTAssertEqual(first.folder?.objectID, destination.objectID)
 		XCTAssertEqual(second.folder?.objectID, destination.objectID)
 		XCTAssertEqual(first.tags, ["差旅", "2026"])
-		XCTAssertEqual(second.tags, ["发票", "2026"])
+		XCTAssertEqual(second.tags, ["发票", "2026", "差旅"])
 
 		let firstOnlyGrant = try await access.authorize(scans: [first], reason: "test")
 		try ScanLibraryTools.applyBulkArchive(to: [first], folderChange: .assign(nil), addingTag: nil, access: access, grant: firstOnlyGrant, in: context)
@@ -76,7 +76,7 @@ final class ScanOrganizationTests: XCTestCase {
 	@MainActor
 	func testBulkArchiveSaveFailureRestoresFolderAndTags() async throws {
 		let (persistence, context, storeURL) = try makeSaveFailureContext()
-		defer { removeTestStore(storeURL, persistence: persistence) }
+		defer { removeTestStore(storeURL, persistence: persistence); ScanPageTransaction.beforeSaveForTesting = nil }
 		let fixture = ScanTestFixture(context: context)
 		let scan = try fixture.makeScan(pageCount: 1)
 		let originalFolder = try XCTUnwrap(ScanLibraryTools.createFolder("原资料夹", in: context))
@@ -87,9 +87,10 @@ final class ScanOrganizationTests: XCTestCase {
 
 		let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
 		let grant = try await access.authorize(scans: [scan], reason: "bulk archive save failure")
-		context.failNextSave = true
+		ScanPageTransaction.beforeSaveForTesting = { throw CocoaError(.fileWriteUnknown) }
 
 		XCTAssertThrowsError(try ScanLibraryTools.applyBulkArchive(to: [scan], folderChange: .assign(destinationFolder), addingTag: "不应写入", access: access, grant: grant, in: context))
+		ScanPageTransaction.beforeSaveForTesting = nil
 		XCTAssertEqual(scan.folder?.id, originalFolder.id)
 		XCTAssertEqual(scan.tags, ["原标签"])
 
@@ -107,6 +108,126 @@ final class ScanOrganizationTests: XCTestCase {
 		}
 		XCTAssertEqual(storedFolderID, originalFolder.id)
 		XCTAssertEqual(storedTags, ["原标签"])
+	}
+
+	@MainActor
+	func testArchiveRechecksUnmergedAccessAndTargetChangesForTheEntireBatch() async throws {
+		for change in ["lock", "trash", "scanID", "folderID", "deleteFolder"] {
+			let database = try ScanTestDatabase.makeTemporarySQLite()
+			defer { database.close() }
+			let context = database.persistence.container.viewContext
+			context.automaticallyMergesChangesFromParent = false
+			let fixture = ScanTestFixture(context: context)
+			let first = try fixture.makeScan(pageCount: 1)
+			let second = try fixture.makeScan(pageCount: 1)
+			let destination = try XCTUnwrap(ScanLibraryTools.createFolder("待归档", in: context))
+			try context.save()
+			let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
+			let grant = try await access.authorize(scans: [first, second], reason: "test")
+			let other = NSManagedObjectContext(concurrencyType: .mainQueueConcurrencyType)
+			other.persistentStoreCoordinator = context.persistentStoreCoordinator
+			let synced = try XCTUnwrap(try other.existingObject(with: second.objectID) as? Scan)
+			let syncedFolder = try XCTUnwrap(try other.existingObject(with: destination.objectID) as? ScanFolder)
+			switch change {
+			case "lock": synced.locked = true
+			case "trash": synced.deletedAt = Date()
+			case "scanID": synced.id = UUID()
+			case "folderID": syncedFolder.id = UUID()
+			default: other.delete(syncedFolder)
+			}
+			try other.save()
+
+			XCTAssertFalse(second.locked)
+			XCTAssertNil(second.deletedAt)
+			XCTAssertFalse(destination.isDeleted)
+			XCTAssertThrowsError(try ScanLibraryTools.applyBulkArchive(to: [first, second], folderChange: .assign(destination), addingTag: "新标签", access: access, grant: grant, in: context), change)
+			XCTAssertFalse(try ScanLibraryTools.setFolder(destination, for: second, access: access, grant: grant, in: context), change)
+			if change == "lock" || change == "trash" || change == "scanID" {
+				XCTAssertFalse(ScanLibraryTools.setTags(["新标签"], for: second, access: access, grant: nil, in: context), change)
+			}
+			XCTAssertFalse(context.hasChanges)
+			other.reset()
+			let stored = try other.fetch(Scan.fetchRequest())
+			XCTAssertEqual(stored.count, 2)
+			XCTAssertTrue(stored.allSatisfy { $0.folder == nil && $0.tags.isEmpty }, change)
+		}
+	}
+
+	@MainActor
+	func testArchiveRejectsStaleReplacementsAndAppendsToPersistedTagsWithoutSavingDrafts() async throws {
+		let persistence = try ScanTestDatabase.makePersistentController(for: self)
+		let context = persistence.container.viewContext
+		context.automaticallyMergesChangesFromParent = false
+		let fixture = ScanTestFixture(context: context)
+		let scan = try fixture.makeScan(pageCount: 1)
+		let unrelated = try fixture.makeScan(pageCount: 1)
+		let folder = try XCTUnwrap(ScanLibraryTools.createFolder("原名称", in: context))
+		scan.tags = ["旧标签"]
+		try context.save()
+		let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
+		let grant = try await access.authorize(scans: [scan], reason: "test")
+		let other = NSManagedObjectContext(concurrencyType: .mainQueueConcurrencyType)
+		other.persistentStoreCoordinator = context.persistentStoreCoordinator
+		let synced = try XCTUnwrap(try other.existingObject(with: scan.objectID) as? Scan)
+		let syncedFolder = try XCTUnwrap(try other.existingObject(with: folder.objectID) as? ScanFolder)
+		synced.tags = ["同步标签", "Work"]
+		synced.folder = syncedFolder
+		syncedFolder.name = "同步名称"
+		syncedFolder.pinned = true
+		try other.save()
+		unrelated.title = "待保存草稿"
+
+		XCTAssertEqual(scan.tags, ["旧标签"])
+		XCTAssertNil(scan.folder)
+		XCTAssertFalse(ScanLibraryTools.setTags(["本机标签"], for: scan, access: access, grant: grant, in: context))
+		XCTAssertFalse(try ScanLibraryTools.setFolder(nil, for: scan, access: access, grant: grant, in: context))
+		XCTAssertThrowsError(try ScanLibraryTools.applyBulkArchive(to: [scan], folderChange: .assign(nil), addingTag: "拒绝", access: access, grant: grant, in: context))
+		XCTAssertFalse(ScanLibraryTools.renameFolder(folder, to: "本机名称", in: context))
+		XCTAssertFalse(ScanLibraryTools.setPinned(false, for: folder, in: context))
+
+		try ScanLibraryTools.applyBulkArchive(to: [scan], folderChange: .unchanged, addingTag: "work，追加", access: access, grant: grant, in: context)
+		XCTAssertEqual(scan.tags, ["同步标签", "Work", "追加"])
+		XCTAssertEqual(unrelated.title, "待保存草稿")
+		XCTAssertTrue(unrelated.hasChanges)
+		other.reset()
+		let stored = try XCTUnwrap(try other.existingObject(with: scan.objectID) as? Scan)
+		XCTAssertEqual(stored.tags, ["同步标签", "Work", "追加"])
+		XCTAssertEqual(stored.folder?.name, "同步名称")
+		XCTAssertEqual(stored.folder?.pinned, true)
+		XCTAssertNotEqual(try XCTUnwrap(try other.existingObject(with: unrelated.objectID) as? Scan).title, "待保存草稿")
+		XCTAssertTrue(ScanLibraryTools.setTags([], for: scan, access: access, grant: nil, in: context))
+		XCTAssertTrue(scan.tags.isEmpty)
+	}
+
+	@MainActor
+	func testArchiveRejectsALockAcquiredBetweenValidationAndCommit() async throws {
+		let persistence = try ScanTestDatabase.makePersistentController(for: self)
+		let context = persistence.container.viewContext
+		context.automaticallyMergesChangesFromParent = false
+		let fixture = ScanTestFixture(context: context)
+		let first = try fixture.makeScan(pageCount: 1)
+		let second = try fixture.makeScan(pageCount: 1)
+		let secondID = second.objectID
+		let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
+		let grant = try await access.authorize(scans: [first, second], reason: "test")
+		let writer = persistence.container.newBackgroundContext()
+		defer { ScanPageTransaction.beforeSaveForTesting = nil }
+		ScanPageTransaction.beforeSaveForTesting = {
+			try writer.performAndWait {
+				let current = try XCTUnwrap(try writer.existingObject(with: secondID) as? Scan)
+				current.locked = true
+				try writer.save()
+			}
+		}
+		XCTAssertThrowsError(try ScanLibraryTools.applyBulkArchive(to: [first, second], folderChange: .unchanged, addingTag: "拒绝", access: access, grant: grant, in: context))
+		ScanPageTransaction.beforeSaveForTesting = nil
+		XCTAssertFalse(context.hasChanges)
+		try writer.performAndWait {
+			writer.reset()
+			let stored = try writer.fetch(Scan.fetchRequest())
+			XCTAssertEqual(stored.filter(\.locked).map(\.objectID), [secondID])
+			XCTAssertTrue(stored.allSatisfy { $0.tags.isEmpty })
+		}
 	}
 
 	func testIncompleteExportIntentInvokesExplicitContinueForPDFAndZIP() {
@@ -169,6 +290,178 @@ final class ScanOrganizationTests: XCTestCase {
 		XCTAssertEqual(state.currentID, newTask)
 		XCTAssertEqual(state.cancel(), newTask)
 		XCTAssertNil(state.currentID)
+	}
+
+	func testPackageAccessDoesNotRepeatAuthorizationAfterSystemPrompt() {
+		var state = ScanPackageSourceAccess()
+		XCTAssertTrue(state.begin(phase: .active))
+		XCTAssertFalse(state.begin(phase: .inactive))
+		XCTAssertFalse(state.begin(phase: .active))
+		state.finish()
+		XCTAssertFalse(state.begin(phase: .active))
+		state.invalidate()
+		XCTAssertFalse(state.begin(phase: .background))
+		XCTAssertTrue(state.begin(phase: .active))
+		state.invalidate()
+		XCTAssertFalse(state.begin(phase: .active))
+		state.finish()
+		XCTAssertTrue(state.begin(phase: .active))
+	}
+
+	@MainActor
+	func testPackageAccessValidatesDistinctObjectsEvenWhenTheirScanIDsMatchOrAreMissing() async throws {
+		let persistence = try ScanTestDatabase.makePersistentController(for: self)
+		let context = persistence.container.viewContext
+		let fixture = ScanTestFixture(context: context)
+		let first = try fixture.makeScan(pageCount: 1)
+		let other = try fixture.makeScan(pageCount: 1, locked: true)
+		let package = try ScanPackages.create(name: "材料", template: .init(name: "模板", entries: [.init(title: "证件", required: true)]), in: context)
+		let item = try XCTUnwrap(package.itemsArray.first)
+		try ScanPackages.addSource(first, to: item, in: context)
+		try ScanPackages.addSource(first, to: item, in: context)
+		let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
+		let grant = try await access.authorize(scans: [first], reason: "test")
+		XCTAssertEqual(ScanPackageSourceAccess.activeSources(in: package), [first])
+		try ScanPackages.addSource(other, to: item, in: context)
+		for id in [first.id, nil] {
+			other.id = id
+			let sources = ScanPackageSourceAccess.activeSources(in: package)
+			XCTAssertEqual(sources, [first, other])
+			XCTAssertFalse(ScanPackageSourceAccess.mayDisplayTitles(scans: sources, grant: grant, access: access, foreground: true))
+		}
+	}
+
+	func testPackageTemplateUsesUnsubmittedTitlesAndRejectsInvalidDrafts() throws {
+		let persistence = try ScanTestDatabase.makePersistentController(for: self)
+		let context = persistence.container.viewContext
+		let package = try ScanPackages.create(name: "材料", template: .init(name: "模板", entries: [.init(title: "原条目", required: true)]), in: context)
+		let item = try XCTUnwrap(package.itemsArray.first)
+		var drafts = ScanPackageDrafts()
+		drafts[item.objectID, item.title] = " 新条目 "
+		let template = try drafts.template(name: "新模板", for: package)
+		XCTAssertEqual(template.entries, [.init(title: "新条目", required: true)])
+		XCTAssertEqual(item.title, "原条目")
+		drafts[item.objectID, item.title] = "  "
+		XCTAssertThrowsError(try drafts.template(name: "无效模板", for: package))
+		drafts[item.objectID, item.title] = "待保存"
+		try ScanPackages.update(item, title: "同步条目", required: true, in: context)
+		XCTAssertThrowsError(try drafts.template(name: "冲突模板", for: package))
+		try ScanPackages.delete(item, in: context)
+		XCTAssertThrowsError(try drafts.commit(package, in: context))
+		XCTAssertThrowsError(try drafts.template(name: "删除冲突", for: package))
+	}
+
+	@MainActor
+	func testPackageTemplateRejectsUnmergedChecklistChangesWithoutSavingOrLosingDrafts() throws {
+		let persistence = try ScanTestDatabase.makePersistentController(for: self)
+		let context = persistence.container.viewContext
+		context.automaticallyMergesChangesFromParent = false
+		let suite = "scanner-template-tests-\(UUID().uuidString)"
+		let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+		defer { defaults.removePersistentDomain(forName: suite) }
+		let original = ScanPackageTemplate(name: "已有模板", entries: [.init(title: "原条目", required: true)])
+		try ScanPackageTemplateStore.save(original, to: defaults)
+		let package = try ScanPackages.create(name: "原包名", template: original, in: context)
+		let item = try XCTUnwrap(package.itemsArray.first)
+		var drafts = ScanPackageDrafts()
+		drafts[item.objectID, item.title] = "本机条目"
+		let other = NSManagedObjectContext(concurrencyType: .mainQueueConcurrencyType)
+		other.persistentStoreCoordinator = context.persistentStoreCoordinator
+		let synced = try XCTUnwrap(try other.existingObject(with: package.objectID) as? ScanPackage)
+		let syncedItem = try XCTUnwrap(synced.itemsArray.first)
+		func assertConflict() {
+			XCTAssertThrowsError(try ScanPackageTemplateStore.save(drafts.template(name: "新模板", for: package), to: defaults)) { error in
+				guard case ScanPackageError.stale = error else { return XCTFail("Unexpected error: \(error)") }
+			}
+			XCTAssertEqual(ScanPackageTemplateStore.load(from: defaults), [original])
+			XCTAssertEqual(drafts[item.objectID, item.title], "本机条目")
+		}
+		try ScanPackages.rename(synced, to: "同步包名", in: other)
+		assertConflict()
+		try ScanPackages.rename(synced, to: "原包名", in: other)
+		try ScanPackages.update(syncedItem, title: "同步条目", required: true, in: other)
+		assertConflict()
+		try ScanPackages.update(syncedItem, title: "原条目", required: false, in: other)
+		assertConflict()
+		try ScanPackages.delete(syncedItem, in: other)
+		assertConflict()
+	}
+
+	func testPackageDraftsFollowSyncedNamesAndCommitOnlyEditedFields() throws {
+		let persistence = try ScanTestDatabase.makePersistentController(for: self)
+		let context = persistence.container.viewContext
+		let package = try ScanPackages.create(name: "初始", template: .init(name: "模板", entries: [.init(title: "原条目", required: true)]), in: context)
+		let item = try XCTUnwrap(package.itemsArray.first)
+		var drafts = ScanPackageDrafts()
+		XCTAssertEqual(drafts[package.objectID, package.name], "初始")
+		XCTAssertEqual(drafts[item.objectID, item.title], "原条目")
+		try ScanPackages.rename(package, to: "同步包名", in: context)
+		try ScanPackages.update(item, title: "同步条目", required: false, in: context)
+		let synced = try ScanPackages.snapshot(package, in: context)
+		let syncedAt = package.updatedAt
+		try drafts.commit(package, in: context)
+		XCTAssertEqual(try ScanPackages.snapshot(package, in: context), synced)
+		XCTAssertEqual(package.updatedAt, syncedAt)
+		XCTAssertEqual(drafts[package.objectID, package.name], "同步包名")
+		XCTAssertEqual(drafts[item.objectID, item.title], "同步条目")
+
+		drafts[item.objectID, item.title] = " 本机条目 "
+		try ScanPackages.rename(package, to: "再次同步", in: context)
+		try drafts.commit(package, in: context)
+		XCTAssertEqual(package.name, "再次同步")
+		XCTAssertEqual(item.title, "本机条目")
+		XCTAssertFalse(item.required)
+		try ScanPackages.update(item, title: "新标题", required: false, in: context)
+		try drafts.commit(package, only: item.objectID, required: true, in: context)
+		XCTAssertEqual(item.title, "新标题")
+		XCTAssertTrue(item.required)
+	}
+
+	@MainActor
+	func testPackageDraftConflictBeforeMergeCannotPartiallyOverwriteSyncedValues() throws {
+		let persistence = try ScanTestDatabase.makePersistentController(for: self)
+		let context = persistence.container.viewContext
+		context.automaticallyMergesChangesFromParent = false
+		let package = try ScanPackages.create(name: "原始包名", template: .init(name: "模板", entries: [.init(title: "原始条目", required: true)]), in: context)
+		let item = try XCTUnwrap(package.itemsArray.first)
+		var drafts = ScanPackageDrafts()
+		drafts[package.objectID, package.name] = "本机包名"
+		drafts[item.objectID, item.title] = "本机条目"
+		let other = NSManagedObjectContext(concurrencyType: .mainQueueConcurrencyType)
+		other.persistentStoreCoordinator = context.persistentStoreCoordinator
+		let synced = try XCTUnwrap(try other.existingObject(with: package.objectID) as? ScanPackage)
+		try ScanPackages.update(try XCTUnwrap(synced.itemsArray.first), title: "同步条目", required: false, in: other)
+		XCTAssertThrowsError(try drafts.commit(package, in: context)) { error in
+			guard case ScanPackageError.stale = error else { return XCTFail("Unexpected error: \(error)") }
+		}
+		context.refreshAllObjects()
+		XCTAssertEqual(package.name, "原始包名")
+		XCTAssertEqual(item.title, "同步条目")
+		XCTAssertFalse(item.required)
+		XCTAssertEqual(drafts[item.objectID, item.title], "本机条目")
+		try ScanPackages.rename(package, to: "同步包名", in: context)
+		XCTAssertThrowsError(try drafts.commit(package, only: package.objectID, in: context))
+		XCTAssertEqual(package.name, "同步包名")
+	}
+
+	func testFailedPackageDraftSavePreservesNamesAndCanRetry() throws {
+		let persistence = try ScanTestDatabase.makePersistentController(for: self)
+		let context = persistence.container.viewContext
+		let package = try ScanPackages.create(name: "原包名", template: .init(name: "模板", entries: [.init(title: "原条目", required: false)]), in: context)
+		let item = try XCTUnwrap(package.itemsArray.first)
+		var drafts = ScanPackageDrafts()
+		drafts[package.objectID, package.name] = "新包名"
+		drafts[item.objectID, item.title] = "新条目"
+		defer { ScanPageTransaction.beforeSaveForTesting = nil }
+		ScanPageTransaction.beforeSaveForTesting = { throw CocoaError(.fileWriteUnknown) }
+		XCTAssertThrowsError(try drafts.commit(package, in: context))
+		ScanPageTransaction.beforeSaveForTesting = nil
+		XCTAssertEqual(package.name, "原包名")
+		XCTAssertEqual(item.title, "原条目")
+		XCTAssertFalse(context.hasChanges)
+		try drafts.commit(package, in: context)
+		XCTAssertEqual(package.name, "新包名")
+		XCTAssertEqual(item.title, "新条目")
 	}
 
 	func testIdentityFormatPolicyKeepsOrdinaryFormatsAndForcesPackagePDF() {
@@ -529,14 +822,15 @@ final class ScanOrganizationTests: XCTestCase {
 
 	func testFailedFolderPinRestoresValueAndPreservesUnrelatedPendingEdit() throws {
 		let (persistence, context, storeURL) = try makeSaveFailureContext()
-		defer { removeTestStore(storeURL, persistence: persistence) }
+		defer { removeTestStore(storeURL, persistence: persistence); ScanPageTransaction.beforeSaveForTesting = nil }
 		let folder = try XCTUnwrap(ScanLibraryTools.createFolder("置顶失败", in: context))
 		XCTAssertTrue(ScanSave.context(context))
 		let unrelated = try ScanTestFixture(context: context).makeScan(pageCount: 0)
 		unrelated.title = "保留的其他更改"
-		context.failNextSave = true
+		ScanPageTransaction.beforeSaveForTesting = { throw CocoaError(.fileWriteUnknown) }
 
 		XCTAssertFalse(ScanLibraryTools.setPinned(true, for: folder, in: context))
+		ScanPageTransaction.beforeSaveForTesting = nil
 
 		XCTAssertFalse(folder.pinned)
 		XCTAssertEqual(unrelated.title, "保留的其他更改")
@@ -562,7 +856,8 @@ final class ScanOrganizationTests: XCTestCase {
 		for suffix in ["", "-shm", "-wal"] {
 			try? FileManager.default.removeItem(atPath: url.path + suffix)
 		}
-		try? FileManager.default.removeItem(at: url.appendingPathExtension("normalized-v2"))
+		let version = persistence.container.managedObjectModel.versionIdentifiers.first.map { String(describing: $0) } ?? "current"
+		try? FileManager.default.removeItem(at: url.appendingPathExtension("normalized-\(version)"))
 	}
 
 	private func persistedFolderNames(in persistence: PersistenceController) throws -> [String] {
@@ -748,14 +1043,15 @@ final class ScanOrganizationTests: XCTestCase {
 
 	func testFailedFolderRenameRestoresNameWithoutLosingUnrelatedEdit() throws {
 		let (persistence, context, storeURL) = try makeSaveFailureContext()
-		defer { removeTestStore(storeURL, persistence: persistence) }
+		defer { removeTestStore(storeURL, persistence: persistence); ScanPageTransaction.beforeSaveForTesting = nil }
 		let folder = try XCTUnwrap(ScanLibraryTools.createFolder("原名", in: context))
 		XCTAssertTrue(ScanSave.context(context))
 		let unrelated = try ScanTestFixture(context: context).makeScan(pageCount: 0)
 		unrelated.title = "保留未提交标题"
-		context.failNextSave = true
+		ScanPageTransaction.beforeSaveForTesting = { throw CocoaError(.fileWriteUnknown) }
 
 		XCTAssertFalse(ScanLibraryTools.renameFolder(folder, to: "新名", in: context))
+		ScanPageTransaction.beforeSaveForTesting = nil
 
 		XCTAssertEqual(folder.name, "原名")
 		XCTAssertEqual(unrelated.title, "保留未提交标题")
@@ -768,7 +1064,7 @@ final class ScanOrganizationTests: XCTestCase {
 	@MainActor
 	func testFailedFolderAssignmentAndTagSaveRestoreOnlyTheirChanges() async throws {
 		let (persistence, context, storeURL) = try makeSaveFailureContext()
-		defer { removeTestStore(storeURL, persistence: persistence) }
+		defer { removeTestStore(storeURL, persistence: persistence); ScanPageTransaction.beforeSaveForTesting = nil }
 		let scan = try ScanTestFixture(context: context).makeScan(pageCount: 1)
 		let originalFolder = try XCTUnwrap(ScanLibraryTools.createFolder("原资料夹", in: context))
 		let replacementFolder = try XCTUnwrap(ScanLibraryTools.createFolder("替换资料夹", in: context))
@@ -781,7 +1077,11 @@ final class ScanOrganizationTests: XCTestCase {
 		unrelated.title = "未提交的其他更改"
 		let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
 		let grant = try await access.authorize(scans: [scan], reason: "organization save failure")
-		context.failNextSave = true
+		var saveCalls = 0
+		ScanPageTransaction.beforeSaveForTesting = {
+			saveCalls += 1
+			throw CocoaError(.fileWriteUnknown)
+		}
 
 		XCTAssertFalse(try ScanLibraryTools.setFolder(replacementFolder, for: scan, access: access, grant: grant, in: context))
 
@@ -789,20 +1089,24 @@ final class ScanOrganizationTests: XCTestCase {
 		XCTAssertEqual(scan.lastUpdate, oldLastUpdate)
 		XCTAssertEqual(unrelated.title, "未提交的其他更改")
 		XCTAssertTrue(context.hasChanges)
-		context.failNextSave = true
 
 		XCTAssertFalse(ScanLibraryTools.setTags(["新标签", "第二标签"], for: scan, access: access, grant: grant, in: context))
+		ScanPageTransaction.beforeSaveForTesting = nil
+		XCTAssertEqual(saveCalls, 2)
 
 		XCTAssertEqual(scan.tagsJSON, oldTagsJSON)
 		XCTAssertEqual(scan.lastUpdate, oldLastUpdate)
 		XCTAssertEqual(unrelated.title, "未提交的其他更改")
 		XCTAssertTrue(ScanSave.context(context))
+		let scanID = scan.objectID
+		let unrelatedID = unrelated.objectID
+		let folderID = originalFolder.id
 		let storedContext = NSManagedObjectContext(concurrencyType: .privateQueueConcurrencyType)
 		storedContext.persistentStoreCoordinator = persistence.container.persistentStoreCoordinator
 		try storedContext.performAndWait {
-			let stored = try XCTUnwrap(try storedContext.existingObject(with: scan.objectID) as? Scan)
-			let savedUnrelated = try XCTUnwrap(try storedContext.existingObject(with: unrelated.objectID) as? Scan)
-			XCTAssertEqual(stored.folder?.id, originalFolder.id)
+			let stored = try XCTUnwrap(try storedContext.existingObject(with: scanID) as? Scan)
+			let savedUnrelated = try XCTUnwrap(try storedContext.existingObject(with: unrelatedID) as? Scan)
+			XCTAssertEqual(stored.folder?.id, folderID)
 			XCTAssertEqual(stored.tagsJSON, oldTagsJSON)
 			XCTAssertEqual(stored.lastUpdate, oldLastUpdate)
 			XCTAssertEqual(savedUnrelated.title, "未提交的其他更改")
@@ -888,17 +1192,20 @@ final class ScanOrganizationTests: XCTestCase {
 
 	func testFailedFolderRenameRetryCallsSaveAndPersistsName() throws {
 		let (persistence, context, storeURL) = try makeSaveFailureContext()
-		defer { removeTestStore(storeURL, persistence: persistence) }
+		defer { removeTestStore(storeURL, persistence: persistence); ScanPageTransaction.beforeSaveForTesting = nil }
 		let folder = try XCTUnwrap(ScanLibraryTools.createFolder("原名称", in: context))
 		XCTAssertTrue(ScanSave.context(context))
-		let startingCalls = context.saveCalls
-		context.failNextSave = true
+		var saveCalls = 0
+		ScanPageTransaction.beforeSaveForTesting = {
+			saveCalls += 1
+			if saveCalls == 1 { throw CocoaError(.fileWriteUnknown) }
+		}
 		XCTAssertFalse(ScanLibraryTools.renameFolder(folder, to: "新名称", in: context))
-		XCTAssertEqual(context.saveCalls, startingCalls + 1)
+		XCTAssertEqual(saveCalls, 1)
 		XCTAssertEqual(try persistedFolderNames(in: persistence), ["原名称"])
 
 		XCTAssertTrue(ScanLibraryTools.renameFolder(folder, to: "新名称", in: context))
-		XCTAssertEqual(context.saveCalls, startingCalls + 2, "same-name retry must call save again")
+		XCTAssertEqual(saveCalls, 2, "same-name retry must call save again")
 		XCTAssertEqual(try persistedFolderNames(in: persistence), ["新名称"])
 	}
 
@@ -989,6 +1296,7 @@ final class ScanOrganizationTests: XCTestCase {
 		let original = try XCTUnwrap(ScanLibraryTools.createFolder("受限", in: context))
 		let replacement = try XCTUnwrap(ScanLibraryTools.createFolder("替换", in: context))
 		scan.tags = ["机密标签"]
+		try context.save()
 		let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
 		let grant = try await access.authorize(scans: [scan], reason: "测试")
 		XCTAssertTrue(try ScanLibraryTools.setFolder(original, for: scan, access: access, grant: grant, in: context))
@@ -1030,6 +1338,8 @@ final class ScanOrganizationTests: XCTestCase {
 		let folder = try XCTUnwrap(ScanLibraryTools.createFolder("工作", in: context))
 		let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
 		let grant = try await access.authorize(scans: [scan], reason: "测试")
+		XCTAssertFalse(try ScanLibraryTools.setFolder(folder, for: scan, access: access, grant: grant, in: context))
+		try context.save()
 		XCTAssertTrue(try ScanLibraryTools.setFolder(folder, for: scan, access: access, grant: grant, in: context))
 		XCTAssertEqual(scan.folder?.id, folder.id)
 		XCTAssertFalse(ScanLibraryTools.renameFolder(folder, to: " \n ", in: context))
@@ -1126,7 +1436,7 @@ final class ScanOrganizationTests: XCTestCase {
 
 		let pending = ScanLibraryFilter(query: "发票号码", textMatches: [])
 		XCTAssertFalse(pending.matches(open))
-		XCTAssertTrue(ScanLibraryFilter(query: "发票", textMatches: []).matches(locked))
+		XCTAssertFalse(ScanLibraryFilter(query: "发票", textMatches: []).matches(locked))
 		let ready = ScanLibraryFilter(query: "发票号码", textMatches: [open.objectID, locked.objectID])
 		XCTAssertTrue(ready.matches(open))
 		XCTAssertFalse(ready.matches(locked))
@@ -1151,5 +1461,223 @@ final class ScanOrganizationTests: XCTestCase {
 		XCTAssertEqual(ScanUserError.actionFailed(ScanPageEditError.lastPage).message, ScanPageEditError.lastPage.errorDescription)
 		XCTAssertEqual(ScanUserError.actionFailed(ScanAccessError.denied).message, ScanAccessError.denied.errorDescription)
 		XCTAssertEqual(ScanUserError.actionFailed(NSError(domain: NSCocoaErrorDomain, code: NSManagedObjectValidationError)).message, ScanUserError.cameraFailed("").message)
+	}
+}
+
+extension ScanOrganizationTests {
+	@MainActor
+	func testHomeOCRRecoveryKeepsLaterTargetsReachableAndRechecksConfirmationPage() throws {
+		let persistence = try ScanTestDatabase.makePersistentController(for: self)
+		let scan = try ScanTestFixture(context: persistence.container.viewContext).makeScan(pageCount: 2)
+		let scanID = try XCTUnwrap(scan.id)
+		let page = try XCTUnwrap(scan.capturesArray.first)
+		let pageID = try XCTUnwrap(page.id)
+		let missing = ScanTaskCheckpoint(kind: .ocr, destinationScanID: UUID())
+		var confirmation = ScanTaskCheckpoint(kind: .ocr, destinationScanID: scanID)
+		confirmation.requiresFreshOCRConfirmation = true
+		confirmation.orderedPageReferences = [ScanPageReference(scanID: scanID, pageID: pageID)]
+		confirmation.expectedContentRevisions = [pageID: page.contentRevision]
+		var ordinary = confirmation
+		ordinary.id = UUID()
+		ordinary.requiresFreshOCRConfirmation = false
+		page.deletedAt = Date()
+		let targets = [missing, confirmation, ordinary].compactMap { $0.ocrRecoveryScan(in: [scan]) }
+		XCTAssertEqual(targets.map(\.objectID), [scan.objectID])
+		XCTAssertNil(confirmation.ocrRecoveryScan(in: [scan]))
+		page.deletedAt = nil
+		page.contentRevision += 1
+		XCTAssertEqual(confirmation.ocrRecoveryScan(in: [scan])?.objectID, scan.objectID)
+		scan.moveToTrash()
+		XCTAssertNil(confirmation.ocrRecoveryScan(in: [scan]))
+		XCTAssertNil(ordinary.ocrRecoveryScan(in: [scan]))
+	}
+
+	@MainActor
+	func testBulkArchiveCannotFallBackToTagsWhenChosenFolderDisappears() async throws {
+		let persistence = try ScanTestDatabase.makePersistentController(for: self)
+		let context = persistence.container.viewContext
+		let scan = try ScanTestFixture(context: context).makeScan(pageCount: 1)
+		let folder = try XCTUnwrap(ScanLibraryTools.createFolder("工作", in: context))
+		scan.tags = ["已有"]
+		try context.save()
+		let selectedID = folder.objectID
+		let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
+		let grant = try await access.authorize(scans: [scan], reason: "test")
+		context.delete(folder)
+		try context.save()
+		XCTAssertThrowsError(try ScanLibraryTools.applyBulkArchive(
+			to: [scan], folderChange: ScanBulkFolderChange.resolve(selectedFolderID: selectedID, removesFolder: false, folders: [ScanFolder]()),
+			addingTag: "新标签", access: access, grant: grant, in: context
+		))
+		XCTAssertEqual(scan.tags, ["已有"])
+		XCTAssertNil(scan.folder)
+	}
+
+	func testHomeRecoveryRejectsAnOlderPhotoAfterANewSelectionOrCancel() throws {
+		let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+		defer { try? FileManager.default.removeItem(at: root) }
+		let store = ScanTaskStore(rootURL: root)
+		let task = try store.createImport(category: .office, requestedSourceCount: 1)
+		let file = root.appendingPathComponent("chosen.png")
+		try Data([1, 2, 3]).write(to: file)
+		var state = ScanRecoverySelectionState()
+		let first = state.begin(taskID: task.id, target: .selection(0))
+		XCTAssertTrue(state.accept(first.id))
+		let cancelled = state.begin(taskID: task.id, target: .selection(0))
+		XCTAssertFalse(try state.recoverFile(file, for: first, store: store))
+		state.dismiss(cancelled.id, selectionAvailable: false)
+		XCTAssertFalse(try state.recoverFile(file, for: cancelled, store: store))
+		XCTAssertTrue(try store.checkpoint(id: task.id).sources.isEmpty)
+		let latest = state.begin(taskID: task.id, target: .selection(0))
+		XCTAssertTrue(state.accept(latest.id))
+		XCTAssertTrue(try state.recoverFile(file, for: latest, store: store))
+		XCTAssertEqual(try store.checkpoint(id: task.id).sources.count, 1)
+	}
+}
+
+extension ScanOrganizationTests {
+	@MainActor
+	func testHomeCanDiscardMalformedOCRButRechecksRestoredPagesBeforeDiscard() throws {
+		let persistence = try ScanTestDatabase.makePersistentController(for: self)
+		let scan = try ScanTestFixture(context: persistence.container.viewContext).makeScan(pageCount: 1)
+		let scanID = try XCTUnwrap(scan.id)
+		let page = try XCTUnwrap(scan.capturesArray.first)
+		let pageID = try XCTUnwrap(page.id)
+		let reference = ScanPageReference(scanID: scanID, pageID: pageID)
+		let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+		defer { try? FileManager.default.removeItem(at: root) }
+		let store = ScanTaskStore(rootURL: root)
+		let queue = OcrQueue(container: persistence.container, taskStore: store)
+		var task = ScanTaskCheckpoint(kind: .ocr, destinationScanID: scanID)
+		for references in [[], [reference, reference]] {
+			task.orderedPageReferences = references
+			try store.save(task)
+			XCTAssertNil(task.ocrRecoveryScan(in: [scan]))
+			let request = ScanOCRDiscardRequest(task: task, scanObjectID: nil)
+			try request.discard(in: [scan], store: store, queue: queue)
+			XCTAssertTrue(try store.loadPending().isEmpty)
+		}
+		task.orderedPageReferences = [reference]
+		task.expectedContentRevisions = [pageID: page.contentRevision]
+		task.requiresFreshOCRConfirmation = true
+		try store.save(task)
+		page.deletedAt = Date()
+		XCTAssertNil(task.ocrRecoveryScan(in: [scan]))
+		let unavailable = ScanOCRDiscardRequest(task: task, scanObjectID: nil)
+		page.deletedAt = nil
+		XCTAssertThrowsError(try unavailable.discard(in: [scan], store: store, queue: queue))
+		XCTAssertEqual(try store.checkpoint(id: task.id), task)
+		let restored = ScanOCRDiscardRequest(task: task, scanObjectID: scan.objectID)
+		try restored.discard(in: [scan], store: store, queue: queue)
+		XCTAssertTrue(try store.loadPending().isEmpty)
+		XCTAssertEqual(scan.capturesArray.map(\.objectID), [page.objectID])
+	}
+}
+
+extension ScanOrganizationTests {
+	func testOrganizationDraftsPreserveOriginalTagsAndFolderNameDuringExternalChanges() throws {
+		let original = ["工作", "差旅"]
+		let initial = try XCTUnwrap(ScanLibraryTextDraft("报销", saved: original, displayed: "工作, 差旅", previous: nil))
+		XCTAssertEqual(initial.validated(against: original), "报销")
+		let synced = ["合同"]
+		let edited = try XCTUnwrap(ScanLibraryTextDraft("报销, 已付", saved: synced, displayed: "合同", previous: initial))
+		XCTAssertNil(edited.validated(against: synced))
+		XCTAssertEqual(edited.text, "报销, 已付")
+		XCTAssertNil(ScanLibraryTextDraft("合同", saved: synced, displayed: "合同", previous: edited))
+		let clearTags = try XCTUnwrap(ScanLibraryTextDraft("", saved: synced, displayed: "合同", previous: nil))
+		XCTAssertEqual(clearTags.validated(against: synced), "")
+		let folder = try XCTUnwrap(ScanLibraryTextDraft("归档", saved: "工作", displayed: "工作", previous: nil))
+		XCTAssertNil(folder.validated(against: "同步名称"))
+		XCTAssertEqual(folder.validated(against: "工作"), "归档")
+	}
+}
+
+extension ScanOrganizationTests {
+	@MainActor
+	func testPackagePreviewRechecksMergedSourcesWithoutRevokingCurrentAccess() async throws {
+		let persistence = try ScanTestDatabase.makePersistentController(for: self)
+		let context = persistence.container.viewContext
+		let fixture = ScanTestFixture(context: context)
+		let scan = try fixture.makeScan(pageCount: 1)
+		let second = try fixture.makeScan(pageCount: 1)
+		let package = try ScanPackages.create(name: "材料", template: .init(name: "清单", entries: [.init(title: "条目", required: true)]), in: context)
+		let item = try XCTUnwrap(package.itemsArray.first)
+		try ScanPackages.addSource(scan, to: item, in: context)
+		try ScanPackages.addSource(second, to: item, in: context)
+		let snapshot = try ScanPackages.snapshot(package, in: context)
+		let packageDate = package.updatedAt
+		let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
+		let grant = try await access.authorize(scans: [scan, second], reason: "test")
+		let scanID = scan.objectID
+		let pageID = try XCTUnwrap(scan.capturesArray.first).objectID
+		let coordinator = persistence.container.persistentStoreCoordinator
+		func isCurrent() -> Bool {
+			ScanPackageSourceAccess.isCurrent(package, snapshot: snapshot, grant: grant, access: access)
+		}
+		XCTAssertTrue(isCurrent())
+		try ScanPageTransaction.perform(coordinator: coordinator, mergingInto: [context]) { other in
+			let source = try XCTUnwrap(try other.existingObject(with: scanID) as? Scan)
+			source.tags = ["未影响交付"]
+		}
+		XCTAssertTrue(isCurrent())
+		try ScanPageTransaction.perform(coordinator: coordinator, mergingInto: [context]) { other in
+			let source = try XCTUnwrap(try other.existingObject(with: scanID) as? Scan)
+			source.locked = true
+		}
+		XCTAssertFalse(isCurrent())
+		try ScanPageTransaction.perform(coordinator: coordinator, mergingInto: [context]) { other in
+			let source = try XCTUnwrap(try other.existingObject(with: scanID) as? Scan)
+			source.locked = false
+			source.deletedAt = Date()
+		}
+		XCTAssertFalse(isCurrent())
+		try ScanPageTransaction.perform(coordinator: coordinator, mergingInto: [context]) { other in
+			let source = try XCTUnwrap(try other.existingObject(with: scanID) as? Scan)
+			source.deletedAt = nil
+			let page = try XCTUnwrap(try other.existingObject(with: pageID) as? ScanCapture)
+			page.imageRevision += 1
+		}
+		XCTAssertFalse(isCurrent())
+		XCTAssertEqual(package.updatedAt, packageDate)
+		let refreshed = try ScanPackages.snapshot(package, in: context)
+		XCTAssertTrue(ScanPackageSourceAccess.isCurrent(package, snapshot: refreshed, grant: grant, access: access))
+		access.invalidate()
+		XCTAssertFalse(ScanPackageSourceAccess.isCurrent(package, snapshot: refreshed, grant: grant, access: access))
+	}
+
+	@MainActor
+	func testPackageDeliveryRechecksUnmergedChecklistForPDFAndZIP() async throws {
+		let persistence = try ScanTestDatabase.makePersistentController(for: self)
+		let context = persistence.container.viewContext
+		context.automaticallyMergesChangesFromParent = false
+		let scan = try ScanTestFixture(context: context).makeScan(pageCount: 1)
+		let package = try ScanPackages.create(name: "材料", template: .init(name: "清单", entries: [.init(title: "条目", required: true)]), in: context)
+		let item = try XCTUnwrap(package.itemsArray.first)
+		try ScanPackages.addSource(scan, to: item, in: context)
+		let snapshot = try ScanPackages.snapshot(package, in: context)
+		let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
+		let grant = try await access.authorize(scans: [scan], reason: "test")
+		let service = ScanExportService(access: access)
+		let other = NSManagedObjectContext(concurrencyType: .mainQueueConcurrencyType)
+		other.persistentStoreCoordinator = context.persistentStoreCoordinator
+		let stored = try XCTUnwrap(try other.existingObject(with: item.objectID) as? ScanPackageItem)
+		for format in [ScanPackageOutputFormat.pdf, .zip] {
+			let batch = try await ScanPackageExportBuilder.prepare(package: package, snapshot: snapshot, sources: [scan], identityRequests: [:], purpose: "test", format: format, grant: grant, context: context, exportService: service) {
+				try ScanPackages.validate(snapshot, package: package, in: context)
+				try access.validate(grant, scans: [scan])
+			}
+			defer { service.releaseGroup(batch.artifacts) }
+			let artifact = try XCTUnwrap(batch.artifacts.first)
+			XCTAssertNoThrow(try service.validate(artifact, grant: grant, context: context))
+			item.required = false
+			XCTAssertThrowsError(try service.validate(artifact, grant: grant, context: context))
+			item.required = true
+			try ScanPackages.update(stored, title: "同步条目", required: false, in: other)
+			XCTAssertNoThrow(try ScanPackages.validate(snapshot, package: package, in: context))
+			XCTAssertThrowsError(try service.validate(artifact, grant: grant, context: context)) { error in
+				guard case ScanPackageError.stale = error else { return XCTFail("Unexpected error: \(error)") }
+			}
+			try ScanPackages.update(stored, title: "条目", required: true, in: other)
+		}
 	}
 }

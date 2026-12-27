@@ -39,6 +39,23 @@ struct ScanExportPreviewConfirmationState {
 }
 
 @MainActor
+final class ScanExportQuickLookSession {
+	let urls: [URL]
+	private var onCancel: (@MainActor () -> Void)?
+
+	init(urls: [URL], onCancel: @escaping @MainActor () -> Void) {
+		self.urls = urls
+		self.onCancel = onCancel
+	}
+
+	func finish() { onCancel = nil }
+
+	deinit {
+		if let onCancel { Task { @MainActor in onCancel() } }
+	}
+}
+
+@MainActor
 struct ScanExportResultView: View {
 	let artifacts: [ScanExportArtifact]
 	let service: ScanExportService
@@ -60,10 +77,17 @@ struct ScanExportResultView: View {
 	let onCancel: () -> Void
 	let onSaveIdentityCopy: (() -> Void)?
 	let onAcceptOversize: (() -> Void)?
+	@Environment(\.scenePhase) private var scenePhase
 	@State private var isConsuming = false
 	@State private var showOverwriteConfirmation = false
+	@State private var folderName: String?
+	@State private var pendingFolderSave: ScanFolderStore.SavePlan?
+	@State private var folderTask: Task<Void, Never>?
+	@State private var folderTaskID: UUID?
+	@State private var folderSavedCount = 0
+	@State private var leftDuringSave = false
 	@State private var showQuickLook = false
-	@State private var activeURLs: [URL] = []
+	@State private var quickLookSession: ScanExportQuickLookSession?
 	@State private var status: String?
 	@State private var previewConfirmation = ScanExportPreviewConfirmationState()
 	@State private var renderedImageKeys = Set<String>()
@@ -184,11 +208,17 @@ struct ScanExportResultView: View {
 				}
 				Button(folderTitle, action: requestFolderSave).buttonStyle(SettingsPressStyle()).disabled(!canUse)
 					.accessibilityIdentifier("export.saveFolder")
+				if folderTask != nil, urls.count > 1, scenePhase == .active {
+					Text(L10n.t("已保存 \(folderSavedCount)/\(urls.count) 个文件。取消或离开后，已保存的文件会保留。", "Saved \(folderSavedCount)/\(urls.count) files. Cancelling or leaving keeps the files already saved."))
+						.font(.system(size: 14)).foregroundColor(ScanTheme.muted)
+					Button(L10n.t("取消保存", "Cancel saving")) { folderTask?.cancel() }
+						.buttonStyle(SettingsPressStyle())
+				}
 				if let onSaveIdentityCopy {
 					Button(L10n.t("保存用途副本到扫描件库", "Save identity copy to scans"), action: onSaveIdentityCopy)
 						.buttonStyle(SettingsPressStyle()).disabled(!canUse).accessibilityIdentifier("identity.saveCopy")
 				}
-				if let status { Text(status).font(.system(size: 14, weight: .medium)).foregroundColor(ScanTheme.ink) }
+				if let status, scenePhase == .active { Text(status).font(.system(size: 14, weight: .medium)).foregroundColor(ScanTheme.ink) }
 			}
 			.padding(16)
 			.frame(maxWidth: .infinity, alignment: .leading)
@@ -197,16 +227,26 @@ struct ScanExportResultView: View {
 		}
 		.confirmationDialog(L10n.t("覆盖同名文件？", "Replace files with the same name?"), isPresented: $showOverwriteConfirmation) {
 			Button(L10n.t("覆盖并保存", "Replace and save"), role: .destructive) { saveToFolder(replacing: true) }
-			Button(L10n.t("取消", "Cancel"), role: .cancel) { cancelConsumer() }
+			Button(L10n.t("取消", "Cancel"), role: .cancel) { cancelFolderSave() }
 		} message: {
 			Text(L10n.t("现有文件只有在新文件成功写入时才会替换。", "Existing files are replaced only after each new file is written successfully."))
 		}
 		.sheet(isPresented: $showQuickLook, onDismiss: finishQuickLook) {
-			ScanExportQuickLook(urls: activeURLs)
+			if let quickLookSession { ScanExportQuickLook(urls: quickLookSession.urls) }
 		}
 		.onChange(of: isEnabled) { enabled in
 			if !enabled && showQuickLook { showQuickLook = false }
 		}
+		.task {
+			let name = await Task.detached { ScanFolderStore.resolvedURL()?.lastPathComponent }.value
+			if !Task.isCancelled { folderName = name }
+		}
+		.onChange(of: showOverwriteConfirmation) { showing in
+			if !showing && pendingFolderSave != nil { cancelFolderSave() }
+		}
+		.onChange(of: scenePhase) { phase in if phase != .active { cancelFolderSave() } }
+		.onChange(of: artifacts.map(\.id)) { _ in cancelFolderSave() }
+		.onDisappear { cancelFolderSave() }
 		.onChange(of: previewIdentity) { _ in
 			previewConfirmation = ScanExportPreviewConfirmationState()
 			renderedImageKeys = []
@@ -214,7 +254,7 @@ struct ScanExportResultView: View {
 	}
 
 	private var folderTitle: String {
-		if let name = ScanFolderStore.resolvedURL()?.lastPathComponent, !name.isEmpty {
+		if let name = folderName, !name.isEmpty {
 			return L10n.t("保存到「\(name)」", "Save to “\(name)”")
 		}
 		return L10n.t("先去设置选择文件夹", "Choose a folder in Settings first")
@@ -267,7 +307,7 @@ struct ScanExportResultView: View {
 					.font(.system(size: 13)).foregroundColor(ScanTheme.muted)
 				Button(L10n.t("打开 ZIP 文件", "Open ZIP file")) {
 					guard beginConsumer() else { return }
-					activeURLs = [url]
+					quickLookSession = ScanExportQuickLookSession(urls: [url], onCancel: onCancel)
 					showQuickLook = true
 				}
 					.buttonStyle(SettingsPressStyle()).disabled(!canUse)
@@ -331,7 +371,9 @@ struct ScanExportResultView: View {
 	}
 
 	private func finishQuickLook() {
-		guard isConsuming else { return }
+		guard let quickLookSession else { return }
+		quickLookSession.finish()
+		self.quickLookSession = nil
 		finishConsumer(nil)
 	}
 
@@ -368,23 +410,83 @@ struct ScanExportResultView: View {
 
 	private func requestFolderSave() {
 		guard beginConsumer() else { return }
-		guard ScanFolderStore.resolvedURL() != nil else { cancelConsumer(); status = L10n.t("还没选定文件夹，去设置里选一个。", "Choose a folder in Settings first."); return }
-		guard let existing = ScanFolderStore.existingDestinations(for: urls) else { cancelConsumer(); status = L10n.t("无法访问目标文件夹。", "The destination folder is unavailable."); return }
-		if existing.isEmpty { saveToFolder(replacing: false) } else { showOverwriteConfirmation = true }
+		folderSavedCount = 0
+		saveToFolder(replacing: false)
+	}
+
+	private func cancelFolderSave() {
+		if let folderTask {
+			leftDuringSave = true
+			folderTask.cancel()
+			return
+		}
+		guard pendingFolderSave != nil else { return }
+		pendingFolderSave = nil
+		showOverwriteConfirmation = false
+		cancelConsumer()
 	}
 
 	private func saveToFolder(replacing: Bool) {
-		guard isConsuming, validateAll(), let existing = ScanFolderStore.existingDestinations(for: urls) else { cancelConsumer(); return }
-		guard replacing || existing.isEmpty else { showOverwriteConfirmation = true; return }
-		var succeeded: [URL] = []; var failed: [URL] = []
-		for url in urls {
-			if validateAll(), ScanFolderStore.save(url, replacingExisting: replacing) { succeeded.append(url) } else { failed.append(url) }
+		guard isConsuming, scenePhase == .active else { cancelConsumer(); return }
+		let confirmed = pendingFolderSave
+		pendingFolderSave = nil
+		let taskID = UUID()
+		folderTaskID = taskID
+		leftDuringSave = false
+		folderTask = Task {
+			var saved = 0
+			defer { if folderTaskID == taskID { folderTask = nil; folderTaskID = nil } }
+			do {
+				try Task.checkCancellation()
+				let plan: ScanFolderStore.SavePlan
+				if replacing {
+					guard let confirmed, validateAll() else { cancelConsumer(); return }
+					plan = confirmed
+				} else {
+					let prepared = try await ScanFolderStore.prepareSave(for: urls)
+					try Task.checkCancellation()
+					guard let prepared else { keepAfterCancel(L10n.t("还没选定文件夹，去设置里选一个。", "Choose a folder in Settings first.")); return }
+					if prepared.needsConfirmation {
+						pendingFolderSave = prepared
+						showOverwriteConfirmation = true
+						return
+					}
+					plan = prepared
+				}
+				let files = artifacts.flatMap { artifact in artifact.urls.indices.map { (artifact, $0) } }
+				let failed = try await plan.save(replacingExisting: replacing, progress: { count in
+					saved = count
+					if folderTaskID == taskID { folderSavedCount = count }
+				}) { index in
+					guard !Task.isCancelled, isConsuming, scenePhase == .active, files.indices.contains(index) else { return false }
+					let (artifact, fileIndex) = files[index]
+					return (try? service.validateForFolderSave(artifact, fileIndex: fileIndex, grant: grant, context: context)) != nil
+				}
+				try Task.checkCancellation()
+				let folder = plan.folder.lastPathComponent
+				let message = failed.isEmpty
+					? L10n.t("已保存到「\(folder)」。", "Saved to “\(folder)”.")
+					: L10n.t("已保存 \(files.count - failed.count)/\(files.count) 个文件；失败：\(failed.map(\.lastPathComponent).joined(separator: "、"))。", "Saved \(files.count - failed.count)/\(files.count) files; failed: \(failed.map(\.lastPathComponent).joined(separator: ", ")).")
+				let conflictHint = replacing && !failed.isEmpty
+					? L10n.t("如有 Conflict- 开头的文件，请核对保留的两个版本。", "If a file named Conflict-… appears, review both versions.")
+					: ""
+				finishConsumer(message + conflictHint)
+			} catch {
+				if !Task.isCancelled { keepAfterCancel(L10n.t("无法访问目标文件夹。", "The destination folder is unavailable.")) }
+				else if saved > 0 {
+					isConsuming = false
+					let message = L10n.t("已写入的 \(saved)/\(urls.count) 个文件会保留。请核对后再保存剩余文件。", "The \(saved)/\(urls.count) files already saved are kept. Check them before saving the rest.")
+					if leftDuringSave {
+						AppState.shared.interruptedSaveMessage = message
+						onFinish(nil)
+					} else { onFinish(message) }
+				} else {
+					isConsuming = false
+					onCancel()
+					status = L10n.t("已取消保存，未写入文件。", "Saving cancelled. No files were saved.")
+				}
+			}
 		}
-		let folder = ScanFolderStore.resolvedURL()?.lastPathComponent ?? ""
-		let message = failed.isEmpty
-			? L10n.t("已保存到「\(folder)」。", "Saved to “\(folder)”.")
-			: L10n.t("已保存 \(succeeded.count)/\(urls.count) 个文件；失败：\(failed.map(\.lastPathComponent).joined(separator: "、"))。", "Saved \(succeeded.count)/\(urls.count) files; failed: \(failed.map(\.lastPathComponent).joined(separator: ", ")).")
-		finishConsumer(message)
 	}
 }
 
@@ -413,16 +515,21 @@ private struct ScanExportPagePreview: View {
 	@State private var aspectRatio: CGFloat = 210.0 / 297.0
 	@State private var isNear = false
 	@State private var isVisible = false
+	@State private var loadFailed = false
 
 	var body: some View {
 		ZStack {
 			if let image { Image(uiImage: image).resizable().scaledToFit() }
-			else { Color.clear.aspectRatio(aspectRatio, contentMode: .fit) }
+			else {
+				Color.clear.aspectRatio(aspectRatio, contentMode: .fit)
+				if loadFailed {
+					Text(L10n.t("图片预览失败，请重新生成。", "Preview unavailable. Prepare the file again."))
+				} else { ProgressView() }
+			}
 		}
-		.background(GeometryReader { proxy in
-			Color.clear.preference(key: ScanExportVisibleFrameKey.self, value: proxy.frame(in: .global))
-		})
-		.onPreferenceChange(ScanExportVisibleFrameKey.self) { frame in
+		.onGeometryChange(for: CGRect.self) { proxy in
+			proxy.frame(in: .global)
+		} action: { frame in
 			let screen = UIScreen.main.bounds
 			let sized = frame.width > 0 && frame.height > 0
 			let visible = sized && frame.intersects(screen)
@@ -431,18 +538,21 @@ private struct ScanExportPagePreview: View {
 			if visible, image != nil { onRendered?() }
 		}
 		.task(id: isNear) {
+			loadFailed = false
 			guard isNear else { image = nil; return }
 			guard image == nil else { return }
 			let source = url
 			let limit = Int(min(UIScreen.main.bounds.width, 800) * UIScreen.main.scale * 1.5)
 			let loaded = await Task.detached(priority: .userInitiated) { ScanExportThumbnail.image(at: source, maxPixelSize: limit) }.value
-			guard !Task.isCancelled, let loaded else { return }
+			guard !Task.isCancelled else { return }
+			guard let loaded else { loadFailed = true; return }
 			if loaded.size.width > 0, loaded.size.height > 0 { aspectRatio = loaded.size.width / loaded.size.height }
 			image = loaded
 			if isVisible { onRendered?() }
 		}
 		.accessibilityElement(children: .ignore)
 		.accessibilityLabel(url.lastPathComponent)
+		.accessibilityValue(image != nil ? L10n.t("图片已加载", "Image loaded") : loadFailed ? L10n.t("图片加载失败", "Image unavailable") : L10n.t("正在加载", "Loading"))
 		.accessibilityAddTraits(.isImage)
 	}
 }

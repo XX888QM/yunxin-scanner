@@ -245,6 +245,8 @@ final class ScanDataTests: XCTestCase {
 		let scan = try XCTUnwrap(model.entitiesByName["Scan"])
 		let capture = try XCTUnwrap(model.entitiesByName["ScanCapture"])
 		let recognizedItem = try XCTUnwrap(model.entitiesByName["ScanRecognizedItem"])
+		XCTAssertEqual(model.versionIdentifiers, ["v3"])
+		XCTAssertEqual(scan.attributesByName["receiptDay"]?.attributeType, .stringAttributeType)
 		XCTAssertNotNil(scan.attributesByName["pinned"], "扫描件应存储置顶状态")
 		XCTAssertNotNil(scan.attributesByName["tagsJSON"], "标签应存储为规范化 JSON")
 		XCTAssertNotNil(capture.attributesByName["imageRevision"], "页图应有版本号")
@@ -279,21 +281,98 @@ final class ScanDataTests: XCTestCase {
 		XCTAssertFalse(recognized.isSuppressed)
 	}
 
+	func testVersionTwoMigrationPreservesOriginalReceiptAndOCRRevisions() throws {
+		let root = FileManager.default.temporaryDirectory.appendingPathComponent("scanner-v2-\(UUID().uuidString)", isDirectory: true)
+		try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+		defer { try? FileManager.default.removeItem(at: root) }
+		let url = root.appendingPathComponent("Scanner.sqlite")
+		let modelURL = try XCTUnwrap(Bundle(for: Scan.self).url(forResource: "scanner", withExtension: "momd")?.appendingPathComponent("scannerV2.mom"))
+		let model = try XCTUnwrap(NSManagedObjectModel(contentsOf: modelURL))
+		XCTAssertEqual(model.versionIdentifiers, ["v2"])
+		XCTAssertNil(model.entitiesByName["Scan"]?.attributesByName["receiptDay"])
+		let coordinator = NSPersistentStoreCoordinator(managedObjectModel: model)
+		let store = try coordinator.addPersistentStore(ofType: NSSQLiteStoreType, configurationName: nil, at: url)
+		let context = NSManagedObjectContext(concurrencyType: .privateQueueConcurrencyType)
+		context.persistentStoreCoordinator = coordinator
+		let id = UUID()
+		let date = Date(timeIntervalSince1970: 1_735_660_799)
+		let bytes = Data([1, 2, 3, 4])
+		try context.performAndWait {
+			let scan = NSEntityDescription.insertNewObject(forEntityName: "Scan", into: context)
+			scan.setValue(id, forKey: "id")
+			scan.setValue("receipt", forKey: "categoryRaw")
+			scan.setValue(date, forKey: "receiptDate")
+			scan.setValue("37.50", forKey: "amountText")
+			scan.setValue(true, forKey: "locked")
+			for index in 0..<3 {
+				let page = NSEntityDescription.insertNewObject(forEntityName: "ScanCapture", into: context)
+				if index < 2 { page.setValue(UUID(), forKey: "id") }
+				page.setValue(scan, forKey: "parent")
+				page.setValue(Int32(index), forKey: "order")
+				page.setValue(bytes, forKey: "imageData")
+				page.setValue(Int32(index == 2 ? 0 : 4), forKey: "imageRevision")
+				page.setValue(Int32(index == 0 ? 4 : -1), forKey: "ocrRevision")
+				let line = NSEntityDescription.insertNewObject(forEntityName: "ScanRecognizedItem", into: context)
+				line.setValue(page, forKey: "parent")
+				if index < 2 { line.setValue(UUID(), forKey: "id") }
+				line.setValue("Receipt \(index)", forKey: "transcript")
+			}
+			try context.save()
+			context.reset()
+		}
+		let storeID = try XCTUnwrap(coordinator.metadata(for: store)[NSStoreUUIDKey] as? String)
+		try coordinator.remove(store)
+		try "v2\n\(storeID)".write(to: url.appendingPathExtension("normalized-v2"), atomically: true, encoding: .utf8)
+
+		let migrated = PersistenceController(storeURL: url, cloudKitEnabled: false)
+		defer {
+			for store in migrated.container.persistentStoreCoordinator.persistentStores {
+				try? migrated.container.persistentStoreCoordinator.remove(store)
+			}
+		}
+		XCTAssertNil(migrated.loadError)
+		XCTAssertEqual(migrated.container.persistentStoreCoordinator.persistentStores.first?.metadata[NSStoreUUIDKey] as? String, storeID)
+		let scan = try XCTUnwrap(migrated.container.viewContext.fetch(Scan.fetchRequest()).first)
+		XCTAssertEqual(scan.id, id)
+		XCTAssertTrue(scan.locked)
+		XCTAssertEqual(scan.receiptDate, date)
+		XCTAssertNil(scan.receiptDay)
+		XCTAssertEqual(scan.amountText, "37.50")
+		XCTAssertEqual(scan.capturesArray.map(\.imageData), [bytes, bytes, bytes])
+		XCTAssertEqual(scan.capturesArray.map(\.imageRevision), [4, 4, 0])
+		XCTAssertEqual(scan.capturesArray.map(\.ocrRevision), [4, -1, -1])
+		XCTAssertTrue(scan.capturesArray.allSatisfy { $0.id != nil && $0.recognizedItemsArray.first?.id != nil })
+		XCTAssertEqual(scan.capturesArray.flatMap(\.currentOCRItems).compactMap(\.effectiveText), ["Receipt 0"])
+		XCTAssertEqual(scan.capturesArray.flatMap(\.recognizedItemsArray).compactMap(\.transcript), ["Receipt 0", "Receipt 1", "Receipt 2"])
+		let backups = try uniqueMigrationBackups(for: url, version: "v3")
+		XCTAssertEqual(backups.count, 1)
+		let backup = try coordinator.addPersistentStore(ofType: NSSQLiteStoreType, configurationName: nil, at: try XCTUnwrap(backups.first), options: [NSReadOnlyPersistentStoreOption: true])
+		defer { try? coordinator.remove(backup) }
+		try context.performAndWait {
+			let receipt = try XCTUnwrap(context.fetch(NSFetchRequest<NSManagedObject>(entityName: "Scan")).first)
+			XCTAssertEqual(receipt.value(forKey: "id") as? UUID, id)
+			XCTAssertEqual(receipt.value(forKey: "receiptDate") as? Date, date)
+			let pages = try context.fetch(NSFetchRequest<NSManagedObject>(entityName: "ScanCapture"))
+			XCTAssertEqual(pages.compactMap { $0.value(forKey: "imageData") as? Data }, [bytes, bytes, bytes])
+			XCTAssertEqual(pages.compactMap { $0.value(forKey: "ocrRevision") as? Int32 }.sorted(), [-1, -1, 4])
+		}
+	}
+
 	func testLegacySQLiteMigrationPreservesRowsAndInitializesOCRRevision() throws {
 		let storeURL = FileManager.default.temporaryDirectory.appendingPathComponent("scanner-legacy-\(UUID().uuidString).sqlite")
 		defer {
 			try? FileManager.default.removeItem(at: storeURL)
 			try? FileManager.default.removeItem(atPath: storeURL.path + "-shm")
 			try? FileManager.default.removeItem(atPath: storeURL.path + "-wal")
-			for url in (try? uniqueMigrationBackups(for: storeURL, version: "v2")) ?? [] {
+			for url in (try? uniqueMigrationBackups(for: storeURL, version: "v3")) ?? [] {
 				try? FileManager.default.removeItem(at: url)
 			}
 			for url in (try? FileManager.default.contentsOfDirectory(at: storeURL.deletingLastPathComponent(), includingPropertiesForKeys: nil)) ?? [] {
-				if url.lastPathComponent.hasPrefix(".\(storeURL.deletingPathExtension().lastPathComponent).pre-migration-v2-") {
+				if url.lastPathComponent.hasPrefix(".\(storeURL.deletingPathExtension().lastPathComponent).pre-migration-v3-") {
 					try? FileManager.default.removeItem(at: url)
 				}
 			}
-			try? FileManager.default.removeItem(atPath: storeURL.path + ".normalized-v2")
+			try? FileManager.default.removeItem(atPath: storeURL.path + ".normalized-v3")
 		}
 		try autoreleasepool {
 			let (bytes, deletedAt) = try writeLegacyStore(at: storeURL)
@@ -303,7 +382,7 @@ final class ScanDataTests: XCTestCase {
 
 			let controller = PersistenceController(inMemory: false, storeURL: storeURL, cloudKitEnabled: false)
 			XCTAssertNil(controller.loadError)
-			XCTAssertEqual(controller.container.persistentStoreCoordinator.persistentStores.first?.metadata[NSStoreUUIDKey] as? String, originalStoreUUID, "V1-to-V2 migration must preserve the current store UUID used to scope Spotlight cleanup")
+			XCTAssertEqual(controller.container.persistentStoreCoordinator.persistentStores.first?.metadata[NSStoreUUIDKey] as? String, originalStoreUUID, "V1-to-V3 migration must preserve the current store UUID used to scope Spotlight cleanup")
 			let scan = try XCTUnwrap(controller.container.viewContext.fetch(Scan.fetchRequest()).first)
 			XCTAssertEqual(scan.capturesArray.count, 2)
 			XCTAssertEqual(scan.capturesArray[0].imageData, bytes)
@@ -315,7 +394,7 @@ final class ScanDataTests: XCTestCase {
 			XCTAssertEqual(scan.capturesArray[0].value(forKey: "ocrRevision") as? Int32, 0)
 			XCTAssertEqual(scan.capturesArray[1].value(forKey: "ocrRevision") as? Int32, -1)
 			XCTAssertNotNil(scan.capturesArray[0].recognizedItemsArray.first?.id)
-			let backupURL = try XCTUnwrap(uniqueMigrationBackups(for: storeURL, version: "v2").first)
+			let backupURL = try XCTUnwrap(uniqueMigrationBackups(for: storeURL, version: "v3").first)
 			XCTAssertTrue(FileManager.default.fileExists(atPath: backupURL.path), "运行迁移前必须留下一致性备份")
 			let backupMetadata = try NSPersistentStoreCoordinator.metadataForPersistentStore(ofType: NSSQLiteStoreType, at: backupURL)
 			XCTAssertFalse(controller.container.managedObjectModel.isConfiguration(withName: nil, compatibleWithStoreMetadata: backupMetadata), "备份必须能按原 V1 模型打开")
@@ -425,7 +504,7 @@ final class ScanDataTests: XCTestCase {
 		postMigrationPathAttachment.lifetime = .keepAlways
 		add(postMigrationPathAttachment)
 
-		let backupURL = try XCTUnwrap(uniqueMigrationBackups(for: storeURL, version: "v2").first)
+		let backupURL = try XCTUnwrap(uniqueMigrationBackups(for: storeURL, version: "v3").first)
 		XCTAssertFalse(FileManager.default.fileExists(atPath: backupURL.path + "-wal"), "The immutable migration backup must not leave a WAL sidecar.")
 		XCTAssertFalse(FileManager.default.fileExists(atPath: backupURL.path + "-shm"), "The immutable migration backup must not leave a shared-memory sidecar.")
 		let backupSupportURL = rootURL.appendingPathComponent(".\(backupURL.deletingPathExtension().lastPathComponent)_SUPPORT", isDirectory: true)
@@ -632,7 +711,7 @@ final class ScanDataTests: XCTestCase {
 		}
 		XCTAssertNotNil(controller.loadError, "Migration must stop when the source schema has no compatible bundled model for its backup.")
 		XCTAssertEqual(try Data(contentsOf: storeURL), before, "Missing backup-model failure must preserve the synthetic source SQLite.")
-		XCTAssertTrue(try uniqueMigrationBackups(for: storeURL, version: "v2").isEmpty, "No backup should be claimed when source compatibility cannot be established.")
+		XCTAssertTrue(try uniqueMigrationBackups(for: storeURL, version: "v3").isEmpty, "No backup should be claimed when source compatibility cannot be established.")
 		let metadata = try NSPersistentStoreCoordinator.metadataForPersistentStore(ofType: NSSQLiteStoreType, at: storeURL)
 		XCTAssertFalse(controller.container.managedObjectModel.isConfiguration(withName: nil, compatibleWithStoreMetadata: metadata), "The failed source remains in its original incompatible model.")
 	}
@@ -754,7 +833,7 @@ final class ScanDataTests: XCTestCase {
 			try? FileManager.default.removeItem(atPath: storeURL.path + "-wal")
 			if let urls = try? FileManager.default.contentsOfDirectory(at: storeURL.deletingLastPathComponent(), includingPropertiesForKeys: nil) {
 				let legacyBackupPrefix = storeURL.lastPathComponent + ".pre-migration-v2"
-				let retryBackupPrefix = storeURL.deletingPathExtension().lastPathComponent + ".pre-migration-v2-"
+				let retryBackupPrefix = storeURL.deletingPathExtension().lastPathComponent + ".pre-migration-v3-"
 				let oldSupportPrefix = ".\(storeURL.lastPathComponent)_SUPPORT"
 				let retrySupportPrefix = ".\(retryBackupPrefix)"
 				for url in urls where url.lastPathComponent.hasPrefix(legacyBackupPrefix)
@@ -764,7 +843,7 @@ final class ScanDataTests: XCTestCase {
 					try? FileManager.default.removeItem(at: url)
 				}
 			}
-			try? FileManager.default.removeItem(atPath: storeURL.path + ".normalized-v2")
+			try? FileManager.default.removeItem(atPath: storeURL.path + ".normalized-v3")
 		}
 		try autoreleasepool {
 			let (bytes, _) = try writeLegacyStore(at: storeURL)
@@ -780,7 +859,7 @@ final class ScanDataTests: XCTestCase {
 			XCTAssertEqual(migrated.capturesArray.first?.imageData, bytes)
 			XCTAssertEqual(migrated.title, "重试前原库更新")
 			XCTAssertEqual(try Data(contentsOf: backupURL), backupBefore, "重试应保留既有备份而不覆盖")
-			let uniqueBackupPrefix = storeURL.deletingPathExtension().lastPathComponent + ".pre-migration-v2-"
+			let uniqueBackupPrefix = storeURL.deletingPathExtension().lastPathComponent + ".pre-migration-v3-"
 			let retryBackups = try FileManager.default.contentsOfDirectory(at: storeURL.deletingLastPathComponent(), includingPropertiesForKeys: nil)
 				.filter {
 					$0.lastPathComponent.hasPrefix(uniqueBackupPrefix)
@@ -844,7 +923,7 @@ final class ScanDataTests: XCTestCase {
 		}
 		XCTAssertNil(controller.loadError)
 		let newBackupURLs = try FileManager.default.contentsOfDirectory(at: rootURL, includingPropertiesForKeys: nil)
-			.filter { $0.lastPathComponent.hasPrefix("Scanner.pre-migration-v2-") && $0.pathExtension == "sqlite" }
+			.filter { $0.lastPathComponent.hasPrefix("Scanner.pre-migration-v3-") && $0.pathExtension == "sqlite" }
 		XCTAssertEqual(newBackupURLs.count, 1, "A pre-existing legacy backup must cause a fresh unique-basename .sqlite backup, not an extensionless collision.")
 		let newBackupURL = try XCTUnwrap(newBackupURLs.first)
 		XCTAssertNotEqual(oldBackupURL.standardizedFileURL, newBackupURL.standardizedFileURL)
@@ -889,27 +968,30 @@ final class ScanDataTests: XCTestCase {
 			try? FileManager.default.removeItem(at: storeURL)
 			try? FileManager.default.removeItem(atPath: storeURL.path + "-shm")
 			try? FileManager.default.removeItem(atPath: storeURL.path + "-wal")
-			for url in (try? uniqueMigrationBackups(for: storeURL, version: "v2")) ?? [] {
+			for url in (try? uniqueMigrationBackups(for: storeURL, version: "v3")) ?? [] {
 				try? FileManager.default.removeItem(at: url)
 			}
 			for url in (try? FileManager.default.contentsOfDirectory(at: storeURL.deletingLastPathComponent(), includingPropertiesForKeys: nil)) ?? [] {
-				if url.lastPathComponent.hasPrefix(".\(storeURL.deletingPathExtension().lastPathComponent).pre-migration-v2-") {
+				if url.lastPathComponent.hasPrefix(".\(storeURL.deletingPathExtension().lastPathComponent).pre-migration-v3-") {
 					try? FileManager.default.removeItem(at: url)
 				}
 			}
-			try? FileManager.default.removeItem(atPath: storeURL.path + ".normalized-v2")
+			try? FileManager.default.removeItem(atPath: storeURL.path + ".normalized-v3")
 		}
 		_ = try writeLegacyStore(at: storeURL)
 		try migrateLegacyStoreToCurrentModelWithoutNormalization(at: storeURL)
+		let unrelatedMarker = storeURL.appendingPathExtension("normalized-v2")
+		try "v2\n\(UUID().uuidString)".write(to: unrelatedMarker, atomically: true, encoding: .utf8)
+		defer { try? FileManager.default.removeItem(at: unrelatedMarker) }
 
 		let result = PersistenceController(inMemory: false, storeURL: storeURL, cloudKitEnabled: false)
 		XCTAssertNil(result.loadError)
 		let scan = try XCTUnwrap(result.container.viewContext.fetch(Scan.fetchRequest()).first)
 		let capture = try XCTUnwrap(scan.capturesArray.first)
-		XCTAssertNotNil(scan.id, "V2 已建好但未规范化时，重启必须补齐旧 UUID")
+		XCTAssertNotNil(scan.id, "V3 已建好但未规范化时，重启必须补齐旧 UUID")
 		XCTAssertEqual(capture.ocrRevision, capture.imageRevision)
 		XCTAssertEqual(capture.currentOCRItems.first?.effectiveText, "原有文字")
-		XCTAssertTrue(FileManager.default.fileExists(atPath: storeURL.path + ".normalized-v2"))
+		XCTAssertTrue(FileManager.default.fileExists(atPath: storeURL.path + ".normalized-v3"))
 
 		let ids = capture.currentOCRItems.compactMap(\.id)
 		capture.imageRevision += 1
@@ -935,7 +1017,51 @@ final class ScanDataTests: XCTestCase {
 		XCTAssertEqual(capture.currentOCRItems.first?.effectiveText, "fixture OCR")
 	}
 
+	@MainActor
+	func testSimultaneousStoresUseOneModelButSeparateRows() throws {
+		let first = try ScanTestDatabase.makeTemporarySQLite()
+		defer { first.close() }
+		let second = try ScanTestDatabase.makeTemporarySQLite()
+		defer { second.close() }
+		let left = first.persistence.container
+		let right = second.persistence.container
+		XCTAssertTrue(left.managedObjectModel === right.managedObjectModel)
+		XCTAssertFalse(left.persistentStoreCoordinator === right.persistentStoreCoordinator)
+		let fixture = ScanTestFixture(context: left.viewContext)
+		_ = try fixture.makeScan(pageCount: 1)
+		XCTAssertEqual(try left.viewContext.count(for: Scan.fetchRequest()), 1)
+		XCTAssertEqual(try right.viewContext.count(for: Scan.fetchRequest()), 0)
+	}
+
+	@MainActor
+	func testLibraryControllerDefersAllLoadingUntilConsent() throws {
+		var loads = 0
+		func openLibrary() -> PersistenceController {
+			loads += 1
+			return PersistenceController(inMemory: true, cloudKitEnabled: false)
+		}
+		XCTAssertNil(scannerApp.libraryController(privacyAccepted: false, load: openLibrary()))
+		XCTAssertEqual(loads, 0)
+		let opened = try XCTUnwrap(scannerApp.libraryController(privacyAccepted: true, load: openLibrary()))
+		XCTAssertNil(opened.loadError)
+		XCTAssertEqual(loads, 1)
+	}
+
 	#if DEBUG && targetEnvironment(simulator) && !WIDGET
+	@MainActor
+	func testUnacceptedShortcutsDoNotQueueNavigation() {
+		guard case .test(let run) = ScannerUITestLaunch.configuration, run.fixture == .empty,
+			  !SettingsStore.shared.privacyAccepted else {
+			XCTFail("The host must be an isolated empty library awaiting consent.")
+			return
+		}
+		let navigation = NavigationManager()
+		XCTAssertFalse(navigation.openClassic())
+		XCTAssertFalse(navigation.openApp())
+		XCTAssertFalse(navigation.requestedClassicScan)
+		XCTAssertEqual(navigation.scanRequestID, 0)
+	}
+
 	func testUITestHoldIsInertOutsideItsFixtureAndEndsOnCancellation() async throws {
 		let exportRun = ScannerUITestLaunch.Configuration.test(ScannerUITestRun(id: UUID(), fixture: .exportCancellation))
 		let ocrRun = ScannerUITestLaunch.Configuration.test(ScannerUITestRun(id: UUID(), fixture: .ocrCancellation))
@@ -1681,29 +1807,32 @@ final class ScanDataTests: XCTestCase {
 		try await boundedSpotlightCall("indexSearchableItems") { index.indexSearchableItems(items, completionHandler: $0) }
 	}
 
-	private static var liveSpotlightResponds: Bool?
+	@MainActor private static var liveSpotlightResponds = false
 
 	@MainActor
 	private func requireLiveSpotlight() async throws {
 		guard CSSearchableIndex.isIndexingAvailable() else { throw XCTSkip("Core Spotlight reports indexing unavailable on this test host") }
 		guard UIApplication.shared.isProtectedDataAvailable else { throw XCTSkip("Protected data is unavailable on this test host") }
-		if Self.liveSpotlightResponds == nil {
-			let identifier = "spotlight-availability-probe:\(UUID().uuidString)"
-			let token = "spotlight-availability-\(UUID().uuidString)"
-			let attributes = CSSearchableItemAttributeSet(contentType: .text)
-			attributes.title = "Spotlight availability probe"
-			attributes.contentDescription = token
-			let item = CSSearchableItem(uniqueIdentifier: identifier, domainIdentifier: "com.yunxin.scanner.test-availability", attributeSet: attributes)
-			var responds = false
-			do {
-				try await boundedSpotlightCall("availability probe index", timeout: 5) { CSSearchableIndex.default().indexSearchableItems([item], completionHandler: $0) }
-				responds = try await spotlightProbeWaitForPresence(token, identifier: identifier, timeout: 5)
-			} catch {}
-			try? await boundedSpotlightCall("availability probe cleanup", timeout: 5) { CSSearchableIndex.default().deleteSearchableItems(withIdentifiers: [identifier], completionHandler: $0) }
-			Self.liveSpotlightResponds = responds
+		guard !Self.liveSpotlightResponds else { return }
+		let identifier = "spotlight-availability-probe:\(UUID().uuidString)"
+		let token = "spotlight-availability-\(UUID().uuidString)"
+		let attributes = CSSearchableItemAttributeSet(contentType: .text)
+		attributes.title = "Spotlight availability probe"
+		attributes.contentDescription = token
+		let item = CSSearchableItem(uniqueIdentifier: identifier, domainIdentifier: "com.yunxin.scanner.test-availability", attributeSet: attributes)
+		var stage = "index"
+		var failure = "query returned no matching identifier within 5 seconds"
+		do {
+			try await boundedSpotlightCall("availability probe index", timeout: 5) { CSSearchableIndex.default().indexSearchableItems([item], completionHandler: $0) }
+			stage = "query"
+			Self.liveSpotlightResponds = try await spotlightProbeWaitForPresence(token, identifier: identifier, timeout: 5)
+		} catch {
+			let detail = error as NSError
+			failure = "\(stage) failed (\(detail.domain), code \(detail.code))"
 		}
-		guard Self.liveSpotlightResponds == true else {
-			throw XCTSkip("LIVE SPOTLIGHT CHECKS DID NOT RUN: this simulator's Core Spotlight index did not finish an index-and-query round trip within 10 seconds. Restart the simulator and rerun before treating search privacy as verified.")
+		try? await boundedSpotlightCall("availability probe cleanup", timeout: 5) { CSSearchableIndex.default().deleteSearchableItems(withIdentifiers: [identifier], completionHandler: $0) }
+		guard Self.liveSpotlightResponds else {
+			throw XCTSkip("LIVE SPOTLIGHT CHECKS DID NOT RUN. Core Spotlight availability \(failure). Rerun on a responsive, unlocked host before treating search privacy as verified.")
 		}
 	}
 
@@ -1749,6 +1878,22 @@ final class ScanDataTests: XCTestCase {
 		XCTAssertEqual(indexer.attributeSet(for: scan)?.title, scan.title)
 		XCTAssertEqual(indexer.attributeSet(for: item)?.contentDescription, text)
 		XCTAssertEqual(persistence.scanFromUri(scanURI), scan)
+		XCTAssertEqual(persistence.recognizedItemFromUri(itemURI), item)
+
+		scan.locked = true
+		try context.save()
+		XCTAssertNil(persistence.scanFromUri(scanURI))
+		XCTAssertNil(persistence.recognizedItemFromUri(itemURI))
+		scan.locked = false
+		capture.deletedAt = Date()
+		XCTAssertNil(persistence.recognizedItemFromUri(itemURI))
+		capture.deletedAt = nil
+		item.isSuppressed = true
+		XCTAssertNil(persistence.recognizedItemFromUri(itemURI))
+		item.isSuppressed = false
+		capture.imageRevision += 1
+		XCTAssertNil(persistence.recognizedItemFromUri(itemURI))
+		capture.imageRevision -= 1
 		XCTAssertEqual(persistence.recognizedItemFromUri(itemURI), item)
 
 		scan.scanCategory = .identity
@@ -2596,7 +2741,7 @@ final class ScanDataTests: XCTestCase {
 				}
 			}
 			if let error = controller.loadError { throw error }
-			let backups = try uniqueMigrationBackups(for: source, version: "v2")
+			let backups = try uniqueMigrationBackups(for: source, version: "v3")
 			guard backups.count == 1 else { throw CocoaError(.fileReadCorruptFile) }
 			let backup = backups[0]
 			let support = root.appendingPathComponent(".\(backup.deletingPathExtension().lastPathComponent)_SUPPORT", isDirectory: true)
@@ -2774,13 +2919,33 @@ final class ScanDataTests: XCTestCase {
 		}
 	}
 
+	func testMigrationCleanupKeepsUnrelatedFilesAndOlderBackupFormats() throws {
+		let root = FileManager.default.temporaryDirectory.appendingPathComponent("scanner-backup-scope-\(UUID().uuidString)", isDirectory: true)
+		try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+		defer { try? FileManager.default.removeItem(at: root) }
+		let id = UUID().uuidString
+		let unrelated = ["Scanner.pre-migration-notes", ".Scanner.pre-migration-v3-notes_SUPPORT",
+						 "Scanner.pre-migration-v3-invalid.sqlite", "Scanner.pre-migration-v3-invalid.sqlite.incomplete",
+						 "Scanner.pre-migration-v3-\(id).db", "Scanner.sqlite.pre-migration-v2"]
+		let marker = Data("retain".utf8)
+		for name in unrelated { try marker.write(to: root.appendingPathComponent(name)) }
+		let oldBackup = root.appendingPathComponent("Scanner.pre-migration-v2-\(UUID().uuidString).sqlite")
+		try marker.write(to: oldBackup)
+		let url = root.appendingPathComponent("Scanner.sqlite")
+		PersistenceController.removeMigrationBackups(for: url, incompleteOnly: true)
+		XCTAssertTrue(FileManager.default.fileExists(atPath: oldBackup.path))
+		PersistenceController.removeMigrationBackups(for: url)
+		XCTAssertFalse(FileManager.default.fileExists(atPath: oldBackup.path))
+		for name in unrelated { XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent(name)), marker) }
+	}
+
 	func testInterruptedMigrationBackupIsRemovedOnRetryAndBackupsAreRemovedAfterHealthyRelaunch() throws {
 		let rootURL = FileManager.default.temporaryDirectory.appendingPathComponent("scanner-backup-cleanup-\(UUID().uuidString)", isDirectory: true)
 		try FileManager.default.createDirectory(at: rootURL, withIntermediateDirectories: false)
 		defer { try? FileManager.default.removeItem(at: rootURL) }
 		let storeURL = rootURL.appendingPathComponent("Scanner.sqlite")
 		_ = try writeLegacyStore(at: storeURL)
-		let interruptedStem = "Scanner.pre-migration-v2-\(UUID().uuidString)"
+		let interruptedStem = "Scanner.pre-migration-v3-\(UUID().uuidString)"
 		let interruptedBackup = rootURL.appendingPathComponent(interruptedStem + ".sqlite")
 		let interruptedSupport = rootURL.appendingPathComponent(".\(interruptedStem)_SUPPORT", isDirectory: true)
 		let interruptedMarker = rootURL.appendingPathComponent(interruptedStem + ".sqlite.incomplete")
@@ -2795,7 +2960,7 @@ final class ScanDataTests: XCTestCase {
 			for url in [interruptedBackup, interruptedSupport, interruptedMarker] {
 				XCTAssertFalse(FileManager.default.fileExists(atPath: url.path), "An interrupted backup attempt must be removed before a new backup is written: \(url.lastPathComponent)")
 			}
-			let backups = try uniqueMigrationBackups(for: storeURL, version: "v2")
+			let backups = try uniqueMigrationBackups(for: storeURL, version: "v3")
 			XCTAssertEqual(backups.count, 1, "The migrating launch itself must keep its completed backup")
 			XCTAssertEqual(try legacyScanTitles(at: try XCTUnwrap(backups.first)), ["旧扫描件"])
 			let markers = try FileManager.default.contentsOfDirectory(atPath: rootURL.path).filter { $0.hasSuffix(".incomplete") }
@@ -2866,8 +3031,16 @@ final class ScanDataTests: XCTestCase {
 		status.apply(ScanCloudEventSnapshot(id: UUID(), storeID: "store", kind: .exportData, startDate: start.addingTimeInterval(2), endDate: start.addingTimeInterval(3), succeeded: false, errorDomain: cause.domain, errorCode: cause.code))
 		XCTAssertNotNil(status.syncWarning, "A full iCloud account must be visible outside Settings")
 		XCTAssertFalse(status.latestExportText.contains("CKErrorDomain"), status.latestExportText)
+		let network = ScanCloudEventSnapshot(id: UUID(), storeID: "store", kind: .exportData, startDate: start.addingTimeInterval(3), endDate: start.addingTimeInterval(4), succeeded: false, errorDomain: CKErrorDomain, errorCode: CKError.Code.networkFailure.rawValue)
+		status.apply(network)
+		XCTAssertNotNil(status.syncWarning)
+		XCTAssertTrue(status.latestExportText.contains(network.failureReason ?? "missing network reason"))
+		status.apply(ScanCloudEventSnapshot(id: UUID(), storeID: "store", kind: .exportData, startDate: start, endDate: start.addingTimeInterval(2), succeeded: true))
+		XCTAssertNotNil(status.syncWarning)
 		status.apply(ScanCloudEventSnapshot(id: UUID(), storeID: "store", kind: .exportData, startDate: start.addingTimeInterval(4), endDate: start.addingTimeInterval(5), succeeded: true))
 		XCTAssertNil(status.syncWarning, "The warning must clear once an export succeeds")
+		status.apply(ScanCloudEventSnapshot(id: UUID(), storeID: "store", kind: .exportData, startDate: start, endDate: start.addingTimeInterval(3), succeeded: false, errorDomain: cause.domain, errorCode: cause.code))
+		XCTAssertNil(status.syncWarning)
 	}
 
 	@MainActor
@@ -2952,6 +3125,134 @@ final class ScanDataTests: XCTestCase {
 		indexRepair.resumePendingRebuild()
 		let rebuiltBeforeSuspension = try await waitUntil(timeout: ScanSpotlightRepair.minimumPassInterval - 0.5) { counts().lastTitles.contains(backgroundTitle) }
 		XCTAssertTrue(rebuiltBeforeSuspension, "The hook used when the app leaves or returns must start a rebuild that the debounce had deferred")
+	}
+
+	@MainActor
+	func testSpotlightFetchFailureAfterScanLockClearsPriorResultsBeforeRetry() async throws {
+		let database = try ScanTestDatabase.makeTemporarySQLite()
+		var repair: ScanSpotlightRepair?
+		defer {
+			if repair?.stop() == false { XCTFail("Spotlight work must drain before closing the test store.") }
+			else { database.close() }
+		}
+		let container = database.persistence.container
+		let coordinator = container.persistentStoreCoordinator
+		let storeID = try XCTUnwrap(coordinator.persistentStores.first?.metadata[NSStoreUUIDKey] as? String)
+		let fixture = ScanTestFixture(context: container.viewContext)
+		let scan = try fixture.makeScan(pageCount: 1)
+		let page = try XCTUnwrap(scan.capturesArray.first)
+		try fixture.setLines([("Private OCR", .zero)], on: page)
+		let scanID = scan.objectID
+		let lineID = try XCTUnwrap(page.currentOCRItems.first).objectID
+		let sensitive = Set([scanID, lineID].map { $0.uriRepresentation().absoluteString })
+		let visible = try fixture.makeScan(pageCount: 1).objectID.uriRepresentation().absoluteString
+		let delegate = ScanSpotlightDelegate(forStoreWith: try XCTUnwrap(container.persistentStoreDescriptions.first), coordinator: coordinator)
+		let index = ScanSpotlightRepair(coordinator: coordinator, delegate: delegate)
+		repair = index
+		index.usesStubbedIndexForTesting = true
+		let injectOnce = SpotlightCallOnce()
+		let published = expectation(description: "Initial title and OCR indexed")
+		let deferred = expectation(description: "Failed fetch clears stale results before retry")
+		let retried = expectation(description: "Retry restores only unlocked scans")
+		var indexed = Set<String>()
+		var sharedQueries = 0
+		var retryScheduled = false
+		index.fetchFailureForTesting = { context in
+			guard let source = try? context.existingObject(with: scanID) as? Scan,
+				  source.locked, injectOnce.claim() else { return nil }
+			return NSError(domain: "ScanSpotlightRepairTests", code: 104)
+		}
+		index.didDeleteOwnedDomainForTesting = { domain in
+			XCTAssertEqual(domain, "com.yunxin.scanner.search.\(storeID)")
+			indexed.removeAll()
+			sharedQueries = 0
+		}
+		index.enumerationFailureForTesting = { domain in
+			XCTAssertEqual(domain, ScanSpotlightDelegate.sharedDomainIdentifier)
+			sharedQueries += 1
+			return nil
+		}
+		index.retryScheduledForTesting = { _, _ in
+			XCTAssertTrue(indexed.isEmpty)
+			XCTAssertEqual(sharedQueries, 2)
+			retryScheduled = true
+			deferred.fulfill()
+		}
+		index.willIndexItemsForTesting = { items in
+			indexed.formUnion(items.map(\.uniqueIdentifier))
+			XCTAssertTrue(indexed.contains(visible))
+			if retryScheduled {
+				XCTAssertTrue(indexed.isDisjoint(with: sensitive))
+				retried.fulfill()
+			} else {
+				XCTAssertTrue(sensitive.isSubset(of: indexed))
+				published.fulfill()
+			}
+		}
+		index.start()
+		await fulfillment(of: [published], timeout: 5)
+		try await Task.sleep(nanoseconds: UInt64((ScanSpotlightRepair.minimumPassInterval + 0.1) * 1_000_000_000))
+		scan.locked = true
+		try container.viewContext.save()
+		await fulfillment(of: [deferred, retried], timeout: 8, enforceOrder: true)
+	}
+
+	@MainActor
+	func testSpotlightLockClearsOnlyThisStoreAndRetriesFailedCleanupWithoutPublishing() async throws {
+		let suite = "com.yunxin.scanner.lock-retry-\(UUID().uuidString)"
+		let settings = try XCTUnwrap(UserDefaults(suiteName: suite))
+		defer { settings.removePersistentDomain(forName: suite) }
+		settings.set(false, forKey: "faceIDLockApp")
+		let database = try ScanTestDatabase.makeTemporarySQLite()
+		var repair: ScanSpotlightRepair?
+		defer {
+			if repair?.stop() == false { XCTFail("Spotlight work must drain before closing the test store.") }
+			else { database.close() }
+		}
+		let container = database.persistence.container
+		let coordinator = container.persistentStoreCoordinator
+		let id = try XCTUnwrap(coordinator.persistentStores.first?.metadata[NSStoreUUIDKey] as? String)
+		let domain = "com.yunxin.scanner.search.\(id)"
+		let scan = try ScanTestFixture(context: container.viewContext).makeScan(pageCount: 1)
+		let scanURI = scan.objectID.uriRepresentation().absoluteString
+		let delegate = ScanSpotlightDelegate(forStoreWith: try XCTUnwrap(container.persistentStoreDescriptions.first), coordinator: coordinator)
+		delegate.settings = settings
+		let index = ScanSpotlightRepair(coordinator: coordinator, delegate: delegate)
+		repair = index
+		index.usesStubbedIndexForTesting = true
+		let published = expectation(description: "Unlocked scan indexed")
+		let verified = expectation(description: "Shared domain verified after retry")
+		var lockedDeletes = 0
+		var lockedQueries = 0
+		index.willIndexItemsForTesting = { items in
+			XCTAssertFalse(settings.bool(forKey: "faceIDLockApp"))
+			XCTAssertTrue(items.contains { $0.uniqueIdentifier == scanURI })
+			published.fulfill()
+		}
+		index.didDeleteOwnedDomainForTesting = { deletedDomain in
+			XCTAssertEqual(deletedDomain, domain)
+			if settings.bool(forKey: "faceIDLockApp") { lockedDeletes += 1 }
+		}
+		index.enumerationFailureForTesting = { queriedDomain in
+			XCTAssertEqual(queriedDomain, ScanSpotlightDelegate.sharedDomainIdentifier)
+			guard settings.bool(forKey: "faceIDLockApp") else { return nil }
+			lockedQueries += 1
+			if lockedQueries == 1 {
+				XCTAssertGreaterThan(lockedDeletes, 0)
+				return NSError(domain: "ScanSpotlightRepairTests", code: 103)
+			}
+			if lockedQueries == 3 {
+				XCTAssertGreaterThanOrEqual(lockedDeletes, 2)
+				verified.fulfill()
+			}
+			return nil
+		}
+		index.start()
+		await fulfillment(of: [published], timeout: 5)
+		settings.set(true, forKey: "faceIDLockApp")
+		NotificationCenter.default.post(name: UserDefaults.didChangeNotification, object: settings)
+		XCTAssertFalse(ScanSpotlightDelegate.canIndex(scan, settings: settings))
+		await fulfillment(of: [verified], timeout: 8)
 	}
 
 	@MainActor

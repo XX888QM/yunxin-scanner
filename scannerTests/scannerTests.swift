@@ -79,6 +79,9 @@ final class ScanTaskStorageRecoveryTests: XCTestCase {
 			let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
 			let failed = try await ScanImport.runTask(id: task.id, store: store, context: context, access: access) { _, _, _ in }
 			XCTAssertEqual(failed.packageAssociationSucceeded, false)
+			let queue = OcrQueue(container: database.persistence.container, taskStore: store)
+			XCTAssertNil(try CameraScanViewModel.recognizeImport(failed, in: context, access: access, queue: queue))
+			XCTAssertEqual(try store.loadPending().map(\.id), [task.id])
 			let reopened = ScanTaskStore(rootURL: root)
 			let pending = try XCTUnwrap(reopened.loadPending().first)
 			XCTAssertEqual(pending.packageItemID, targetID)
@@ -629,6 +632,161 @@ final class ScanTaskStorageRecoveryTests: XCTestCase {
 		}
 	}
 
+	func testCameraReplacementKeepsEditsMergedWhileCameraWasOpen() async throws {
+		let database = try ScanTestDatabase.makeTemporarySQLite()
+		defer { database.close() }
+		let fixture = ScanTestFixture(context: database.persistence.container.viewContext)
+		let scan = try fixture.makeScan(pageCount: 1)
+		let page = try XCTUnwrap(scan.capturesArray.first)
+		try fixture.setLines([("old", CGRect(x: 0.1, y: 0.1, width: 0.6, height: 0.2))], on: page)
+		let original = page.imageData
+		let image = try XCTUnwrap(page.image)
+		let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
+		let grant = try await access.authorize(scans: [scan], reason: "camera")
+		var camera = ScanCameraPresentation()
+		let controller = NSObject()
+		let token = try XCTUnwrap(camera.begin(.replace(page, grant)))
+		XCTAssertTrue(camera.makeReadyToPresent(token))
+		XCTAssertTrue(camera.setDisplayed(ObjectIdentifier(controller), token: token))
+		let item = try XCTUnwrap(page.currentOCRItems.first)
+		try ScanPageEdits(access: access).correct(item, text: "corrected", suppressed: true, grant: grant)
+		let request = try XCTUnwrap(camera.claimDelegate(ObjectIdentifier(controller), acceptingScan: true, pageCount: 1))
+		let baseline = try XCTUnwrap(request.replacement)
+		XCTAssertLessThan(baseline.contentRevision, page.contentRevision)
+		XCTAssertThrowsError(try ScanImport.replace(page, with: image, grant: grant, access: access, expectedPage: baseline))
+		XCTAssertEqual(page.imageData, original)
+		XCTAssertEqual(page.currentOCRItems.first?.correctedText, "corrected")
+		XCTAssertEqual(page.currentOCRItems.first?.isSuppressed, true)
+	}
+
+	func testReplacementChecksUnmergedParentLockAndPageIdentityInStore() async throws {
+		let database = try ScanTestDatabase.makeTemporarySQLite()
+		defer { database.close() }
+		let context = database.persistence.container.viewContext
+		context.automaticallyMergesChangesFromParent = false
+		let scan = try ScanTestFixture(context: context).makeScan(pageCount: 1)
+		let page = try XCTUnwrap(scan.capturesArray.first)
+		let baseline = try XCTUnwrap(ScanReplacementBaseline(page))
+		let image = try XCTUnwrap(page.image)
+		let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
+		let grant = try await access.authorize(scans: [scan], reason: "camera")
+		let sibling = NSManagedObjectContext(concurrencyType: .mainQueueConcurrencyType)
+		sibling.persistentStoreCoordinator = context.persistentStoreCoordinator
+		let saved = try XCTUnwrap(try sibling.existingObject(with: page.objectID) as? ScanCapture)
+		let parent = try XCTUnwrap(saved.parent)
+		parent.locked = true
+		try sibling.save()
+		XCTAssertFalse(scan.locked)
+		XCTAssertThrowsError(try ScanImport.replace(page, with: image, grant: grant, access: access, expectedPage: baseline))
+		parent.locked = false
+		saved.id = UUID()
+		try sibling.save()
+		XCTAssertThrowsError(try ScanImport.replace(page, with: image, grant: grant, access: access, expectedPage: baseline))
+		saved.id = baseline.pageID
+		saved.parent = try ScanTestFixture(context: sibling).makeScan(pageCount: 1)
+		try sibling.save()
+		XCTAssertThrowsError(try ScanImport.replace(page, with: image, grant: grant, access: access, expectedPage: baseline))
+		XCTAssertEqual(saved.imageRevision, baseline.imageRevision)
+	}
+
+	func testMultipleRescansRequireOneChoiceAndIgnoreLateCallbacks() async throws {
+		let database = try ScanTestDatabase.makeTemporarySQLite()
+		defer { database.close() }
+		let scan = try ScanTestFixture(context: database.persistence.container.viewContext).makeScan(pageCount: 1, locked: true)
+		let page = try XCTUnwrap(scan.capturesArray.first)
+		let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
+		let grant = try await access.authorize(scans: [scan], reason: "camera")
+		var camera = ScanCameraPresentation()
+		let controller = NSObject()
+		for cancel in [true, false] {
+			let token = try XCTUnwrap(camera.begin(.replace(page, grant)))
+			XCTAssertTrue(camera.makeReadyToPresent(token))
+			XCTAssertTrue(camera.setDisplayed(ObjectIdentifier(controller), token: token))
+			XCTAssertNotNil(camera.claimDelegate(ObjectIdentifier(controller), acceptingScan: true, pageCount: 3))
+			XCTAssertNil(camera.finishAccepted(token))
+			XCTAssertNil(camera.claimDelegate(ObjectIdentifier(controller), acceptingScan: true))
+			XCTAssertNil(camera.acceptReplacementChoice(UUID()))
+			if cancel {
+				XCTAssertTrue(camera.closesOnLeave(appLock: false))
+				XCTAssertNotNil(camera.cancelPending())
+			} else {
+				XCTAssertEqual(camera.acceptReplacementChoice(token)?.replacement, ScanReplacementBaseline(page))
+				XCTAssertNotNil(camera.finishAccepted(token))
+			}
+			XCTAssertNil(camera.acceptReplacementChoice(token))
+		}
+	}
+
+	func testMultipleRecapturesNeedConfirmationBeforeFillingOneSlot() throws {
+		var camera = ScanCameraPresentation()
+		let controller = NSObject()
+		let token = try XCTUnwrap(camera.begin(.resumeImport(taskID: UUID(), selectionIndex: 0)))
+		XCTAssertTrue(camera.makeReadyToPresent(token))
+		XCTAssertTrue(camera.setDisplayed(ObjectIdentifier(controller), token: token))
+		XCTAssertNotNil(camera.claimDelegate(ObjectIdentifier(controller), acceptingScan: true, pageCount: 2))
+		XCTAssertNil(camera.finishAccepted(token))
+		XCTAssertNotNil(camera.acceptReplacementChoice(token))
+		XCTAssertNotNil(camera.finishAccepted(token))
+	}
+
+	func testRecoveredCameraPagesUseImportGrantForLockedScanOCR() async throws {
+		let database = try ScanTestDatabase.makeTemporarySQLite()
+		defer { database.close() }
+		let context = database.persistence.container.viewContext
+		let fixture = ScanTestFixture(context: context)
+		let scan = try fixture.makeScan(pageCount: 1, locked: true)
+		let first = try XCTUnwrap(scan.capturesArray.first)
+		let box = CGRect(x: 0.1, y: 0.1, width: 0.6, height: 0.2)
+		try fixture.setLines([("original", box)], on: first)
+		let store = ScanTaskStore(rootURL: try temporaryRoot())
+		let queue = OcrQueue(container: database.persistence.container, taskStore: store)
+		let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true }, ocrQueue: queue)
+		let task = try store.createImport(existingDestinationID: XCTUnwrap(scan.id), requestedSourceCount: 1)
+		try store.update(task.id) { $0.acquisitionKind = "camera" }
+		_ = try store.finishAcquisition(task.id)
+		_ = try store.stageRecoveredImage(XCTUnwrap(first.image), for: task.id, selectionIndex: 0)
+		let result = try await ScanImport.runTask(id: task.id, store: store, context: context, access: access) { _, _, _ in }
+		XCTAssertTrue(result.requiresExistingDestination)
+		XCTAssertNoThrow(try access.validate(XCTUnwrap(result.grant), scans: [scan]))
+		let done = expectation(description: "locked camera import recognized")
+		queue.recognizeForTesting = { _ in [ScanOCRValue(order: 0, text: "new", box: box)] }
+		queue.runDidFinishForTesting = { done.fulfill() }
+		let opened = try CameraScanViewModel.recognizeImport(result, in: context, access: access, queue: queue)
+		XCTAssertEqual(opened?.objectID, scan.objectID)
+		await fulfillment(of: [done], timeout: 8)
+		XCTAssertEqual(scan.capturesArray.compactMap { $0.currentOCRItems.first?.transcript }, ["original", "new"])
+		XCTAssertTrue(try store.loadPending().isEmpty)
+	}
+
+	func testMixedPDFImportKeepsRoundedLongEdgeAndRotatedPages() async throws {
+		let database = try ScanTestDatabase.makeTemporarySQLite()
+		defer { database.close() }
+		let context = database.persistence.container.viewContext
+		let store = ScanTaskStore(rootURL: try temporaryRoot())
+		let task = try store.createImport(requestedSourceCount: 1)
+		let data = UIGraphicsPDFRenderer(bounds: CGRect(x: 0, y: 0, width: 600, height: 1100)).pdfData { renderer in
+			for height in [1100, 1101, 1102] {
+				let bounds = CGRect(x: 0, y: 0, width: 600, height: height)
+				renderer.beginPage(withBounds: bounds, pageInfo: [:])
+				UIColor.white.setFill()
+				renderer.fill(bounds)
+			}
+		}
+		let document = try XCTUnwrap(PDFDocument(data: data))
+		let middle = try XCTUnwrap(document.page(at: 1))
+		XCTAssertEqual(middle.bounds(for: .mediaBox).height, 1101)
+		XCTAssertEqual(ScanImport.image(from: middle)?.cgImage?.height, 2400)
+		middle.rotation = 90
+		XCTAssertEqual(ScanImport.image(from: middle)?.cgImage?.width, 2400)
+		try store.stageData(XCTUnwrap(document.dataRepresentation()), for: task.id, selectionIndex: 0, fileExtension: "pdf", pageCount: nil)
+		let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
+		let result = try await ScanImport.runTask(id: task.id, store: store, context: context, access: access) { _, _, _ in }
+		XCTAssertEqual(result.importedPages, 3)
+		XCTAssertEqual(result.droppedPages, 0)
+		let scan = try ScanPageIdentityValidation.uniqueScan(with: XCTUnwrap(result.scanID), in: context)
+		XCTAssertEqual(scan.capturesArray.compactMap(\.image).map { $0.size.width > $0.size.height }, [false, true, false])
+	}
+
 	func testCameraStagingBoundsLongestEdgeAndPreservesOrientation() throws {
 		let root = try temporaryRoot()
 		let format = UIGraphicsImageRendererFormat(); format.scale = 1
@@ -1081,7 +1239,8 @@ final class scannerTests: XCTestCase {
 			("合同编号 A-2026-0815", CGRect(x: 0.1, y: 0.8, width: 0.4, height: 0.03)),
 		])
 		scan.locked = true
-		XCTAssertTrue(scan.containsText("测试扫描件"), "标题仍应能搜到")
+		XCTAssertFalse(scan.containsText("测试扫描件"))
+		XCTAssertNil(scan.searchHit(for: "测试扫描件"))
 		XCTAssertFalse(scan.containsText("A-2026"), "锁定后不该能靠识别文字搜到")
 		XCTAssertNil(scan.searchHit(for: "合同编号"), "锁定后不该露出识别摘要")
 	}
@@ -1290,10 +1449,10 @@ final class scannerTests: XCTestCase {
 			UIColor.white.setFill()
 			ctx.fill(CGRect(x: 0, y: 0, width: 900, height: 600))
 		}
-		let stamped = ScanImageFX.apply(
+		let stamped = try XCTUnwrap(ScanImageFX.apply(
 			blank, filter: .color, maxWidth: 900, quality: 0.9,
 			watermark: "仅用于办理业务", redactDigits: false, boxes: []
-		)
+		))
 		// 四个角落都应该被水印覆盖到
 		let size = stamped.size
 		let corners = [

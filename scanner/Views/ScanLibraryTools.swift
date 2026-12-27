@@ -1,10 +1,25 @@
 import SwiftUI
 import CoreData
 
+struct ScanLibraryTextDraft<Value: Equatable> {
+	private let original: Value
+	let text: String
+
+	init?(_ text: String, saved: Value, displayed: String, previous: Self?) {
+		guard text != displayed else { return nil }
+		original = previous?.original ?? saved
+		self.text = text
+	}
+
+	func validated(against saved: Value) -> String? {
+		original == saved ? text : nil
+	}
+}
+
 struct ScanLibraryToolsView: View {
 	@Environment(\.managedObjectContext) private var context
-	@FetchRequest(sortDescriptors: [NSSortDescriptor(key: "pinned", ascending: false), NSSortDescriptor(key: "createdAt", ascending: true), NSSortDescriptor(key: "id", ascending: true)]) private var folders: FetchedResults<ScanFolder>
-	@FetchRequest(sortDescriptors: [NSSortDescriptor(key: "title", ascending: true)], predicate: NSPredicate(format: "deletedAt == nil")) private var scans: FetchedResults<Scan>
+	@FetchRequest(librarySort: [NSSortDescriptor(key: "pinned", ascending: false), NSSortDescriptor(key: "createdAt", ascending: true), NSSortDescriptor(key: "id", ascending: true)]) private var folders: FetchedResults<ScanFolder>
+	@FetchRequest(librarySort: [NSSortDescriptor(key: "title", ascending: true)], predicate: NSPredicate(format: "deletedAt == nil")) private var scans: FetchedResults<Scan>
 	@Environment(\.dismiss) private var dismiss
 	@ObservedObject private var accessSession = ScanAccessSession.shared
 	@Binding var selectedFolderID: UUID?
@@ -13,7 +28,7 @@ struct ScanLibraryToolsView: View {
 	@Binding var endDate: Date?
 	@Binding var accessGrants: [UUID: ScanAccessGrant]
 	@State private var folderName = ""
-	@State private var folderNameDrafts: [NSManagedObjectID: String] = [:]
+	@State private var folderNameDrafts: [NSManagedObjectID: ScanLibraryTextDraft<String>] = [:]
 	@State private var alertMessage: String?
 
 	private var allTags: [String] {
@@ -46,8 +61,12 @@ struct ScanLibraryToolsView: View {
 							TextField(L10n.t("资料夹名称", "Folder name"), text: folderNameBinding(folder))
 								.accessibilityIdentifier("library.folder.name.\(folder.id?.uuidString.lowercased() ?? "missing")")
 							Button(L10n.t("保存名称", "Save name")) {
-								let draft = folderNameDrafts[folder.objectID] ?? folder.name ?? ""
-								guard ScanLibraryTools.renameFolder(folder, to: draft, in: context) else {
+								guard let draft = folderNameDrafts[folder.objectID] else { return }
+								guard let name = draft.validated(against: folder.name ?? "") else {
+									alertMessage = L10n.t("资料夹名称已在别处更新，未覆盖新名称。请保留需要的输入，重新打开后核对。", "The folder name changed elsewhere. Save a copy of your draft and reopen this screen to review the new name.")
+									return
+								}
+								guard ScanLibraryTools.renameFolder(folder, to: name, in: context) else {
 									alertMessage = L10n.t("名称不能为空，或保存失败；输入内容仍保留。", "The name cannot be empty or the save failed. Your draft is still here.")
 									return
 								}
@@ -72,8 +91,9 @@ struct ScanLibraryToolsView: View {
 							Button(role: .destructive) {
 								Task {
 									do {
+										let id = folder.id
 										try await ScanLibraryTools.deleteFolder(folder, access: accessSession, in: context)
-										if selectedFolderID == folder.id { selectedFolderID = nil }
+										if selectedFolderID == id { selectedFolderID = nil }
 									} catch ScanFolderDeletionError.trashedMember {
 										alertMessage = L10n.t("资料夹仍关联回收站中的扫描件。请先恢复并移出该资料夹；未删除任何内容。", "The folder still contains a scan in Recently Deleted. Restore and remove it from this folder first. Nothing was deleted.")
 									} catch {
@@ -126,8 +146,11 @@ struct ScanLibraryToolsView: View {
 
 	private func folderNameBinding(_ folder: ScanFolder) -> Binding<String> {
 		Binding(
-			get: { folderNameDrafts[folder.objectID] ?? folder.name ?? "" },
-			set: { folderNameDrafts[folder.objectID] = $0 }
+			get: { folderNameDrafts[folder.objectID]?.text ?? folder.name ?? "" },
+			set: { text in
+				let name = folder.name ?? ""
+				folderNameDrafts[folder.objectID] = ScanLibraryTextDraft(text, saved: name, displayed: name, previous: folderNameDrafts[folder.objectID])
+			}
 		)
 	}
 
@@ -138,21 +161,19 @@ struct ScanLibraryToolsView: View {
 
 	@ViewBuilder
 	private func organizationRow(_ scan: Scan) -> some View {
+		let canRead = hasMetadataAccess(for: scan)
+		let title = canRead ? scan.title ?? "" : ""
 		HStack(alignment: .top) {
 			VStack(alignment: .leading, spacing: 6) {
-				Text(scan.title?.isEmpty == false ? scan.title! : L10n.t("未命名", "Untitled"))
+				Text(title.isEmpty ? scan.libraryTitle : title)
 					.font(.system(size: 15, weight: .medium))
-				if hasMetadataAccess(for: scan) {
-					if scan.locked {
-						ScanTagEditor(initialValue: scan.tags.joined(separator: ", ")) { saveTags($0, for: scan) }
-							.id(accessSession.generation)
-					} else {
-						ScanTagEditor(initialValue: scan.tags.joined(separator: ", ")) { saveTags($0, for: scan) }
-					}
+				if canRead {
+					ScanTagEditor(tags: scan.tags) { saveTags($0, for: scan) }
+						.id(scan.locked ? accessSession.generation : nil)
 				}
 			}
 			Spacer(minLength: 4)
-			if hasMetadataAccess(for: scan) {
+			if canRead {
 				Menu {
 					Button(L10n.t("移出资料夹", "Remove from folder")) { updateFolder(nil, for: scan) }
 						.accessibilityIdentifier("library.folder.remove.\(scan.id?.uuidString.lowercased() ?? "missing")")
@@ -184,7 +205,15 @@ struct ScanLibraryToolsView: View {
 		}
 	}
 
-	private func saveTags(_ value: String, for scan: Scan) -> Bool {
+	private func saveTags(_ draft: ScanLibraryTextDraft<[String]>, for scan: Scan) -> Bool {
+		guard hasMetadataAccess(for: scan) else {
+			alertMessage = L10n.t("访问权限已失效，请重新验证。", "Access expired. Authenticate again.")
+			return false
+		}
+		guard let value = draft.validated(against: scan.tags) else {
+			alertMessage = L10n.t("标签已在别处更新，未覆盖新标签。请保留需要的输入，重新打开后核对。", "The tags changed elsewhere. Save a copy of your draft and reopen this screen to review the new tags.")
+			return false
+		}
 		let tags = ScanLibraryTools.splitTags(value)
 		let saved = ScanLibraryTools.setTags(tags, for: scan, access: accessSession, grant: scan.id.flatMap { accessGrants[$0] }, in: context)
 		if !saved { alertMessage = L10n.t("标签未保存，输入内容已保留。", "Tags were not saved. Your input is still here.") }
@@ -192,9 +221,15 @@ struct ScanLibraryToolsView: View {
 	}
 
 	private func updateFolder(_ folder: ScanFolder?, for scan: Scan) {
+		guard hasMetadataAccess(for: scan) else { return }
+		let original = scan.folder?.objectID
 		Task {
 			do {
 				let grant = try await accessSession.authorize(scans: [scan], reason: L10n.t("更改资料夹归档", "Change folder assignment"))
+				guard scan.folder?.objectID == original else {
+					alertMessage = L10n.t("归档已在别处更新，请核对后重新选择资料夹。", "The folder assignment changed elsewhere. Review it and choose a folder again.")
+					return
+				}
 				if let id = scan.id { accessGrants[id] = grant }
 				guard try ScanLibraryTools.setFolder(folder, for: scan, access: accessSession, grant: grant, in: context) else {
 					alertMessage = L10n.t("资料夹更改未保存。", "Folder change was not saved.")
@@ -208,29 +243,23 @@ struct ScanLibraryToolsView: View {
 }
 
 private struct ScanTagEditor: View {
-	let initialValue: String
-	let onSave: (String) -> Bool
-	@State private var value: String
-
-	init(initialValue: String, onSave: @escaping (String) -> Bool) {
-		self.initialValue = initialValue
-		self.onSave = onSave
-		_value = State(initialValue: initialValue)
-	}
+	let tags: [String]
+	let onSave: (ScanLibraryTextDraft<[String]>) -> Bool
+	@State private var draft: ScanLibraryTextDraft<[String]>?
 
 	var body: some View {
+		let saved = tags.joined(separator: ", ")
+		let value = Binding(get: { draft?.text ?? saved }, set: {
+			draft = ScanLibraryTextDraft($0, saved: tags, displayed: saved, previous: draft)
+		})
 		HStack {
-			TextField(L10n.t("逗号分隔标签", "Comma-separated tags"), text: $value)
+			TextField(L10n.t("逗号分隔标签", "Comma-separated tags"), text: value)
 				.textInputAutocapitalization(.never)
 				.accessibilityIdentifier("library.tags.editor")
-			Button(L10n.t("保存标签", "Save tags")) { _ = onSave(value) }
-				.accessibilityIdentifier("library.tags.save")
+			Button(L10n.t("保存标签", "Save tags")) {
+				if let draft, onSave(draft) { self.draft = nil }
+			}
+			.accessibilityIdentifier("library.tags.save")
 		}
-	}
-}
-
-extension ScanLibraryTools {
-	static func splitTags(_ value: String) -> [String] {
-		value.components(separatedBy: CharacterSet(charactersIn: ",，、;；"))
 	}
 }

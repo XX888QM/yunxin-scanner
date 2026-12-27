@@ -9,12 +9,16 @@ import CoreData
 import UIKit
 
 struct ContentView: View {
-	@Environment(\.managedObjectContext) private var viewContext
+	let storeFailed: Bool
 	@StateObject var loading = AppState.shared
 	@ObservedObject private var settings = SettingsStore.shared
 	@ObservedObject private var navigationManager = NavigationManager.shared
 	@ObservedObject private var cameraScanner = CameraScanViewModel.shared
 	@StateObject private var editorPresentation = ScanEditorPresentation()
+
+	init(storeFailed: Bool) {
+		self.storeFailed = storeFailed
+	}
 
 	enum Root: Equatable {
 		case storeError, consent, locked, library
@@ -28,7 +32,7 @@ struct ContentView: View {
 	}
 
 	private var currentRoot: Root {
-		Self.root(storeFailed: PersistenceController.shared.loadError != nil, privacyAccepted: settings.privacyAccepted,
+		Self.root(storeFailed: storeFailed, privacyAccepted: settings.privacyAccepted,
 			appLock: settings.faceIDLockApp, libraryUnlocked: loading.libraryUnlocked)
 	}
 
@@ -116,6 +120,7 @@ struct ContentView: View {
 				case .Home, .About:
 					if let scan = loading.openScan {
 						ScanDetailView(scan: scan)
+							.id(scan.objectID)
 					} else {
 						HomeView()
 							.transition(.opacity)
@@ -131,6 +136,14 @@ struct ContentView: View {
 		}
 		.navigationViewStyle(.stack)
 		.accentColor(ScanTheme.ink)
+		.alert(L10n.t("保存已停止", "Saving stopped"), isPresented: Binding(
+			get: { editorPresentation.isForegroundActive && loading.interruptedSaveMessage != nil },
+			set: { if !$0 { loading.interruptedSaveMessage = nil } }
+		)) {
+			Button(L10n.t("知道了", "OK"), role: .cancel) {}
+		} message: {
+			Text(loading.interruptedSaveMessage ?? "")
+		}
 		.overlay {
 			if let progress = cameraScanner.taskProgress {
 				VStack(spacing: 12) {
@@ -448,6 +461,13 @@ struct PrivacyConsentView: View {
 	@ObservedObject private var settings = SettingsStore.shared
 	@State private var showDeclined = false
 	@State private var reading: LegalDocumentView.Kind?
+
+	#if DEBUG && targetEnvironment(simulator) && !WIDGET
+	private var isolationDiagnostics: String {
+		guard case .test = ScannerUITestLaunch.configuration else { return "" }
+		return PersistenceController.shared.uiTestIsolationDiagnostics ?? ""
+	}
+	#endif
 	
 	var body: some View {
 		NavigationView {
@@ -505,7 +525,7 @@ struct PrivacyConsentView: View {
 					.buttonStyle(SettingsPressStyle())
 					.accessibilityIdentifier("library.consent.agree")
 					#if DEBUG && targetEnvironment(simulator) && !WIDGET
-					.accessibilityValue(PersistenceController.shared.uiTestIsolationDiagnostics ?? "")
+					.accessibilityValue(isolationDiagnostics)
 					#endif
 					
 					Button(L10n.t("暂不同意", "Not Now")) { showDeclined = true }

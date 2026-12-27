@@ -1,6 +1,29 @@
 import CoreData
 import Foundation
 
+extension Scan {
+	func invalidateReceiptConfirmation() {
+		guard receiptConfirmedAt != nil else { return }
+		receiptConfirmedAt = nil
+		reimbursementRaw = "pending"
+	}
+
+	func setReceiptDate(_ date: Date?, calendar: Calendar = .current) {
+		if let date, let milliseconds = Int64(exactly: (date.timeIntervalSince1970 * 1000).rounded()) {
+			let day = ScanReceipts.dateString(date, calendar: calendar)
+			if day == ScanReceipts.matchedDay(receiptDay, date: receiptDate), receiptDisplayDate(calendar: calendar) == date { return }
+			receiptDay = "\(day)@\(milliseconds)"
+		} else {
+			receiptDay = nil
+		}
+		receiptDate = date
+	}
+
+	func receiptDisplayDate(calendar: Calendar = .current) -> Date? {
+		ScanReceipts.displayDate(receiptDate, day: ScanReceipts.matchedDay(receiptDay, date: receiptDate), calendar: calendar)
+	}
+}
+
 struct ScanReceiptDraft {
 	var merchant: String
 	var date: Date?
@@ -8,6 +31,7 @@ struct ScanReceiptDraft {
 	var currency: String
 	var reimbursed: Bool
 	var openedState: ScanReceiptConfirmationBaseline? = nil
+	var calendar: Calendar = .current
 }
 
 struct ScanReceiptConfirmationBaseline: Equatable {
@@ -29,6 +53,8 @@ struct ScanReceiptConfirmationBaseline: Equatable {
 	let merchant: String?
 	let amountText: String?
 	let date: Date?
+	let storedDay: String?
+	var day: String? { ScanReceipts.matchedDay(storedDay, date: date) }
 	let currency: String?
 	let confirmedAt: Date?
 	let reimbursement: String?
@@ -54,6 +80,7 @@ struct ScanReceiptBusinessSnapshot: Equatable {
 		let merchant: String?
 		let amountText: String?
 		let date: Date?
+		let day: String?
 		let currency: String?
 		let confirmedAt: Date?
 		let reimbursement: String?
@@ -74,7 +101,7 @@ final class ScanReceipts {
 
 	func confirmationBaseline(for scan: Scan, includeOriginalPages: Bool = false) throws -> ScanReceiptConfirmationBaseline {
 		guard let id = scan.id, scan.scanCategory == .receipt, !scan.isDeleted, scan.deletedAt == nil else { throw ScanExportError.unavailablePage }
-		return ScanReceiptConfirmationBaseline(id: id, locked: scan.locked, wasConfirmed: scan.receiptConfirmedAt != nil, merchant: scan.merchant, amountText: scan.amountText, date: scan.receiptDate, currency: scan.receiptCurrency, confirmedAt: scan.receiptConfirmedAt, reimbursement: scan.reimbursementRaw, originalPages: includeOriginalPages ? scan.capturesArray.map(ScanReceiptConfirmationBaseline.OriginalPage.init) : nil)
+		return ScanReceiptConfirmationBaseline(id: id, locked: scan.locked, wasConfirmed: scan.receiptConfirmedAt != nil, merchant: scan.merchant, amountText: scan.amountText, date: scan.receiptDate, storedDay: scan.receiptDay, currency: scan.receiptCurrency, confirmedAt: scan.receiptConfirmedAt, reimbursement: scan.reimbursementRaw, originalPages: includeOriginalPages ? scan.capturesArray.map(ScanReceiptConfirmationBaseline.OriginalPage.init) : nil)
 	}
 
 	func confirm(_ draft: ScanReceiptDraft, for scan: Scan, grant: ScanAccessGrant) throws {
@@ -98,14 +125,14 @@ final class ScanReceipts {
 				local.scanCategory == .receipt, baseline.matchesOriginalPages(of: local) else { throw ScanExportError.stale }
 			if baseline.wasConfirmed {
 				guard local.receiptConfirmedAt == baseline.confirmedAt, local.merchant == baseline.merchant,
-					local.amountText == baseline.amountText, local.receiptDate == baseline.date,
+					local.amountText == baseline.amountText, local.receiptDate == baseline.date, local.receiptDay == baseline.storedDay,
 					local.receiptCurrency == baseline.currency, local.reimbursementRaw == baseline.reimbursement else { throw ScanExportError.stale }
 			} else {
 				guard local.receiptConfirmedAt == nil else { throw ScanExportError.stale }
 			}
 			local.merchant = merchant.isEmpty ? nil : merchant
 			local.amountText = amountText
-			local.receiptDate = draft.date
+			local.setReceiptDate(draft.date, calendar: draft.calendar)
 			local.receiptCurrency = currency.isEmpty ? nil : currency
 			local.reimbursementRaw = reimbursement
 			local.receiptConfirmedAt = Date()
@@ -145,7 +172,8 @@ final class ScanReceipts {
 
 	func unknownDateItems(scans: [Scan], month: Date, calendar: Calendar, grant: ScanAccessGrant) throws -> [Scan] {
 		try validate(scans, grant: grant)
-		return Self.sorted(scans.filter { $0.scanCategory == .receipt && $0.receiptDate == nil })
+		return scans.filter { $0.scanCategory == .receipt && $0.receiptDate == nil }
+			.sorted { ($0.id?.uuidString ?? "") < ($1.id?.uuidString ?? "") }
 	}
 
 	func csv(scans: [Scan], month: Date, calendar: Calendar, grant: ScanAccessGrant) throws -> Data {
@@ -162,7 +190,7 @@ final class ScanReceipts {
 			let pdfName = scan.capturesArray.contains(where: { $0.deletedAt == nil }) ? Self.pdfMemberName(index + 1) : ""
 			lines.append([
 				Self.csvCell(scan.merchant ?? ""),
-				scan.receiptDate.map { Self.dateString($0, calendar: calendar) } ?? "",
+				scan.receiptDisplayDate(calendar: calendar).map { Self.dateString($0, calendar: calendar) } ?? "",
 				Self.decimal(from: scan.amountText).map { NSDecimalNumber(decimal: $0).stringValue } ?? "",
 				Self.csvCell(Self.trimmed(scan.receiptCurrency)?.uppercased() ?? ""),
 				(scan.reimbursementRaw == "reimbursed") ? L10n.t("已报销", "Reimbursed") : L10n.t("待报销", "Pending reimbursement"),
@@ -234,17 +262,16 @@ final class ScanReceipts {
 		try validate(scans, grant: grant)
 		let ids = scans.compactMap(\.id)
 		guard ids.count == scans.count, Set(ids).count == ids.count else { throw ScanExportError.invalidRequest }
-		let receipts = try zip(ids, scans).map { pair -> ScanReceiptBusinessSnapshot.Receipt in
-			let (id, scan) = pair
-			let references: [ScanPageReference]
-			do { references = try ScanPageIdentityValidation.activeReferences(for: scan) }
-			catch { throw ScanExportError.stale }
-			let pages = zip(scan.capturesArray, references).map { pair in
-				ScanReceiptBusinessSnapshot.Page(id: pair.1.pageID, order: pair.0.order, revision: Int64(pair.0.contentRevision))
-			}
-			return ScanReceiptBusinessSnapshot.Receipt(id: id, merchant: scan.merchant, amountText: scan.amountText, date: scan.receiptDate, currency: scan.receiptCurrency, confirmedAt: scan.receiptConfirmedAt, reimbursement: scan.reimbursementRaw, title: scan.title, categoryRaw: scan.categoryRaw, watermark: scan.watermarkText, pages: pages)
-		}
+		let receipts = try scans.map(Self.receiptSnapshot)
 		return ScanReceiptBusinessSnapshot(orderedIDs: ids, receipts: receipts)
+	}
+
+	private static func receiptSnapshot(_ scan: Scan) throws -> ScanReceiptBusinessSnapshot.Receipt {
+		guard let id = scan.id, let references = try? ScanPageIdentityValidation.activeReferences(for: scan) else { throw ScanExportError.stale }
+		let pages = zip(scan.capturesArray, references).map { pair in
+			ScanReceiptBusinessSnapshot.Page(id: pair.1.pageID, order: pair.0.order, revision: Int64(pair.0.contentRevision))
+		}
+		return ScanReceiptBusinessSnapshot.Receipt(id: id, merchant: scan.merchant, amountText: scan.amountText, date: scan.receiptDate, day: scan.receiptDay, currency: scan.receiptCurrency, confirmedAt: scan.receiptConfirmedAt, reimbursement: scan.reimbursementRaw, title: scan.title, categoryRaw: scan.categoryRaw, watermark: scan.watermarkText, pages: pages)
 	}
 
 	static func validator(for snapshot: ScanReceiptBusinessSnapshot, in context: NSManagedObjectContext) -> @MainActor () throws -> Void {
@@ -253,20 +280,15 @@ final class ScanReceipts {
 
 	static func validate(_ snapshot: ScanReceiptBusinessSnapshot, in context: NSManagedObjectContext) throws {
 		guard snapshot.orderedIDs == snapshot.receipts.map(\.id), Set(snapshot.orderedIDs).count == snapshot.orderedIDs.count else { throw ScanExportError.stale }
-		let current = try snapshot.orderedIDs.map { id -> ScanReceiptBusinessSnapshot.Receipt in
-			let scan: Scan
-			do { scan = try ScanPageIdentityValidation.uniqueScan(with: id, in: context) }
-			catch { throw ScanExportError.stale }
-			guard scan.deletedAt == nil else { throw ScanExportError.stale }
-			let references: [ScanPageReference]
-			do { references = try ScanPageIdentityValidation.activeReferences(for: scan) }
-			catch { throw ScanExportError.stale }
-			let pages = zip(scan.capturesArray, references).map { pair in
-				ScanReceiptBusinessSnapshot.Page(id: pair.1.pageID, order: pair.0.order, revision: Int64(pair.0.contentRevision))
-			}
-			return ScanReceiptBusinessSnapshot.Receipt(id: id, merchant: scan.merchant, amountText: scan.amountText, date: scan.receiptDate, currency: scan.receiptCurrency, confirmedAt: scan.receiptConfirmedAt, reimbursement: scan.reimbursementRaw, title: scan.title, categoryRaw: scan.categoryRaw, watermark: scan.watermarkText, pages: pages)
+		try validateMetadata(snapshot, in: context)
+		try validateMetadata(snapshot, in: ScanExportService.verificationContext(for: context))
+	}
+
+	private static func validateMetadata(_ snapshot: ScanReceiptBusinessSnapshot, in context: NSManagedObjectContext) throws {
+		for expected in snapshot.receipts {
+			guard let scan = try? ScanPageIdentityValidation.uniqueScan(with: expected.id, in: context),
+				scan.deletedAt == nil, try receiptSnapshot(scan) == expected else { throw ScanExportError.stale }
 		}
-		guard current == snapshot.receipts else { throw ScanExportError.stale }
 	}
 
 	private func validate(_ scans: [Scan], grant: ScanAccessGrant) throws {
@@ -298,24 +320,15 @@ final class ScanReceipts {
 	}
 
 	static func monthItems(scans: [Scan], month: Date, calendar: Calendar) -> [Scan] {
-		return sorted(scans.filter { scan in
-			guard scan.scanCategory == .receipt, let date = scan.receiptDate else { return false }
-			return isInMonth(date, month: month, calendar: calendar)
-		})
-	}
-
-	static func isInMonth(_ date: Date, month: Date, calendar: Calendar) -> Bool {
-		guard let interval = calendar.dateInterval(of: .month, for: month) else { return false }
-		return date >= interval.start && date < interval.end
-	}
-
-	static func sorted(_ scans: [Scan]) -> [Scan] {
-		scans.sorted {
-			let lhsDate = $0.receiptDate ?? .distantPast
-			let rhsDate = $1.receiptDate ?? .distantPast
-			if lhsDate != rhsDate { return lhsDate < rhsDate }
-			return ($0.id?.uuidString ?? "") < ($1.id?.uuidString ?? "")
-		}
+		guard let interval = calendar.dateInterval(of: .month, for: month) else { return [] }
+		return scans.compactMap { scan -> (scan: Scan, date: Date)? in
+			guard scan.scanCategory == .receipt, let date = scan.receiptDisplayDate(calendar: calendar),
+				date >= interval.start, date < interval.end else { return nil }
+			return (scan, date)
+		}.sorted {
+			if $0.date != $1.date { return $0.date < $1.date }
+			return ($0.scan.id?.uuidString ?? "") < ($1.scan.id?.uuidString ?? "")
+		}.map(\.scan)
 	}
 
 	private static func pageOrder(_ lhs: ScanCapture, _ rhs: ScanCapture) -> Bool {
@@ -375,9 +388,28 @@ final class ScanReceipts {
 		return "'" + value
 	}
 
-	static func dateString(_ date: Date, calendar: Calendar) -> String {
-		let components = calendar.dateComponents([.year, .month, .day], from: date)
-		return String(format: "%04d-%02d-%02d", components.year ?? 0, components.month ?? 0, components.day ?? 0)
+	nonisolated static func dateString(_ date: Date, calendar: Calendar) -> String {
+		Date.ISO8601FormatStyle(timeZone: calendar.timeZone).year().month().day().format(date)
+	}
+
+	nonisolated static func matchedDay(_ value: String?, date: Date?) -> String? {
+		guard let value, let date, let separator = value.firstIndex(of: "@"),
+			let milliseconds = Int64(value[value.index(after: separator)...]),
+			abs(date.timeIntervalSince1970 * 1000 - Double(milliseconds)) <= 1 else { return nil }
+		return String(value[..<separator])
+	}
+
+	nonisolated static func displayDate(_ date: Date?, day: String?, calendar: Calendar) -> Date? {
+		guard let date, let day, dateString(date, calendar: calendar) != day else { return date }
+		let utc = Date.ISO8601FormatStyle().year().month().day()
+		guard let start = try? utc.parse(day), utc.format(start) == day,
+			date >= start.addingTimeInterval(-14 * 3600),
+			date < start.addingTimeInterval((24 + 12) * 3600) else { return date }
+		var gregorian = Calendar(identifier: .gregorian)
+		gregorian.timeZone = .gmt
+		let components = gregorian.dateComponents([.year, .month, .day], from: start)
+		gregorian.timeZone = calendar.timeZone
+		return gregorian.date(from: components) ?? date
 	}
 
 	private static func trimmed(_ value: String?) -> String? {

@@ -324,6 +324,7 @@ class AppState: ObservableObject {
 	}
 	#endif
 	@Published var userError: ScanUserError?
+	@Published var interruptedSaveMessage: String?
 	@Published var pendingCategory: ScanCategory = .office
 	@Published var libraryUnlocked: Bool = !ScannerSettingsDefaults.store.bool(forKey: "faceIDLockApp")
 

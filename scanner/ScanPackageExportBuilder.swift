@@ -77,19 +77,30 @@ enum ScanPackageExportBuilder {
 		let suffix = incomplete ? ScanPackageDefaults.incompleteSuffix(chinese: SettingsStore.shared.usesChinese) : ""
 		let displayName = "\(package.name ?? L10n.t("材料包", "Package"))\(suffix)"
 		let manifest = appearances.indices.map { String(format: "%03d-", $0 + 1) + ScanExportArchive.asciiLabel(appearances[$0].label, fallback: "document") + ".pdf" }
+		let packageID = package.objectID
+		let validateDelivery: @MainActor () throws -> Void = {
+			try validate()
+			let verification = try ScanExportService.verificationContext(for: context)
+			guard let stored = try? verification.existingObject(with: packageID) as? ScanPackage else { throw ScanPackageError.stale }
+			try ScanPackages.validate(snapshot, package: stored, in: verification)
+		}
 		let final: ScanExportArtifact
 		if format == .pdf {
-			final = try await exportService.prepareCombinedPDF(parts: orderedArtifacts, displayName: displayName, grant: grant, context: context, validateMetadata: validate)
+			final = try await exportService.prepareCombinedPDF(parts: orderedArtifacts, displayName: displayName, grant: grant, context: context, validateMetadata: validateDelivery)
 		} else {
 			let parts = zip(orderedArtifacts, manifest).map { (artifact: $0.0, names: [$0.1]) }
-			final = try await exportService.prepareArchive(parts: parts, displayName: displayName, grant: grant, context: context, validateMetadata: validate)
+			final = try await exportService.prepareArchive(parts: parts, displayName: displayName, grant: grant, context: context, validateMetadata: validateDelivery)
 		}
 		finalArtifact = final
-		try validate()
+		try validateDelivery()
 		let missingText = missingItems.map { $0.title ?? "" }.joined(separator: L10n.t("、", ", "))
-		let summary = incomplete
+		var summary = incomplete
 			? L10n.t("未齐全：缺少 \(missingText)。文件按清单顺序生成。", "Incomplete: missing \(missingText). Files follow checklist order.")
 			: L10n.t("\(package.name ?? "材料包") · \(orderedArtifacts.count) 份材料 · 用途：\(purpose)", "\(package.name ?? "Package") · \(L10n.count(orderedArtifacts.count, "document")) · Purpose: \(purpose)")
+		let oversize = orderedArtifacts.filter { !$0.targetMet }.count
+		if oversize > 0 {
+			summary += L10n.t("\n有 \(oversize) 份材料超过各自的大小目标。", "\nDocuments over their individual size targets: \(oversize).")
+		}
 		let batch = ScanExportBatch(artifacts: [final], constituentPDFs: childArtifacts, manifest: manifest, summary: summary)
 		transferredToBatch = true
 		return batch

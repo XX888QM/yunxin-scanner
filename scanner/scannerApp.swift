@@ -15,11 +15,9 @@ import UIKit
 
 @main
 struct scannerApp: App {
-	let persistenceController = PersistenceController.shared
+	@AppStorage("privacyAccepted", store: ScannerSettingsDefaults.store) private var privacyAccepted = false
 	
 	init() {
-		do { try ScanExportTemporaryStorage.prepare() }
-		catch { NSLog("Scanner export temp cleanup failed: %@", String(describing: error)) }
 		#if DEBUG && targetEnvironment(simulator) && !WIDGET
 		if case .test(let run) = ScannerUITestLaunch.configuration {
 			let defaults = ScannerSettingsDefaults.store
@@ -32,7 +30,7 @@ struct scannerApp: App {
 				defaults.set(false, forKey: "privacyAccepted")
 				if defaults.object(forKey: "appLanguage") == nil { defaults.set(AppLanguage.zhHans.rawValue, forKey: "appLanguage") }
 				do {
-					try ScannerUITestFixtures.seed(run, controller: persistenceController)
+					try ScannerUITestFixtures.seed(run, controller: .shared)
 					defaults.set(run.fixture.rawValue, forKey: seedKey)
 					defaults.removeObject(forKey: "scanner.uiTestSetupError")
 				} catch {
@@ -46,25 +44,34 @@ struct scannerApp: App {
 	
 	var body: some Scene {
 		WindowGroup {
-			ContentView()
-				.environment(\.managedObjectContext, persistenceController.container.viewContext)
-				.onAppear { DispatchQueue.main.async { ScanSyncStatus.shared.start(container: persistenceController.container) } }
-				.onContinueUserActivity(CSSearchableItemActionType, perform: handleSpotlight)
-				.onOpenURL { url in
-					guard url.scheme == AppBrand.urlScheme else { return }
-					if url.host == "scan" {
-						AppState.shared.openScan = nil
-						AppState.shared.pendingCategory = .office
+			if let controller = Self.libraryController(privacyAccepted: privacyAccepted, load: .shared) {
+				ContentView(storeFailed: controller.loadError != nil)
+					.environment(\.managedObjectContext, controller.container.viewContext)
+					.onAppear {
+						do { try ScanExportTemporaryStorage.prepare() }
+						catch { NSLog("Scanner export temp cleanup failed: %@", String(describing: error)) }
+						guard controller.loadError == nil else { return }
+						DispatchQueue.main.async { ScanSyncStatus.shared.start(container: controller.container) }
+					}
+					.onContinueUserActivity(CSSearchableItemActionType) { activity in
+						guard privacyAccepted, controller.loadError == nil,
+							  let scan = Self.spotlightScan(for: activity, in: controller) else { return }
+						AppState.shared.viewState = .Home
+						AppState.shared.openScan = scan
+					}
+					.onOpenURL { url in
+						guard controller.loadError == nil, url.scheme == AppBrand.urlScheme, url.host == "scan" else { return }
 						NavigationManager.shared.openClassic()
 					}
-				}
+			} else {
+				PrivacyConsentView()
+					.environment(\.locale, SettingsStore.shared.locale)
+			}
 		}
 	}
 	
-	func handleSpotlight(_ userActivity: NSUserActivity) {
-		guard let scan = Self.spotlightScan(for: userActivity, in: persistenceController) else { return }
-		AppState.shared.viewState = .Home
-		AppState.shared.openScan = scan
+	static func libraryController(privacyAccepted: Bool, load: @autoclosure () -> PersistenceController) -> PersistenceController? {
+		privacyAccepted ? load() : nil
 	}
 
 	static func spotlightScan(for userActivity: NSUserActivity, in controller: PersistenceController) -> Scan? {

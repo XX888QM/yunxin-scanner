@@ -8,6 +8,11 @@ import XCTest
 
 @MainActor
 final class ScanExportTests: XCTestCase {
+	override func setUpWithError() throws {
+		try super.setUpWithError()
+		try ScanExportTemporaryStorage.prepare()
+	}
+
 	func testPreparingPagesPublishesAUniqueArtifactWithActualBytes() async throws {
 		let persistence = try ScanTestDatabase.makePersistentController(for: self)
 		let context = persistence.container.viewContext
@@ -131,6 +136,7 @@ final class ScanExportTests: XCTestCase {
 		let month = calendar.date(from: DateComponents(year: 2025, month: 4, day: 15))!
 		scan.receiptDate = calendar.date(from: DateComponents(year: 2025, month: 4, day: 2))
 		excluded.receiptDate = calendar.date(from: DateComponents(year: 2025, month: 4, day: 10))
+		try context.save()
 		let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
 		let grant = try await access.authorize(scans: [scan, excluded], reason: "receipt batch export test")
 		let service = ScanExportService(access: access)
@@ -277,6 +283,31 @@ final class ScanExportTests: XCTestCase {
 			guard case .invalidRequest = error else { XCTFail("expected invalidRequest, received \(error)"); return }
 		}
 		XCTAssertEqual(exportDirectories(), before, "a rejected format must not leave generated artifacts")
+	}
+
+	func testPackagePDFAndZIPKeepUnmetIdentitySizeTarget() async throws {
+		let (scan, context, access, grant) = try await makeSource(pageCount: 1)
+		scan.scanCategory = .identity
+		let package = try ScanPackages.create(name: "Test", template: .init(name: "List", entries: [.init(title: "Proof", required: true)]), in: context)
+		_ = try ScanPackages.addSource(scan, to: XCTUnwrap(package.itemsArray.first), in: context)
+		let snapshot = try ScanPackages.snapshot(package, in: context)
+		var request = makeIdentityRequest(scan, kind: .pdf, layout: .pages)
+		request.targetBytes = try ScanExportRequest.byteTarget(megabytes: 0.001)
+		let confirmed = ScanIdentityConfirmedRequest(request: request, pageRevisions: request.manualReviewRevisions)
+		let service = ScanExportService(access: access)
+		for format in [ScanPackageOutputFormat.pdf, .zip] {
+			let batch = try await ScanPackageExportBuilder.prepare(package: package, snapshot: snapshot, sources: [scan], identityRequests: [XCTUnwrap(scan.id): confirmed], purpose: request.options.watermark ?? "", format: format, grant: grant, context: context, exportService: service) {
+				try ScanPackages.validate(snapshot, package: package, in: context)
+				try ScanPackages.validateIdentityRequest(confirmed, in: context)
+				try access.validate(grant, scans: [scan])
+			}
+			defer { service.releaseGroup(batch.artifacts) }
+			let child = try XCTUnwrap(batch.constituentPDFs.first)
+			XCTAssertGreaterThan(child.byteCount, 1_000)
+			XCTAssertFalse(child.targetMet)
+			XCTAssertFalse(try XCTUnwrap(batch.artifacts.first).targetMet)
+			XCTAssertTrue(batch.summary.contains(L10n.t("1 份材料超过各自的大小目标", "Documents over their individual size targets: 1")))
+		}
 	}
 
 	func testPackageBuilderPreservesConfirmedIdentityPDFLayoutAndMasks() async throws {
@@ -548,6 +579,7 @@ final class ScanExportTests: XCTestCase {
 			scan.receiptDate = calendar.date(from: DateComponents(year: 2025, month: 3, day: day))
 			scan.receiptConfirmedAt = Date()
 		}
+		try context.save()
 		let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
 		let grant = try await access.authorize(scans: [first, second, excluded], reason: "receipt archive attachment test")
 		let receipts = ScanReceipts(access: access)
@@ -664,6 +696,7 @@ final class ScanExportTests: XCTestCase {
 		scan.merchant = "Original merchant"
 		scan.tagsJSON = "[\"private tag\"]"
 		scan.watermarkText = "old watermark"
+		try context.save()
 		let originalTranscript = page.currentOCRItems.compactMap(\.transcript)
 		var request = makeRequest(scan, kind: .jpeg)
 		request.identityLayout = .pages
@@ -1126,6 +1159,81 @@ final class ScanExportTests: XCTestCase {
 	}
 	}
 
+	func testExportRejectsMissingOrDuplicatePageIDsBeforeSelectionAndReview() async throws {
+		let (scan, context, access, grant) = try await makeSource(pageCount: 2)
+		let pages = scan.capturesArray
+		let service = ScanExportService(access: access)
+		var request = makeIdentityRequest(scan, kind: .jpeg, layout: .pages)
+		request.pages.removeLast()
+		let ref = request.pages[0]
+		XCTAssertThrowsError(try ScanExportRequest.validatedReferences(for: scan, selection: [ref, ref]))
+		var review = ScanIdentityReviewState()
+		review.confirmPurpose()
+		review.recordReviewedPages([(ref.pageID, 1), (ref.pageID, 2)])
+		XCTAssertTrue(review.manualReviewRevisions.isEmpty)
+		XCTAssertFalse(review.watermarkConfirmed)
+		let artifact = try await service.prepare(request, grant: grant, context: context) { _, _ in }
+		defer { service.release(artifact) }
+		for id in [nil, pages[0].id] {
+			pages[1].id = id
+			try context.save()
+			XCTAssertThrowsError(try ScanExportRequest.validatedReferences(for: scan, selection: request.pages))
+			XCTAssertThrowsError(try service.identityPreviewURLs(for: artifact, grant: grant, context: context))
+			await XCTAssertThrowsErrorAsync { try await service.prepare(request, grant: grant, context: context) { _, _ in } }
+		}
+	}
+
+	func testSoftDeletedDuplicateAllowsNewExportsButCannotReplaceAnExistingPreview() async throws {
+		let (scan, context, access, grant) = try await makeSource(pageCount: 2)
+		let pages = scan.capturesArray
+		pages[1].id = pages[0].id
+		pages[1].order = pages[0].order
+		pages[1].deletedAt = Date()
+		try context.save()
+		let service = ScanExportService(access: access)
+		let request = makeIdentityRequest(scan, kind: .jpeg, layout: .pages)
+		let original = try await service.prepare(request, grant: grant, context: context) { _, _ in }
+		defer { service.release(original) }
+		try service.validate(original, grant: grant, context: context)
+		pages[0].deletedAt = Date()
+		pages[1].deletedAt = nil
+		try context.save()
+		XCTAssertThrowsError(try service.identityPreviewURLs(for: original, grant: grant, context: context))
+		XCTAssertThrowsError(try service.validateForFolderSave(original, fileIndex: 0, grant: grant, context: context))
+		let replacement = try await service.prepare(request, grant: grant, context: context) { _, _ in }
+		defer { service.release(replacement) }
+		try service.validate(replacement, grant: grant, context: context)
+	}
+
+	func testQualityRetryRejectsAReplacedPageEvenWithTheSameUUIDAndRevision() async throws {
+		let (scan, context, access, grant) = try await makeSource(pageCount: 2)
+		let pages = scan.capturesArray
+		pages[1].id = pages[0].id
+		pages[1].order = pages[0].order
+		pages[1].deletedAt = Date()
+		try context.save()
+		let service = ScanExportService(access: access)
+		var request = makeIdentityRequest(scan, kind: .jpeg, layout: .pages)
+		request.options.quality = .standard
+		request.targetBytes = 1
+		let before = exportDirectories()
+		var passes = 0
+		do {
+			let unexpected = try await service.prepare(request, grant: grant, context: context) { _, _ in
+				passes += 1
+				guard passes == 1 else { return }
+				pages[0].deletedAt = Date()
+				pages[1].deletedAt = nil
+				do { try context.save() }
+				catch { XCTFail(error.localizedDescription) }
+			}
+			service.release(unexpected)
+			XCTFail("A quality retry must remain bound to the original page")
+		} catch ScanExportError.stale { }
+		XCTAssertEqual(passes, 2)
+		XCTAssertEqual(exportDirectories(), before)
+	}
+
 	func testIdentityLayoutRejectsWrongPageCountSnapshotAndEmptyMask() async throws {
 		let (scan, context, access, grant) = try await makeSource(pageCount: 3)
 		let service = ScanExportService(access: access)
@@ -1168,6 +1276,51 @@ final class ScanExportTests: XCTestCase {
 			}
 			XCTAssertEqual(try context.count(for: Scan.fetchRequest()), before)
 		}
+	}
+
+	func testUnmergedLockAndCategoryChangesInvalidateThePublishedArtifact() async throws {
+		let (scan, context, access, grant) = try await makeSource(pageCount: 1)
+		context.automaticallyMergesChangesFromParent = false
+		let service = ScanExportService(access: access)
+		let artifact = try await service.prepare(makeRequest(scan, kind: .jpeg), grant: grant, context: context) { _, _ in }
+		defer { service.release(artifact) }
+		let writer = NSManagedObjectContext(concurrencyType: .privateQueueConcurrencyType)
+		writer.persistentStoreCoordinator = context.persistentStoreCoordinator
+		let objectID = scan.objectID
+		for lock in [true, false] {
+			try writer.performAndWait {
+				let stored = try XCTUnwrap(try writer.existingObject(with: objectID) as? Scan)
+				stored.locked = lock
+				if !lock { stored.scanCategory = .identity }
+				try writer.save()
+			}
+			XCTAssertFalse(scan.locked)
+			XCTAssertNotEqual(scan.scanCategory, .identity)
+			XCTAssertThrowsError(try service.validate(artifact, grant: grant, context: context))
+			XCTAssertThrowsError(try service.validateForFolderSave(artifact, fileIndex: 0, grant: grant, context: context))
+		}
+	}
+
+	func testUnmergedPageVersionChangeInvalidatesOnlyItsIndividualJPEGAndTheFullBatch() async throws {
+		let (scan, context, access, grant) = try await makeSource(pageCount: 2)
+		context.automaticallyMergesChangesFromParent = false
+		let service = ScanExportService(access: access)
+		let artifact = try await service.prepare(makeRequest(scan, kind: .jpeg), grant: grant, context: context) { _, _ in }
+		defer { service.release(artifact) }
+		let page = scan.capturesArray[1]
+		let pageID = page.objectID
+		let original = page.imageRevision
+		let writer = NSManagedObjectContext(concurrencyType: .privateQueueConcurrencyType)
+		writer.persistentStoreCoordinator = context.persistentStoreCoordinator
+		try writer.performAndWait {
+			let stored = try XCTUnwrap(try writer.existingObject(with: pageID) as? ScanCapture)
+			stored.imageRevision += 1
+			try writer.save()
+		}
+		XCTAssertEqual(page.imageRevision, original)
+		XCTAssertThrowsError(try service.validate(artifact, grant: grant, context: context))
+		try service.validateForFolderSave(artifact, fileIndex: 0, grant: grant, context: context)
+		XCTAssertThrowsError(try service.validateForFolderSave(artifact, fileIndex: 1, grant: grant, context: context))
 	}
 
 	func testIdentityCopyRejectsConcurrentSourceLockAtCommit() async throws {
@@ -1303,6 +1456,115 @@ final class ScanExportTests: XCTestCase {
 		} catch { XCTAssertTrue(true) }
 		XCTAssertEqual(exportDirectories(), before, "a failed task must leave no publishable URL")
 		XCTAssertNil(scan.pdfData(options: ScanExportOptions()), "legacy PDF export must fail instead of skipping a damaged page")
+	}
+
+	func testSuppressedSensitiveCorrectionStillMasksPixelsAndOverlappingText() async throws {
+		let (scan, context, access, grant) = try await makeSource(pageCount: 1)
+		scan.scanCategory = .identity
+		let page = scan.capturesArray[0]
+		let number = String(repeating: "1", count: 16)
+		let format = UIGraphicsImageRendererFormat()
+		format.scale = 1
+		page.imageData = UIGraphicsImageRenderer(size: CGSize(width: 600, height: 800), format: format).image { renderer in
+			UIColor.white.setFill()
+			renderer.fill(CGRect(x: 0, y: 0, width: 600, height: 800))
+			for y in [CGFloat(140), CGFloat(540)] {
+				(number as NSString).draw(at: CGPoint(x: 86, y: y), withAttributes: [.font: UIFont.systemFont(ofSize: 32), .foregroundColor: UIColor.black])
+			}
+		}.pngData()
+		let hidden = CGRect(x: 0.1, y: 0.75, width: 0.7, height: 0.1)
+		let visible = CGRect(x: 0.1, y: 0.25, width: 0.7, height: 0.1)
+		try ScanTestFixture(context: context).setLines([
+			("Unclear", hidden), ("Unclear", visible), ("FRAGMENT", hidden),
+			("PUBLIC", CGRect(x: 0.1, y: 0.5, width: 0.3, height: 0.05))
+		], on: page)
+		let items = page.currentOCRItems
+		try ScanPageEdits(access: access).correct([(items[0], number, true), (items[1], number, false)], on: page, expectedContentRevision: page.contentRevision, grant: grant)
+		XCTAssertNil(items[0].effectiveText)
+		XCTAssertTrue(items[0].requiresNumberMask)
+		XCTAssertTrue(scan.canRedactSensitiveNumbers)
+		let service = ScanExportService(access: access)
+		for kind in [ScanExportKind.jpeg, .pdf, .text] {
+			var request = makeIdentityRequest(scan, kind: kind, layout: .pages)
+			request.options.paper = .original
+			let result = try await service.prepare(request, grant: grant, context: context) { _, _ in }
+			defer { service.release(result) }
+			let url = try XCTUnwrap(result.urls.first)
+			let preview = try XCTUnwrap(service.identityPreviewURLs(for: result, grant: grant, context: context).first)
+			let image: CGImage
+			let text: String
+			switch kind {
+			case .jpeg:
+				image = try XCTUnwrap(UIImage(contentsOfFile: url.path)?.cgImage)
+				let copy = try service.saveIdentityCopy(from: result, title: "Masked", grant: grant, context: context)
+				text = copy.capturesArray.flatMap(\.currentOCRItems).compactMap(\.effectiveText).joined()
+			case .pdf:
+				let pdf = try XCTUnwrap(PDFDocument(url: url))
+				image = try XCTUnwrap(pdf.page(at: 0)?.thumbnail(of: CGSize(width: 600, height: 800), for: .mediaBox).cgImage)
+				text = pdf.string ?? ""
+			case .text:
+				image = try XCTUnwrap(UIImage(contentsOfFile: preview.path)?.cgImage)
+				text = try String(contentsOf: url, encoding: .utf8)
+			}
+			XCTAssertTrue(text.contains("PUBLIC"))
+			XCTAssertFalse(text.contains("FRAGMENT"))
+			XCTAssertFalse(text.contains(number))
+			for box in [hidden, visible] {
+				XCTAssertTrue(pixelIsDark(image, atVisionPoint: CGPoint(x: 0.7, y: box.midY)))
+			}
+		}
+	}
+
+	func testOnlyUniqueOCRRowsCanRemoveAnAutomaticMask() async throws {
+		let (scan, context, access, grant) = try await makeSource(pageCount: 1)
+		let page = scan.capturesArray[0]
+		let boxes = [CGFloat(0.1), 0.3, 0.5, 0.7].map { CGRect(x: 0.1, y: $0, width: 0.7, height: 0.12) }
+		try ScanTestFixture(context: context).setLines(boxes.map { (String(repeating: "1", count: 16), $0) }, on: page)
+		let items = page.currentOCRItems
+		let shared = try XCTUnwrap(items[0].id)
+		let unique = try XCTUnwrap(items[3].id)
+		items[1].id = shared
+		items[2].id = nil
+		try context.save()
+		XCTAssertEqual(ScanRedactionPlan.uniqueItemIDs(items.compactMap(\.id)), [unique])
+		let candidates = zip(items, boxes).map { ($0.0.id, $0.1) }
+		XCTAssertEqual(ScanIdentityMaskGeometry.visibleAutomaticBoxes(candidates, excluding: [shared, unique]), Array(boxes.prefix(3)))
+		let service = ScanExportService(access: access)
+		var request = makeIdentityRequest(scan, kind: .jpeg, layout: .pages)
+		request.redactions = [ScanRedactionPlan(pageID: request.pages[0].pageID, manualRects: [], excludedAutomaticItemIDs: [shared])]
+		let before = exportDirectories()
+		try await assertInvalidIdentityRequest(request, service: service, grant: grant, context: context)
+		XCTAssertEqual(exportDirectories(), before)
+		request.redactions[0].excludedAutomaticItemIDs = [unique]
+		let artifact = try await service.prepare(request, grant: grant, context: context) { _, _ in }
+		defer { service.release(artifact) }
+		let previews = try service.identityPreviewURLs(for: artifact, grant: grant, context: context)
+		for url in previews + artifact.urls {
+			let image = try XCTUnwrap(UIImage(contentsOfFile: url.path)?.cgImage)
+			for (index, box) in boxes.enumerated() {
+				XCTAssertEqual(pixelIsDark(image, atVisionPoint: CGPoint(x: box.midX, y: box.midY)), index != 3)
+			}
+		}
+	}
+
+	func testInvalidHiddenNumberBoxRejectsAllImageExports() async throws {
+		let (scan, context, access, grant) = try await makeSource(pageCount: 1)
+		scan.scanCategory = .identity
+		let page = scan.capturesArray[0]
+		try ScanTestFixture(context: context).setLines([("Unclear", CGRect(x: 1.01, y: 0.1, width: 0.6, height: 0.2))], on: page)
+		try ScanPageEdits(access: access).correct(XCTUnwrap(page.currentOCRItems.first), text: String(repeating: "1", count: 16), suppressed: true, grant: grant)
+		let request = makeIdentityRequest(scan, kind: .jpeg, layout: .pages)
+		XCTAssertNil(scan.pdfData(options: request.options))
+		XCTAssertTrue(scan.exportImages(options: request.options).isEmpty)
+		XCTAssertThrowsError(try scan.jpegFiles(options: request.options))
+		let service = ScanExportService(access: access)
+		do {
+			let artifact = try await service.prepare(request, grant: grant, context: context) { _, _ in }
+			service.release(artifact)
+			XCTFail("Invalid automatic mask must stop the export")
+		} catch let error as ScanExportError {
+			XCTAssertEqual(error.failureReason, .invalidMask)
+		}
 	}
 
 	func testTextExportOmitsOriginalNumberAfterOCRCorrection() async throws {
@@ -1522,22 +1784,103 @@ final class ScanExportTests: XCTestCase {
 		}
 	}
 
+	func testTextRequiresVisibleContentFromTheSelectedPages() async throws {
+		let (scan, context, access, grant) = try await makeSource(pageCount: 3)
+		let pages = scan.capturesArray
+		let box = CGRect(x: 0.1, y: 0.3, width: 0.4, height: 0.1)
+		let fixture = ScanTestFixture(context: context)
+		try fixture.setLines([("word", box)], on: pages[0])
+		let service = ScanExportService(access: access)
+		let before = exportDirectories()
+		func assertEmptyRejected(_ request: ScanExportRequest) async throws {
+			do {
+				let artifact = try await service.prepare(request, grant: grant, context: context) { _, _ in }
+				service.release(artifact)
+				XCTFail("An empty TXT must not be published")
+			} catch ScanExportError.noExportableText { }
+			XCTAssertEqual(exportDirectories(), before)
+		}
+		var request = makeRequest(scan, kind: .text)
+		request.pages.removeFirst()
+		try await assertEmptyRejected(request)
+		try fixture.setLines([("hidden", box), (" \n\t ", box)], on: pages[1])
+		try ScanPageEdits(access: access).correct(XCTUnwrap(pages[1].currentOCRItems.first), text: nil, suppressed: true, grant: grant)
+		try await assertEmptyRejected(request)
+		var identity = makeIdentityRequest(scan, kind: .text, layout: .pages)
+		identity.redactions = [ScanRedactionPlan(pageID: identity.pages[0].pageID, manualRects: [box], excludedAutomaticItemIDs: [])]
+		try await assertEmptyRejected(identity)
+		let mixed = try await service.prepare(makeRequest(scan, kind: .text), grant: grant, context: context) { _, _ in }
+		defer { service.release(mixed) }
+		XCTAssertEqual(try String(contentsOf: mixed.urls[0], encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines), "word")
+	}
+
 	func testStaleOCRRequiresMatchingEphemeralManualReviewRevision() async throws {
-		let (scan, context, access, grant) = try await makeSource(pageCount: 1)
+		let (scan, context, access, grant) = try await makeSource(pageCount: 2)
 		let page = scan.capturesArray[0]
+		let fresh = scan.capturesArray[1]
+		let box = CGRect(x: 0.1, y: 0.3, width: 0.4, height: 0.1)
+		try ScanTestFixture(context: context).setLines([("obsolete", box)], on: page)
+		try ScanTestFixture(context: context).setLines([("current", box)], on: fresh)
 		page.imageRevision += 1
 		try context.save()
 		var request = makeRequest(scan, kind: .text)
 		request.options.redactDigits = true
+		request.manualReviewRevisions[try XCTUnwrap(fresh.id)] = Int64(fresh.contentRevision)
 		let service = ScanExportService(access: access)
 		await XCTAssertThrowsErrorAsync { try await service.prepare(request, grant: grant, context: context) { _, _ in } }
 		request.manualReviewRevisions[page.id!] = Int64(page.contentRevision)
 		let reviewed = try await service.prepare(request, grant: grant, context: context) { _, _ in }
-		service.release(reviewed)
+		defer { service.release(reviewed) }
+		XCTAssertEqual(try String(contentsOf: reviewed.urls[0], encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines), "current")
 		page.contentRevision += 1
 		try context.save()
 		request.manualReviewRevisions[page.id!] = Int64(page.contentRevision - 1)
 		await XCTAssertThrowsErrorAsync { try await service.prepare(request, grant: grant, context: context) { _, _ in } }
+	}
+
+	func testFolderJPEGValidationChecksEachCurrentSourceAndGrantWithoutRescanningEveryPage() async throws {
+		let (scan, context, _, _) = try await makeSource(pageCount: 12)
+		var checks = 0
+		let access = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { checks += 1; return true })
+		let grant = try await access.authorize(scans: [scan], reason: "export")
+		let service = ScanExportService(access: access)
+		var metadataValid = true
+		let artifact = try await service.prepare(makeRequest(scan, kind: .jpeg), grant: grant, context: context, validateMetadata: {
+			guard metadataValid else { throw ScanExportError.stale }
+		}) { _, _ in }
+		defer { service.release(artifact) }
+		func check(_ index: Int) throws {
+			try service.validateForFolderSave(artifact, fileIndex: index, grant: grant, context: context)
+		}
+		try service.validate(artifact, grant: grant, context: context)
+		checks = 0
+		for index in artifact.urls.indices { try check(index) }
+		XCTAssertLessThanOrEqual(checks, 3 * artifact.urls.count)
+		XCTAssertThrowsError(try check(-1))
+		XCTAssertThrowsError(try check(artifact.urls.count))
+		metadataValid = false
+		XCTAssertThrowsError(try check(0))
+		metadataValid = true
+		scan.capturesArray[1].contentRevision += 1
+		try context.save()
+		XCTAssertThrowsError(try check(1))
+		XCTAssertThrowsError(try service.validate(artifact, grant: grant, context: context))
+		try FileManager.default.removeItem(at: artifact.urls[2])
+		XCTAssertThrowsError(try check(2))
+		access.invalidate()
+		XCTAssertThrowsError(try check(0))
+	}
+
+	func testFolderMergedJPEGValidationCoversBothSides() async throws {
+		let (scan, context, access, grant) = try await makeSource(pageCount: 2)
+		let service = ScanExportService(access: access)
+		let artifact = try await service.prepare(makeIdentityRequest(scan, kind: .jpeg, layout: .frontBack), grant: grant, context: context) { _, _ in }
+		defer { service.release(artifact) }
+		XCTAssertEqual(artifact.urls.count, 1)
+		try service.validateForFolderSave(artifact, fileIndex: 0, grant: grant, context: context)
+		scan.capturesArray[1].contentRevision += 1
+		try context.save()
+		XCTAssertThrowsError(try service.validateForFolderSave(artifact, fileIndex: 0, grant: grant, context: context))
 	}
 
 	func testSourceEditInvalidatesArtifactAndReleaseRemovesOnlyOwnDirectory() async throws {
@@ -1652,6 +1995,7 @@ final class ScanExportTests: XCTestCase {
 	func testSourceRevisionChangeDuringIdentityA4FinalizationPublishesNothingAndCleansTaskDirectory() async throws {
 		let (scan, context, access, grant) = try await makeSource(pageCount: 1)
 		let page = scan.capturesArray[0]
+		try ScanTestFixture(context: context).setLines([("Current", CGRect(x: 0.1, y: 0.2, width: 0.4, height: 0.1))], on: page)
 		var request = makeIdentityRequest(scan, kind: .text, layout: .pages)
 		request.options.paper = .a4
 		let before = exportDirectories()
@@ -1863,6 +2207,81 @@ final class ScanExportTests: XCTestCase {
 		XCTAssertThrowsError(try ScanExportRequest.byteTarget(megabytes: .nan))
 		XCTAssertThrowsError(try ScanExportRequest.byteTarget(megabytes: 0))
 		XCTAssertThrowsError(try ScanExportRequest.byteTarget(megabytes: Double.greatestFiniteMagnitude))
+	}
+
+	func testLongWatermarkPreservesPurposeAndEndOfRecipient() throws {
+		let format = UIGraphicsImageRendererFormat()
+		format.scale = 1
+		let source = UIGraphicsImageRenderer(size: CGSize(width: 1000, height: 1000), format: format).image { renderer in
+			UIColor.white.setFill()
+			renderer.fill(CGRect(x: 0, y: 0, width: 1000, height: 1000))
+		}
+		func render(_ watermark: String) throws -> Data {
+			let image = try XCTUnwrap(ScanImageFX.applyExport(source, filter: .color, maxWidth: 1000, quality: 0.95, watermark: watermark, redactionRects: []))
+			return try XCTUnwrap(image.pngData())
+		}
+		let recipient = " · " + String(repeating: "测试机构", count: 10) + " · 2026-12-27"
+		let first = try render("仅限租车" + recipient)
+		XCTAssertFalse(try first == render("仅限买房" + recipient))
+		XCTAssertFalse(try first == render("仅限租车" + recipient.dropLast() + "8"))
+	}
+
+	func testUnrenderableWatermarkRejectsSeparateAndMergedIdentityPages() async throws {
+		let (scan, context, access, grant) = try await makeSource(pageCount: 2)
+		let service = ScanExportService(access: access)
+		let before = exportDirectories()
+		for layout in [ScanIdentityLayout.pages, .frontBack] {
+			var request = makeIdentityRequest(scan, kind: .pdf, layout: layout)
+			request.options.watermark = String(repeating: "字", count: 5_000)
+			do {
+				let artifact = try await service.prepare(request, grant: grant, context: context) { _, _ in }
+				service.release(artifact)
+				XCTFail("Watermark must be fully visible")
+			} catch ScanExportError.watermarkTooLong { }
+			XCTAssertEqual(exportDirectories(), before)
+		}
+	}
+
+	func testSmallerQualityThatCannotFitTheWatermarkKeepsTheLastReadableOversizePreview() async throws {
+		let (scan, context, access, grant) = try await makeSource(pageCount: 1)
+		let format = UIGraphicsImageRendererFormat()
+		format.scale = 1
+		let bounds = CGRect(x: 0, y: 0, width: 2400, height: 200)
+		let image = UIGraphicsImageRenderer(size: bounds.size, format: format).image { renderer in
+			UIColor.white.setFill()
+			renderer.fill(bounds)
+		}
+		scan.capturesArray[0].imageData = image.pngData()
+		try context.save()
+		let service = ScanExportService(access: access)
+		var request = makeRequest(scan, kind: .jpeg)
+		request.targetBytes = 1
+		request.options.quality = .standard
+		request.options.watermark = String(repeating: "字", count: 32)
+		let compact = ScanExportQuality.compact
+		XCTAssertNil(ScanImageFX.applyExport(image, filter: .color, maxWidth: compact.maxWidth, quality: compact.jpegQuality, watermark: request.options.watermark, redactionRects: []))
+		let before = exportDirectories()
+		let artifact = try await service.prepare(request, grant: grant, context: context) { _, _ in }
+		XCTAssertFalse(artifact.targetMet)
+		XCTAssertEqual(UIImage(contentsOfFile: artifact.urls[0].path)?.cgImage?.width, 2400)
+		try service.validate(artifact, grant: grant, context: context)
+		service.release(artifact)
+		XCTAssertEqual(exportDirectories(), before)
+		var rendered = false
+		var retryStarted = false
+		do {
+			let unexpected = try await service.prepare(request, grant: grant, context: context, validateMetadata: {
+				guard rendered else { return }
+				if retryStarted { access.invalidate() }
+				retryStarted = true
+			}) { _, _ in rendered = true }
+			service.release(unexpected)
+			XCTFail("The original preview must still require authorization")
+		} catch let error as ScanExportError {
+			XCTAssertEqual(error.failureReason, .accessRevoked)
+		}
+		XCTAssertTrue(retryStarted)
+		XCTAssertEqual(exportDirectories(), before)
 	}
 
 	func testWatermarkAndMaskDoNotScalePastPixelWidthLimit() async throws {
@@ -2149,6 +2568,8 @@ final class ScanExportTests: XCTestCase {
 		let reference = ScanPageReference(scanID: UUID(), pageID: UUID())
 		let errors: [ScanExportError] = [
 			.invalidRequest, .stale, .unavailablePage, .corruptPage, .ocrReviewRequired, .cancelled, .artifactReleased,
+			.invalidPageIdentity, .noExportableText, .watermarkTooLong,
+			.pageFailed(reference: reference, reason: .invalidMask),
 			.pageFailed(reference: reference, reason: .corruptImage),
 			.pageFailed(reference: reference, reason: .renderFailed),
 			.pageFailed(reference: reference, reason: .pdfDecodeFailed)

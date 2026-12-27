@@ -1,4 +1,5 @@
 import CoreData
+import SwiftUI
 import UIKit
 
 enum ScanDetailPageOrdering {
@@ -8,6 +9,30 @@ enum ScanDetailPageOrdering {
 		reordered.swapAt(index, index + delta)
 		return reordered
 	}
+
+	static func moved(_ pages: [ScanCapture], from offsets: IndexSet, to destination: Int) -> [ScanCapture]? {
+		guard !offsets.isEmpty, offsets.isSubset(of: IndexSet(pages.indices)), (0...pages.count).contains(destination) else { return nil }
+		var reordered = pages
+		reordered.move(fromOffsets: offsets, toOffset: destination)
+		return reordered
+	}
+}
+
+extension Scan {
+	var restorablePages: [ScanCapture] {
+		let cutoff = PersistenceController.trashExpirationCutoff()
+		return (captures as? Set<ScanCapture> ?? []).filter {
+			guard !$0.isDeleted, let deletedAt = $0.deletedAt, deletedAt >= cutoff else { return false }
+			return $0.imageData != nil
+		}.sorted {
+			if $0.deletedAt != $1.deletedAt { return ($0.deletedAt ?? .distantPast) > ($1.deletedAt ?? .distantPast) }
+			return $0.order > $1.order
+		}
+	}
+}
+
+extension ScanCapture {
+	var hasManualOCR: Bool { recognizedItemsArray.contains { $0.correctedText != nil || $0.isSuppressed } }
 }
 
 enum ScanPageEditError: LocalizedError {
@@ -123,33 +148,51 @@ final class ScanPageEdits {
 
 	func reorder(_ pages: [ScanCapture], in scan: Scan, grant: ScanAccessGrant) throws {
 		try access.validate(grant, scans: [scan])
-		let activeIDs = Set(scan.capturesArray.map(\.objectID))
+		let scanID = scan.objectID
+		let activeIDs = scan.capturesArray.map(\.objectID)
 		let orderedIDs = pages.map(\.objectID)
 		guard !pages.isEmpty, pages.allSatisfy({ $0.parent?.objectID == scan.objectID && $0.deletedAt == nil }),
-		      Set(orderedIDs).count == pages.count, Set(orderedIDs) == activeIDs else { throw ScanPageEditError.invalidInput }
-		if pages.enumerated().allSatisfy({ Int($0.element.order) == $0.offset }) { return }
-		let ids = pages.map(\.objectID)
+		      Set(orderedIDs).count == pages.count, Set(orderedIDs) == Set(activeIDs) else { throw ScanPageEditError.invalidInput }
+		if orderedIDs == activeIDs { return }
 		try transact(pages) { context in
-			guard let localScan = try? context.existingObject(with: scan.objectID) as? Scan else { throw ScanPageEditError.missingScan }
-			guard Set(localScan.capturesArray.map(\.objectID)) == Set(ids) else { throw ScanPageEditError.stale }
-			for (index, id) in ids.enumerated() {
+			guard let localScan = try? context.existingObject(with: scanID) as? Scan else { throw ScanPageEditError.missingScan }
+			guard localScan.capturesArray.map(\.objectID) == activeIDs else { throw ScanPageEditError.stale }
+			let ordered = try orderedIDs.map { id -> ScanCapture in
 				guard let page = try? context.existingObject(with: id) as? ScanCapture else { throw ScanPageEditError.missingPage }
-				page.order = Int32(index)
-				page.contentRevision = try Self.increment(page.contentRevision)
+				return page
 			}
+			try Self.assignOrder(ordered, in: localScan)
 			localScan.lastUpdate = Date()
+		}
+	}
+
+	private nonisolated static func assignOrder(_ pages: [ScanCapture], in scan: Scan, restoring restored: ScanCapture? = nil) throws {
+		let reserved = Set(scan.restorablePages.map { Int($0.order) })
+		let slots = reserved.isEmpty ? [] : pages.map { Int($0.order) }.sorted()
+		var index = 0
+		for (offset, capture) in pages.enumerated() {
+			if !slots.isEmpty { index = max(index, slots[offset]) }
+			while reserved.contains(index) { index += 1 }
+			guard let order = Int32(exactly: index) else { throw ScanPageEditError.overflow }
+			if restored == nil || capture === restored || capture.order != order {
+				capture.order = order
+				capture.contentRevision = try increment(capture.contentRevision)
+			}
+			index += 1
 		}
 	}
 
 	func trash(_ page: ScanCapture, grant: ScanAccessGrant) throws {
 		try validate([page], grant: grant)
 		guard page.deletedAt == nil, let scan = page.parent, scan.capturesArray.count > 1 else { throw ScanPageEditError.lastPage }
+		let pageID = page.objectID, scanID = scan.objectID
 		try transact([page]) { context in
-			guard let local = try? context.existingObject(with: page.objectID) as? ScanCapture,
-			      let localScan = try? context.existingObject(with: scan.objectID) as? Scan else { throw ScanPageEditError.missingPage }
+			guard let local = try? context.existingObject(with: pageID) as? ScanCapture,
+			      let localScan = try? context.existingObject(with: scanID) as? Scan else { throw ScanPageEditError.missingPage }
 			guard local.deletedAt == nil, localScan.activeCaptures.count > 1 else { throw ScanPageEditError.lastPage }
 			local.deletedAt = Date()
 			local.contentRevision = try Self.increment(local.contentRevision)
+			localScan.invalidateReceiptConfirmation()
 			localScan.lastUpdate = Date()
 		}
 	}
@@ -157,23 +200,20 @@ final class ScanPageEdits {
 	func restore(_ page: ScanCapture, grant: ScanAccessGrant) throws {
 		try validate([page], grant: grant)
 		guard page.deletedAt != nil, let scan = page.parent else { throw ScanPageEditError.missingScan }
+		let pageID = page.objectID, scanID = scan.objectID
 		let activePages = scan.capturesArray
-		let activeIDs = Set(activePages.map(\.objectID))
+		let activeIDs = activePages.map(\.objectID)
 		try transact(activePages + [page]) { context in
-			guard let local = try? context.existingObject(with: page.objectID) as? ScanCapture,
-			      let localScan = try? context.existingObject(with: scan.objectID) as? Scan else { throw ScanPageEditError.missingPage }
+			guard let local = try? context.existingObject(with: pageID) as? ScanCapture,
+			      let localScan = try? context.existingObject(with: scanID) as? Scan else { throw ScanPageEditError.missingPage }
 			guard let deletedAt = local.deletedAt, deletedAt >= PersistenceController.trashExpirationCutoff(),
 			      local.imageData != nil else { throw ScanPageEditError.undoExpired }
-			guard Set(localScan.activeCaptures.map(\.objectID)) == activeIDs else { throw ScanPageEditError.stale }
+			var ordered = localScan.activeCaptures
+			guard ordered.map(\.objectID) == activeIDs else { throw ScanPageEditError.stale }
 			local.deletedAt = nil
-			var ordered = localScan.activeCaptures.filter { $0.objectID != local.objectID }
 			ordered.insert(local, at: ordered.firstIndex(where: { $0.order >= local.order }) ?? ordered.count)
-			for (index, capture) in ordered.enumerated() {
-				if capture.order != Int32(index) || capture.objectID == local.objectID {
-					capture.order = Int32(index)
-					capture.contentRevision = try Self.increment(capture.contentRevision)
-				}
-			}
+			try Self.assignOrder(ordered, in: localScan, restoring: local)
+			localScan.invalidateReceiptConfirmation()
 			localScan.lastUpdate = Date()
 		}
 	}
@@ -299,7 +339,7 @@ final class ScanPageEdits {
 		}
 	}
 
-	private static func increment(_ value: Int32) throws -> Int32 {
+	private nonisolated static func increment(_ value: Int32) throws -> Int32 {
 		guard value < Int32.max else { throw ScanPageEditError.overflow }
 		return value + 1
 	}

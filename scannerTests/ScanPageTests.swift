@@ -367,7 +367,7 @@ final class ScanPageTests: XCTestCase {
 		if let store = persistence.container.persistentStoreCoordinator.persistentStores.first {
 			try? persistence.container.persistentStoreCoordinator.remove(store)
 		}
-		for suffix in ["", "-shm", "-wal", ".normalized-v2"] {
+		for suffix in ["", "-shm", "-wal", ".normalized-v3"] {
 			try? FileManager.default.removeItem(atPath: url.path + suffix)
 		}
 	}
@@ -392,8 +392,23 @@ final class ScanPageTests: XCTestCase {
 		item.correctedText = "账号已确认"
 		item.isSuppressed = true
 
-		XCTAssertEqual(ScanImageFX.redactionRects(for: page.currentOCRItems).count, 1)
+		XCTAssertEqual(try XCTUnwrap(ScanImageFX.redactionRects(for: page.currentOCRItems)).count, 1)
 		XCTAssertTrue(scan.canRedactSensitiveNumbers)
+	}
+
+	@MainActor
+	func testDetailWarnsWhenSuppressedCorrectedNumberCannotBeLocated() throws {
+		let persistence = PersistenceController(inMemory: true, cloudKitEnabled: false)
+		let fixture = ScanTestFixture(context: persistence.container.viewContext)
+		let scan = try fixture.makeScan(pageCount: 1)
+		let page = try XCTUnwrap(scan.capturesArray.first)
+		try fixture.setLines([("原文", .zero)], on: page)
+		let item = try XCTUnwrap(page.currentOCRItems.first)
+		item.correctedText = String(repeating: "1", count: 16)
+		item.isSuppressed = true
+		XCTAssertTrue(item.requiresNumberMask)
+		XCTAssertFalse(scan.canRedactSensitiveNumbers)
+		XCTAssertTrue(ScanDetailView(scan: scan).redactionNotice.contains(L10n.t("无法准确定位", "location is unclear")))
 	}
 
 	@MainActor
@@ -466,6 +481,112 @@ final class ScanPageTests: XCTestCase {
 		XCTAssertEqual(scan.capturesArray.map(\.objectID), [original[0], original[2], original[3], original[4]])
 		try edits.restore(pages[1], grant: grant)
 		XCTAssertEqual(scan.capturesArray.map(\.objectID), original)
+	}
+
+	@MainActor
+	func testPageUndoSurvivesContextResetAndFailedRestoreWithoutLosingSlots() async throws {
+		let database = try ScanTestDatabase.makeTemporarySQLite()
+		defer { database.close() }
+		let context = database.persistence.container.viewContext
+		let scan = try ScanTestFixture(context: context).makeScan(pageCount: 5)
+		let pages = scan.capturesArray
+		let scanID = scan.objectID
+		let original = pages.map(\.objectID)
+		let session = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
+		let grant = try await session.authorize(scans: [scan], reason: "undo")
+		let edits = ScanPageEdits(access: session)
+		for index in [0, 2, 3] { try edits.trash(pages[index], grant: grant) }
+		context.reset()
+		let reopened = try XCTUnwrap(try context.existingObject(with: scanID) as? Scan)
+		let renewed = try await session.authorize(scans: [reopened], reason: "undo")
+		let pending = reopened.restorablePages
+		XCTAssertEqual(pending.map(\.objectID), [original[3], original[2], original[0]])
+		let latest = try XCTUnwrap(pending.first)
+		ScanPageTransaction.beforeSaveForTesting = { throw CocoaError(.fileWriteOutOfSpace) }
+		defer { ScanPageTransaction.beforeSaveForTesting = nil }
+		XCTAssertThrowsError(try edits.restore(latest, grant: renewed))
+		ScanPageTransaction.beforeSaveForTesting = nil
+		XCTAssertEqual(reopened.restorablePages.map(\.objectID), pending.map(\.objectID))
+		XCTAssertEqual(reopened.capturesArray.map(\.objectID), [original[1], original[4]])
+		for page in pending {
+			XCTAssertEqual(reopened.restorablePages.first, page)
+			try edits.restore(page, grant: renewed)
+		}
+		XCTAssertTrue(reopened.restorablePages.isEmpty)
+		XCTAssertEqual(reopened.capturesArray.map(\.objectID), original)
+		XCTAssertEqual(reopened.capturesArray.map(\.order), [0, 1, 2, 3, 4])
+	}
+
+	@MainActor
+	func testUndoKeepsReorderedSurvivorsAndExcludesExpiredOrMissingImages() async throws {
+		let database = try ScanTestDatabase.makeTemporarySQLite()
+		defer { database.close() }
+		let context = database.persistence.container.viewContext
+		let scan = try ScanTestFixture(context: context).makeScan(pageCount: 8)
+		let pages = scan.capturesArray
+		pages[0].deletedAt = PersistenceController.trashExpirationCutoff().addingTimeInterval(-1)
+		pages[7].deletedAt = Date()
+		pages[7].imageData = nil
+		try context.save()
+		let session = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
+		let grant = try await session.authorize(scans: [scan], reason: "undo")
+		let edits = ScanPageEdits(access: session)
+		for index in [4, 2, 5] { try edits.trash(pages[index], grant: grant) }
+		try edits.reorder([pages[6], pages[3], pages[1]], in: scan, grant: grant)
+		XCTAssertEqual(scan.restorablePages, [pages[5], pages[2], pages[4]])
+		for page in scan.restorablePages { try edits.restore(page, grant: grant) }
+		XCTAssertEqual(scan.capturesArray, [pages[6], pages[2], pages[3], pages[4], pages[5], pages[1]])
+		XCTAssertTrue(scan.restorablePages.isEmpty)
+	}
+
+	@MainActor
+	func testPageMoveRejectsStaleOffsetsAndAllowsMovingToTheEnd() throws {
+		let persistence = PersistenceController(inMemory: true, cloudKitEnabled: false)
+		let pages = try ScanTestFixture(context: persistence.container.viewContext).makeScan(pageCount: 3).capturesArray
+		XCTAssertNil(ScanDetailPageOrdering.moved(pages, from: IndexSet(integer: 3), to: 0))
+		XCTAssertNil(ScanDetailPageOrdering.moved(pages, from: IndexSet(integer: 0), to: 4))
+		XCTAssertNil(ScanDetailPageOrdering.moved(pages, from: IndexSet(integer: 1), to: -1))
+		XCTAssertEqual(ScanDetailPageOrdering.moved(pages, from: IndexSet(integer: 0), to: 3), [pages[1], pages[2], pages[0]])
+	}
+
+	@MainActor
+	func testRescanNeedsConfirmationForCorrectedAndHiddenRowsEvenOnAnOlderImage() throws {
+		let persistence = PersistenceController(inMemory: true, cloudKitEnabled: false)
+		let fixture = ScanTestFixture(context: persistence.container.viewContext)
+		let page = try XCTUnwrap(fixture.makeScan(pageCount: 1).capturesArray.first)
+		try fixture.setLines([("原文", .zero)], on: page)
+		let row = try XCTUnwrap(page.currentOCRItems.first)
+		XCTAssertFalse(page.hasManualOCR)
+		row.correctedText = "修订"
+		XCTAssertTrue(page.hasManualOCR)
+		row.correctedText = nil
+		row.isSuppressed = true
+		page.imageRevision += 1
+		XCTAssertTrue(page.currentOCRItems.isEmpty)
+		XCTAssertTrue(page.hasManualOCR)
+	}
+
+	@MainActor
+	func testExportEntryRejectsPartialOrAmbiguousPagesAndPreservesResumeOrder() throws {
+		let persistence = PersistenceController(inMemory: true, cloudKitEnabled: false)
+		let context = persistence.container.viewContext
+		let scan = try ScanTestFixture(context: context).makeScan(pageCount: 3)
+		let pages = scan.capturesArray
+		let references = try ScanPageIdentityValidation.activeReferences(for: scan)
+		let selected = try ScanPageExport(source: scan, selectedIDs: [pages[2].objectID, pages[0].objectID])
+		XCTAssertEqual(selected.request.pages, [references[0], references[2]])
+		XCTAssertThrowsError(try ScanPageExport(source: scan, selectedIDs: [scan.objectID, pages[0].objectID]))
+		var task = ScanTaskCheckpoint(kind: .export, destinationScanID: scan.id)
+		task.orderedPageReferences = [references[2], references[0]]
+		XCTAssertEqual(try ScanPageExport(source: scan, resumed: task).request.pages, task.orderedPageReferences)
+		task.orderedPageReferences.append(references[0])
+		XCTAssertThrowsError(try ScanPageExport(source: scan, resumed: task))
+		pages[1].id = nil
+		XCTAssertThrowsError(try ScanPageExport(source: scan))
+		XCTAssertThrowsError(try ScanPageExport(source: scan, quickShare: true))
+		pages[1].id = pages[0].id
+		XCTAssertThrowsError(try ScanPageExport(source: scan, selectedIDs: [pages[2].objectID]))
+		XCTAssertThrowsError(try ScanPageExport(source: scan, layout: .frontBack))
 	}
 
 	@MainActor
@@ -1192,6 +1313,39 @@ final class ScanPageTests: XCTestCase {
 	}
 
 	@MainActor
+	func testOCRDraftKeepsDuplicateAndMissingRowUUIDsSeparateWhenCopyingAndSaving() async throws {
+		let database = try ScanTestDatabase.makeTemporarySQLite()
+		defer { database.close() }
+		let context = database.persistence.container.viewContext
+		let fixture = ScanTestFixture(context: context)
+		let scan = try fixture.makeScan(pageCount: 1)
+		let page = try XCTUnwrap(scan.capturesArray.first)
+		try fixture.setLines([("一", .zero), ("二", .zero), ("三", .zero)], on: page)
+		let items = page.currentOCRItems
+		items[1].id = items[0].id
+		items[2].id = nil
+		try context.save()
+		let draft = try XCTUnwrap(ScanOCRPageDraft(page: page, scan: scan))
+		XCTAssertTrue(draft.matches(page, of: scan))
+		XCTAssertEqual(draft.texts.count, 3)
+		draft.texts[items[0].objectID] = "甲"
+		draft.suppressed.insert(items[1].objectID)
+		draft.texts[items[2].objectID] = nil
+		XCTAssertThrowsError(try draft.corrections(for: page, of: scan))
+		draft.texts[items[2].objectID] = "丙"
+		XCTAssertEqual(try draft.copyText(for: page, of: scan, preserveLineBreaks: true), "甲\n丙")
+		let session = ScanAccessSession(authenticate: { _ in true }, isLibraryUnlocked: { true })
+		let grant = try await session.authorize(scans: [scan], reason: "edit OCR")
+		let changes = try draft.corrections(for: page, of: scan)
+		try ScanPageEdits(access: session).correct(changes, on: page, expectedContentRevision: draft.contentRevision, grant: grant)
+		XCTAssertFalse(draft.matches(page, of: scan))
+		XCTAssertThrowsError(try draft.corrections(for: page, of: scan))
+		context.refresh(page, mergeChanges: false)
+		XCTAssertEqual(page.currentOCRItems.map(\.correctedText), ["甲", nil, "丙"])
+		XCTAssertEqual(page.currentOCRItems.map(\.isSuppressed), [false, true, false])
+	}
+
+	@MainActor
 	func testBatchOCRCorrectionCommitsRowsTogetherAndKeepsOriginalImageAndTranscripts() async throws {
 		let (persistence, storeURL) = makeSQLiteController()
 		defer { removeSQLiteController(persistence, at: storeURL) }
@@ -1371,13 +1525,7 @@ final class ScanPageTests: XCTestCase {
 		let storeURL = FileManager.default.temporaryDirectory.appendingPathComponent("scanner-page-race-\(UUID().uuidString).sqlite")
 		let persistence = PersistenceController(inMemory: false, storeURL: storeURL, cloudKitEnabled: false)
 		defer {
-			if let store = persistence.container.persistentStoreCoordinator.persistentStores.first {
-				try? persistence.container.persistentStoreCoordinator.remove(store)
-			}
-			try? FileManager.default.removeItem(at: storeURL)
-			try? FileManager.default.removeItem(atPath: storeURL.path + "-shm")
-			try? FileManager.default.removeItem(atPath: storeURL.path + "-wal")
-			try? FileManager.default.removeItem(atPath: storeURL.path + ".normalized-v2")
+			removeSQLiteController(persistence, at: storeURL)
 			ScanPageTransaction.beforeSaveForTesting = nil
 		}
 		let coordinator = persistence.container.persistentStoreCoordinator
@@ -1413,11 +1561,7 @@ final class ScanPageTests: XCTestCase {
 		let storeURL = FileManager.default.temporaryDirectory.appendingPathComponent("scanner-ocr-race-\(UUID().uuidString).sqlite")
 		let persistence = PersistenceController(inMemory: false, storeURL: storeURL, cloudKitEnabled: false)
 		defer {
-			if let store = persistence.container.persistentStoreCoordinator.persistentStores.first { try? persistence.container.persistentStoreCoordinator.remove(store) }
-			try? FileManager.default.removeItem(at: storeURL)
-			try? FileManager.default.removeItem(atPath: storeURL.path + "-shm")
-			try? FileManager.default.removeItem(atPath: storeURL.path + "-wal")
-			try? FileManager.default.removeItem(atPath: storeURL.path + ".normalized-v2")
+			removeSQLiteController(persistence, at: storeURL)
 			ScanPageTransaction.beforeSaveForTesting = nil
 		}
 		let coordinator = persistence.container.persistentStoreCoordinator
@@ -1883,13 +2027,7 @@ final class ScanPageTests: XCTestCase {
 	func testLateOCRCannotOverwriteReplacedPage() async throws {
 		let storeURL = FileManager.default.temporaryDirectory.appendingPathComponent("scanner-late-ocr-\(UUID().uuidString).sqlite")
 		let persistence = PersistenceController(inMemory: false, storeURL: storeURL, cloudKitEnabled: false)
-		defer {
-			if let store = persistence.container.persistentStoreCoordinator.persistentStores.first { try? persistence.container.persistentStoreCoordinator.remove(store) }
-			try? FileManager.default.removeItem(at: storeURL)
-			try? FileManager.default.removeItem(atPath: storeURL.path + "-shm")
-			try? FileManager.default.removeItem(atPath: storeURL.path + "-wal")
-			try? FileManager.default.removeItem(atPath: storeURL.path + ".normalized-v2")
-		}
+		defer { removeSQLiteController(persistence, at: storeURL) }
 		let context = persistence.container.viewContext
 		let scan = try ScanTestFixture(context: context).makeScan(pageCount: 1)
 		let page = scan.capturesArray[0]

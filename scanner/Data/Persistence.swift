@@ -22,28 +22,30 @@ final class ScanSpotlightDelegate: NSCoreDataCoreSpotlightDelegate {
 		Self.sharedDomainIdentifier
 	}
 	
-	private func canIndex(_ scan: Scan) -> Bool {
+	static func canIndex(_ scan: Scan, settings: UserDefaults = ScannerSettingsDefaults.store) -> Bool {
 		!settings.bool(forKey: "faceIDLockApp")
 			&& !scan.isDeleted && scan.deletedAt == nil && !scan.locked
 			&& scan.scanCategory != .identity
 	}
 
+	static func searchableLine(_ item: ScanRecognizedItem, settings: UserDefaults = ScannerSettingsDefaults.store) -> (scan: Scan, text: String)? {
+		guard !item.isDeleted, !item.isSuppressed, let capture = item.parent, !capture.isDeleted,
+			  capture.deletedAt == nil, capture.ocrRevision == capture.imageRevision,
+			  let scan = capture.parent, canIndex(scan, settings: settings),
+			  let text = item.effectiveText else { return nil }
+		return (scan, text)
+	}
+
 	override func attributeSet(for object: NSManagedObject) -> CSSearchableItemAttributeSet? {
 		switch object {
 		case let scan as Scan:
-			guard canIndex(scan) else { return nil }
+			guard Self.canIndex(scan, settings: settings) else { return nil }
 			let attributes = CSSearchableItemAttributeSet(contentType: .content)
 			attributes.title = scan.title
 			attributes.contentDescription = scan.scanCategory.title
 			return attributes
 		case let item as ScanRecognizedItem:
-			guard let capture = item.parent,
-			      !item.isDeleted, !capture.isDeleted,
-			      capture.deletedAt == nil,
-			      capture.ocrRevision == capture.imageRevision,
-			      !item.isSuppressed,
-			      let scan = capture.parent, canIndex(scan),
-			      let text = item.effectiveText else { return nil }
+			guard let (scan, text) = Self.searchableLine(item, settings: settings) else { return nil }
 			let attributes = CSSearchableItemAttributeSet(contentType: .text)
 			attributes.title = scan.title
 			attributes.contentDescription = text
@@ -92,7 +94,9 @@ final class ScanSpotlightRepair: NSObject, CSSearchableIndexDelegate {
 	private var started = false
 	private var stopped = false
 	#if DEBUG
+	var fetchFailureForTesting: ((NSManagedObjectContext) -> Error?)?
 	var afterItemsBuiltForTesting: (() -> Void)?
+	var didDeleteOwnedDomainForTesting: ((String) -> Void)?
 	var willIndexItemsForTesting: (([CSSearchableItem]) -> Void)?
 	var enumerationFailureForTesting: ((String) -> Error?)?
 	var retryScheduledForTesting: ((Int, TimeInterval) -> Void)?
@@ -193,6 +197,7 @@ final class ScanSpotlightRepair: NSObject, CSSearchableIndexDelegate {
 		guard started, !stopped, isAppLocked != observedAppLock else { return }
 		observedAppLock = isAppLocked
 		settingsRevision &+= 1
+		publishedSnapshot = nil
 		markDirtyLocked()
 	}
 
@@ -314,7 +319,7 @@ final class ScanSpotlightRepair: NSObject, CSSearchableIndexDelegate {
 		guard deferredPass == nil else { return }
 		publishedSnapshot = nil
 		if let ownedDomain, let ownedIndex {
-			ownedIndex.deleteSearchableItems(withDomainIdentifiers: [ownedDomain]) { _ in }
+			deleteOwnedDomain(ownedDomain, on: ownedIndex) { _ in }
 		}
 		let work = DispatchWorkItem { [weak self] in
 			guard let self else { return }
@@ -339,9 +344,11 @@ final class ScanSpotlightRepair: NSObject, CSSearchableIndexDelegate {
 			finishPass(NSError(domain: "com.yunxin.scanner.spotlight-repair", code: 1, userInfo: [NSLocalizedDescriptionKey: "Expected exactly one persistent store with a UUID"]))
 			return
 		}
-		let sharedDomain = attributes?.domainIdentifier() ?? ScanSpotlightDelegate.sharedDomainIdentifier
 		guard isProtectedDataAvailable else {
-			finishPass(NSError(domain: "com.yunxin.scanner.spotlight-repair", code: 2, userInfo: [NSLocalizedDescriptionKey: "Protected data is unavailable"]))
+			publishedSnapshot = nil
+			deleteOwnedDomain(ownedDomain, on: ownedIndex) { error in
+				self.finishPass(error ?? NSError(domain: "com.yunxin.scanner.spotlight-repair", code: 2, userInfo: [NSLocalizedDescriptionKey: "Protected data is unavailable"]))
+			}
 			return
 		}
 		let targetIndex = requestedIndex ?? ownedIndex
@@ -355,13 +362,13 @@ final class ScanSpotlightRepair: NSObject, CSSearchableIndexDelegate {
 			do {
 				var fingerprint = 0
 				let items: [CSSearchableItem]
-				if case .cleanupOnly = self.mode {
+				if self.mode == .cleanupOnly || self.settings.bool(forKey: "faceIDLockApp") {
 					items = []
 				} else {
-					let objectIDs = try Self.allSearchableObjectIDs(in: self.context)
-					items = objectIDs.compactMap { id -> CSSearchableItem? in
-						guard let object = try? self.context.existingObject(with: id),
-						      let attributeSet = self.attributes?.attributeSet(for: object) else { return nil }
+					let objectIDs = try self.allSearchableObjectIDs()
+					items = try objectIDs.compactMap { id -> CSSearchableItem? in
+						let object = try self.context.existingObject(with: id)
+						guard let attributeSet = self.attributes?.attributeSet(for: object) else { return nil }
 						let identifier = id.uriRepresentation().absoluteString
 						var hasher = Hasher()
 						hasher.combine(identifier)
@@ -384,28 +391,36 @@ final class ScanSpotlightRepair: NSObject, CSSearchableIndexDelegate {
 							return
 						}
 					}
-					self.publishedSnapshot = nil
-					self.deleteOwnedDomain(ownedDomain, on: ownedIndex) { ownedDeleteError in
-						guard self.started, !self.stopped else { self.finishPass(nil); return }
-						if let ownedDeleteError { self.finishPass(ownedDeleteError); return }
-						self.cleanupLegacyIdentifiers(storePrefix: storePrefix, sharedDomain: sharedDomain) { cleanupError in
-							guard self.started, !self.stopped else { self.finishPass(nil); return }
-							if let cleanupError { self.finishPass(cleanupError); return }
-							guard case .rebuild = self.mode else { self.finishPass(nil); return }
-							if targetIndex === ownedIndex {
-								self.indexItems(items, on: targetIndex) { indexError in
-									self.finishPass(indexError)
-								}
-							} else {
-								self.rebuildOwnedDomain(ownedDomain, items: items, on: targetIndex) { rebuildError in
-									self.finishPass(rebuildError)
-								}
-							}
+					self.clearSearchDomains(ownedDomain, on: ownedIndex, storePrefix: storePrefix) {
+						guard case .rebuild = self.mode else { self.finishPass(nil); return }
+						if targetIndex === ownedIndex {
+							self.indexItems(items, on: targetIndex, completion: self.finishPass)
+						} else {
+							self.rebuildOwnedDomain(ownedDomain, items: items, on: targetIndex, completion: self.finishPass)
 						}
 					}
 				}
 			} catch {
-				self.finishPass(error)
+				self.queue.async {
+					self.clearSearchDomains(ownedDomain, on: ownedIndex, storePrefix: storePrefix) {
+						self.finishPass(error)
+					}
+				}
+			}
+		}
+	}
+
+	private func clearSearchDomains(_ domain: String, on index: CSSearchableIndex, storePrefix: String, completion: @escaping () -> Void) {
+		guard started, !stopped else { finishPass(nil); return }
+		publishedSnapshot = nil
+		let sharedDomain = attributes?.domainIdentifier() ?? ScanSpotlightDelegate.sharedDomainIdentifier
+		deleteOwnedDomain(domain, on: index) { error in
+			guard self.started, !self.stopped else { self.finishPass(nil); return }
+			if let error { self.finishPass(error); return }
+			self.cleanupLegacyIdentifiers(storePrefix: storePrefix, sharedDomain: sharedDomain) { error in
+				guard self.started, !self.stopped else { self.finishPass(nil); return }
+				if let error { self.finishPass(error); return }
+				completion()
 			}
 		}
 	}
@@ -432,6 +447,7 @@ final class ScanSpotlightRepair: NSObject, CSSearchableIndexDelegate {
 	private func deleteOwnedDomain(_ domain: String, on index: CSSearchableIndex, completion: @escaping (Error?) -> Void) {
 		#if DEBUG
 		if usesStubbedIndexForTesting {
+			didDeleteOwnedDomainForTesting?(domain)
 			queue.async { completion(nil) }
 			return
 		}
@@ -616,7 +632,10 @@ final class ScanSpotlightRepair: NSObject, CSSearchableIndexDelegate {
 	}
 
 	func allSearchableObjectIDs() throws -> Set<NSManagedObjectID> {
-		try Self.allSearchableObjectIDs(in: context)
+		#if DEBUG
+		if let error = fetchFailureForTesting?(context) { throw error }
+		#endif
+		return try Self.allSearchableObjectIDs(in: context)
 	}
 
 	static func allSearchableObjectIDs(in context: NSManagedObjectContext) throws -> Set<NSManagedObjectID> {
@@ -639,6 +658,8 @@ final class ScanSpotlightRepair: NSObject, CSSearchableIndexDelegate {
 }
 
 struct PersistenceController {
+	private static let currentModel = NSPersistentContainer(name: "scanner").managedObjectModel
+
 	#if DEBUG && targetEnvironment(simulator) && !WIDGET
 	static let shared = makeSharedController(for: ScannerUITestLaunch.configuration)
 
@@ -688,7 +709,7 @@ struct PersistenceController {
 	}
 
 	private init(inMemory: Bool, storeURL: URL?, cloudKitEnabled: Bool, configurationError: NSError?) {
-		container = NSPersistentCloudKitContainer(name: "scanner")
+		container = NSPersistentCloudKitContainer(name: "scanner", managedObjectModel: Self.currentModel)
 		
 		let description = container.persistentStoreDescriptions.first
 		description?.type = NSSQLiteStoreType
@@ -705,13 +726,13 @@ struct PersistenceController {
 		}
 		
 		var failure: NSError? = configurationError
-		var normalizationRequired = false
+		var normalization = StoreNormalization.none
 		var preflightStoreUUID: String?
 		var storePreparationFailed = false
 		var storeLoadFailed = false
 		if let storeURL = description?.url, !inMemory {
 			do {
-				normalizationRequired = try Self.prepareStoreForOpening(at: storeURL, model: container.managedObjectModel, storeUUID: &preflightStoreUUID)
+				normalization = try Self.prepareStoreForOpening(at: storeURL, model: container.managedObjectModel, storeUUID: &preflightStoreUUID)
 			} catch {
 				failure = error as NSError
 				storePreparationFailed = true
@@ -746,8 +767,9 @@ struct PersistenceController {
 				coordinator: container.persistentStoreCoordinator
 			)
 		}
+		let normalizationRequired = normalization != .none
 		if failure == nil, normalizationRequired, let storeURL = description?.url {
-			if let error = normalizeMigratedData() {
+			if let error = normalizeMigratedData(restoreLegacyOCR: normalization == .legacy) {
 				loadError = error
 			} else {
 				do { try Self.writeNormalizationMarker(for: storeURL, model: container.managedObjectModel, coordinator: container.persistentStoreCoordinator) }
@@ -806,20 +828,28 @@ struct PersistenceController {
 		return storeState(coordinator: coordinator) == .durable
 	}
 
-	private static func prepareStoreForOpening(at storeURL: URL, model: NSManagedObjectModel, storeUUID: inout String?) throws -> Bool {
+	private enum StoreNormalization { case none, identifiersOnly, legacy }
+
+	private static func prepareStoreForOpening(at storeURL: URL, model: NSManagedObjectModel, storeUUID: inout String?) throws -> StoreNormalization {
 		let version = model.versionIdentifiers.first.map { String(describing: $0) } ?? "current"
-		guard FileManager.default.fileExists(atPath: storeURL.path) else { return true }
+		guard FileManager.default.fileExists(atPath: storeURL.path) else { return .identifiersOnly }
 		let metadata = try NSPersistentStoreCoordinator.metadataForPersistentStore(ofType: NSSQLiteStoreType, at: storeURL)
 		storeUUID = metadata[NSStoreUUIDKey] as? String
 		let modelMigrationRequired = !model.isConfiguration(withName: nil, compatibleWithStoreMetadata: metadata)
 		if modelMigrationRequired {
 			try createMigrationBackup(at: storeURL, version: version)
 		}
-		guard let storeID = storeUUID else { return true }
-		let markerURL = normalizationMarkerURL(for: storeURL, version: version)
-		let expectedMarker = normalizationMarker(version: version, storeID: storeID)
-		let marker = try? String(contentsOf: markerURL, encoding: .utf8)
-		return modelMigrationRequired || marker != expectedMarker
+		guard let storeID = storeUUID else { return .legacy }
+		func normalized(_ version: String) throws -> Bool {
+			let markerURL = normalizationMarkerURL(for: storeURL, version: version)
+			do {
+				return try Data(contentsOf: markerURL) == Data(normalizationMarker(version: version, storeID: storeID).utf8)
+			} catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+				return false
+			}
+		}
+		if !modelMigrationRequired, try normalized(version) { return .none }
+		return try normalized("v2") ? .identifiersOnly : .legacy
 	}
 
 	private static func createMigrationBackup(at storeURL: URL, version: String) throws {
@@ -875,22 +905,25 @@ struct PersistenceController {
 
 	static func removeMigrationBackups(for storeURL: URL, incompleteOnly: Bool = false) {
 		let directory = storeURL.deletingLastPathComponent()
-		let prefix = "\(storeURL.deletingPathExtension().lastPathComponent).pre-migration-"
+		let prefix = "\(storeURL.deletingPathExtension().lastPathComponent).pre-migration-v"
+		let suffix = "." + (storeURL.pathExtension.isEmpty ? "sqlite" : storeURL.pathExtension)
 		guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return }
-		if incompleteOnly {
-			for marker in names where marker.hasPrefix(prefix) && marker.hasSuffix(".incomplete") {
-				removeMigrationBackupFiles(named: String(marker.dropLast(".incomplete".count)), in: directory)
-			}
-		} else {
-			for name in names where name.hasPrefix(prefix) || name.hasPrefix("." + prefix) {
-				try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
-			}
+		for name in names where name.hasPrefix(prefix) {
+			let incomplete = name.hasSuffix(".incomplete")
+			guard incomplete || !incompleteOnly else { continue }
+			let backup = incomplete ? String(name.dropLast(".incomplete".count)) : name
+			guard backup.hasSuffix(suffix) else { continue }
+			let parts = backup.dropFirst(prefix.count).dropLast(suffix.count).split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+			guard parts.count == 2, UInt(parts[0]) != nil, UUID(uuidString: String(parts[1])) != nil,
+				  let attributes = try? FileManager.default.attributesOfItem(atPath: directory.appendingPathComponent(name).path),
+				  attributes[.type] as? FileAttributeType == .typeRegular else { continue }
+			removeMigrationBackupFiles(named: backup, in: directory)
 		}
 	}
 
 	private static func removeMigrationBackupFiles(named backupName: String, in directory: URL) {
 		let supportName = ".\((backupName as NSString).deletingPathExtension)_SUPPORT"
-		for name in [backupName, backupName + "-wal", backupName + "-shm", backupName + "-journal", supportName, backupName + ".incomplete"] {
+		for name in [backupName + "-wal", backupName + "-shm", backupName + "-journal", supportName, backupName, backupName + ".incomplete"] {
 			try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
 		}
 	}
@@ -982,7 +1015,7 @@ struct PersistenceController {
 		try data.write(to: normalizationMarkerURL(for: storeURL, version: version), options: .atomic)
 	}
 
-	private func normalizeMigratedData() -> NSError? {
+	private func normalizeMigratedData(restoreLegacyOCR: Bool) -> NSError? {
 		let context = container.viewContext
 		var failure: NSError?
 		context.performAndWait {
@@ -995,7 +1028,7 @@ struct PersistenceController {
 				if scan.id == nil { scan.id = UUID(); changed = true }
 				for capture in scan.captures as? Set<ScanCapture> ?? [] {
 					if capture.id == nil { capture.id = UUID(); changed = true }
-					if capture.ocrRevision < 0, !capture.recognizedItemsArray.isEmpty {
+					if restoreLegacyOCR, capture.imageRevision == 0, capture.ocrRevision < 0, !capture.recognizedItemsArray.isEmpty {
 						capture.ocrRevision = capture.imageRevision
 						changed = true
 					}
@@ -1059,7 +1092,7 @@ struct PersistenceController {
 	func scanFromUri(_ uri: URL) -> Scan? {
 		guard let objectID = container.viewContext.persistentStoreCoordinator?.managedObjectID(forURIRepresentation: uri),
 			  let scan = try? container.viewContext.existingObject(with: objectID) as? Scan,
-			  scan.deletedAt == nil, scan.scanCategory != .identity
+			  ScanSpotlightDelegate.canIndex(scan)
 		else {
 			return nil
 		}
@@ -1069,8 +1102,7 @@ struct PersistenceController {
 	func recognizedItemFromUri(_ uri: URL) -> ScanRecognizedItem? {
 		guard let objectID = container.viewContext.persistentStoreCoordinator?.managedObjectID(forURIRepresentation: uri),
 			  let item = try? container.viewContext.existingObject(with: objectID) as? ScanRecognizedItem,
-			  let scan = item.parent?.parent,
-			  scan.deletedAt == nil, scan.scanCategory != .identity
+			  ScanSpotlightDelegate.searchableLine(item) != nil
 		else {
 			return nil
 		}

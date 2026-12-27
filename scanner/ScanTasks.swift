@@ -82,9 +82,10 @@ struct ScanOCRCommitIntent: Codable, Equatable {
 	let expectedContentRevision: Int32
 	let expectedImageRevision: Int32
 	let resultDigest: String
+	var commitID: UUID? = nil
 }
 
-struct ScanTaskCheckpoint: Codable {
+struct ScanTaskCheckpoint: Codable, Equatable {
 	var formatVersion = 1
 	var id: UUID
 	var kind: ScanTaskKind
@@ -110,7 +111,14 @@ struct ScanTaskCheckpoint: Codable {
 	var expectedImageRevisions: [UUID: Int32]? = [:]
 	var pendingOCRCommit: ScanOCRCommitIntent?
 	var requiresFreshOCRConfirmation: Bool? = false
+	var retryEmptyOCRResults: Bool?
 	var limitPerPDF = 40
+
+	func finishedReading(_ source: ScanImportSource) -> Bool {
+		if skippedSourceIndices?.contains(source.selectionIndex) == true { return true }
+		guard let count = source.pageCount, count > 0 else { return false }
+		return source.nextPage == min(count, source.relativePath.lowercased().hasSuffix(".pdf") ? limitPerPDF : 1)
+	}
 
 	func canContinueImportFromHome(destinationExists: Bool) -> Bool {
 		let committedPageExists = !orderedPageReferences.isEmpty || !completedPageIDs.isEmpty
@@ -176,6 +184,7 @@ struct ScanOCRRecoveryIntent {
 
 enum ScanTaskError: LocalizedError {
 	case invalidCheckpoint, invalidPath, missingSource, changedSource, unsupportedSource, lockedPDF, sourceTooLarge, tooManySources, taskStorageLimit, rootStorageLimit, insufficientDiskSpace, missingDestination, destinationRecoveryUncertain, editedPage, duplicatePage, notDurableStore, acquisitionIncomplete
+	case pendingImportOCR
 
 	var isStorageLimit: Bool {
 		switch self {
@@ -207,9 +216,10 @@ enum ScanTaskError: LocalizedError {
 		case .missingDestination: return L10n.t("目标扫描件已不存在，未恢复已删除内容。", "The destination scan no longer exists. Deleted content was not restored.")
 		case .destinationRecoveryUncertain: return L10n.t("首张页面的保存结果无法确认，任务不会自动重建旧扫描件。请从原始来源新建一次导入。", "The first-page save outcome is uncertain, so this task will not recreate the old scan. Start a new import from the original sources.")
 		case .editedPage: return L10n.t("任务中的页面已被编辑或删除，未覆盖现有内容。", "A task page was edited or deleted. Existing content was not overwritten.")
-		case .duplicatePage: return L10n.t("发现重复任务页，已暂停以保护扫描件。", "A duplicate task page was found. The task paused to protect the scan.")
+		case .duplicatePage: return L10n.t("发现重复的扫描件或页面标识，已暂停以保护扫描件。", "A duplicate scan or page identifier was found. The task paused to protect the scan.")
 		case .notDurableStore: return L10n.t("本机资料库当前无法持久保存。", "The local library cannot currently save changes durably.")
 		case .acquisitionIncomplete: return L10n.t("部分来源尚未获取，请重新选择缺少的项目。", "Some sources were not acquired. Select the missing items again to continue.")
+		case .pendingImportOCR: return L10n.t("这条识别记录用于核对未完成的导入。请先恢复对应导入，或确认放弃该导入后再清除识别任务。", "An unfinished import needs this recognition record. Resume or discard that import before clearing this task.")
 		}
 	}
 }
@@ -266,6 +276,7 @@ final class ScanTaskStore: @unchecked Sendable {
 	// ponytail: one process-wide lock keeps staging and recovery atomic across store instances;
 	// use per-root locks only if independent import roots need concurrent writes.
 	private static let storageLock = NSRecursiveLock()
+	private static let liveLock = NSLock()
 	private static let quarantinePrefix = ".corrupt-"
 	private var lock: NSRecursiveLock { Self.storageLock }
 	private static var liveTaskIDs = Set<UUID>()
@@ -333,7 +344,7 @@ final class ScanTaskStore: @unchecked Sendable {
 			} catch {
 				// Remove only an empty directory created by this save. Keep any surviving files.
 				if !directoryExists {
-					_ = directory.withUnsafeFileSystemRepresentation { path in path.map { rmdir($0) } }
+					_ = removeEmptyDirectory(directory)
 				}
 				throw error
 			}
@@ -343,13 +354,15 @@ final class ScanTaskStore: @unchecked Sendable {
 	static func setLive(_ ids: Set<UUID>, _ live: Bool) {
 		guard !ids.isEmpty else { return }
 		storageLock.withLock {
-			if live { liveTaskIDs.formUnion(ids) } else { liveTaskIDs.subtract(ids) }
+			liveLock.withLock {
+				if live { liveTaskIDs.formUnion(ids) } else { liveTaskIDs.subtract(ids) }
+			}
 		}
 		NotificationCenter.default.post(name: .scanTaskDidChange, object: nil)
 	}
 
 	static func isLive(_ id: UUID) -> Bool {
-		storageLock.withLock { liveTaskIDs.contains(id) }
+		liveLock.withLock { liveTaskIDs.contains(id) }
 	}
 
 	func loadPending() throws -> [ScanTaskCheckpoint] {
@@ -363,11 +376,11 @@ final class ScanTaskStore: @unchecked Sendable {
 				}
 				// Older builds marked completion before associating the package item.
 				// Keep those sources so a resume can finish that last operation.
-				if (checkpoint.state == .running && !Self.liveTaskIDs.contains(checkpoint.id)) || checkpoint.state == .completed {
+				if (checkpoint.state == .running && !Self.isLive(checkpoint.id)) || checkpoint.state == .completed {
 					checkpoint.state = .paused
 					try save(checkpoint)
 				}
-				try removeOrphanedSources(in: checkpoint)
+				if checkpoint.kind == .importFiles { try removeOrphanedSources(in: checkpoint) }
 				result.append(checkpoint)
 			}
 			return result.sorted { $0.id.uuidString < $1.id.uuidString }
@@ -404,10 +417,19 @@ final class ScanTaskStore: @unchecked Sendable {
 		try lock.withLock {
 			let directory = taskDirectory(id)
 			if try isOwnedDirectoryPresent(rootURL), try isOwnedDirectoryPresent(directory) {
-				try fileManager.removeItem(at: directory)
+				if try readCheckpoint(in: directory, taskID: id).kind == .ocr {
+					try fileManager.removeItem(at: directory.appendingPathComponent("manifest.json"))
+					if !removeEmptyDirectory(directory) { try quarantine(directory, taskID: id) }
+				} else {
+					try fileManager.removeItem(at: directory)
+				}
 			}
 			NotificationCenter.default.post(name: .scanTaskDidChange, object: id)
 		}
+	}
+
+	private func removeEmptyDirectory(_ directory: URL) -> Bool {
+		directory.withUnsafeFileSystemRepresentation { path in path.map { rmdir($0) == 0 } ?? false }
 	}
 
 	func checkpoint(id: UUID) throws -> ScanTaskCheckpoint {
@@ -420,8 +442,62 @@ final class ScanTaskStore: @unchecked Sendable {
 
 	func discardOCRRecovery(_ intent: ScanOCRRecoveryIntent) throws {
 		try lock.withLock {
-			guard intent.matches(try checkpoint(id: intent.taskID)) else { throw ScanTaskError.invalidCheckpoint }
-			try remove(id: intent.taskID)
+			let current = try checkpoint(id: intent.taskID)
+			guard intent.matches(current) else { throw ScanTaskError.invalidCheckpoint }
+			try discardPendingOCR(current)
+		}
+	}
+
+	func discardPendingOCR(_ expected: ScanTaskCheckpoint) throws {
+		try lock.withLock {
+			guard expected.kind == .ocr, expected.sources.isEmpty, expected.state != .running, expected.state != .completed,
+				!Self.isLive(expected.id), try checkpoint(id: expected.id) == expected,
+				try childURLs(in: taskDirectory(expected.id), includingPropertiesForKeys: []).allSatisfy({ $0.lastPathComponent == "manifest.json" }) else { throw ScanTaskError.invalidCheckpoint }
+			if let pending = expected.pendingOCRCommit, pending.expectedContentRevision > 0,
+				try stagingInventory(includeCheckpoints: true).checkpoints.contains(where: {
+					$0.kind == .importFiles && $0.destinationScanID == expected.destinationScanID &&
+						$0.expectedContentRevisions[pending.pageID] == pending.expectedContentRevision
+				}) { throw ScanTaskError.pendingImportOCR }
+			try remove(id: expected.id)
+		}
+	}
+
+	func reconcileImportBeforeOCR(for page: ScanCapture) throws {
+		try recordImportOCR(for: page, previousContentRevision: nil)
+	}
+
+	func recordImportOCR(for page: ScanCapture, previousContentRevision: Int32?) throws {
+		guard let taskID = page.importTaskID, let sourceID = page.importSourceID, let pageID = page.id,
+			let scanID = page.parent?.id, page.parent?.deletedAt == nil, page.deletedAt == nil, !page.isDeleted,
+			page.imageRevision == 0, page.ocrRevision == 0, page.rotationQuarterTurns == 0,
+			page.contentRevision > 0 else { return }
+		let revision = page.contentRevision
+		try lock.withLock {
+			guard try isOwnedDirectoryPresent(rootURL), try isOwnedDirectoryPresent(taskDirectory(taskID)) else { return }
+			var task = try checkpoint(id: taskID)
+			let expected = task.expectedContentRevisions[pageID] ?? 0
+			guard task.kind == .importFiles, task.destinationScanID == scanID, task.state != .completed,
+				task.sources.contains(where: { $0.id == sourceID }), expected == revision - 1, !page.hasManualOCR else { return }
+			if let previousContentRevision {
+				guard expected == previousContentRevision else { return }
+			} else {
+				guard try confirmsImportOCR(for: page, expected: expected) else { return }
+			}
+			task.expectedContentRevisions[pageID] = revision
+			try save(task)
+		}
+	}
+
+	fileprivate func confirmsImportOCR(for page: ScanCapture, expected: Int32) throws -> Bool {
+		guard expected < Int32.max, page.contentRevision == expected + 1 else { return false }
+		if expected == 0 { return true }
+		return try lock.withLock {
+			try stagingInventory(includeCheckpoints: true).checkpoints.contains { task in
+				guard task.kind == .ocr, task.state != .completed, task.sources.isEmpty, task.destinationScanID == page.parent?.id,
+					let pending = task.pendingOCRCommit, pending.pageID == page.id, !task.completedPageIDs.contains(pending.pageID),
+					pending.expectedContentRevision == expected else { return false }
+				return OcrQueue.matchesCommittedOCR(pending, page: page)
+			}
 		}
 	}
 
@@ -507,6 +583,7 @@ final class ScanTaskStore: @unchecked Sendable {
 
 	func missingSources(in checkpoint: ScanTaskCheckpoint) -> [ScanImportSource] {
 		checkpoint.sources.filter { source in
+			guard !checkpoint.finishedReading(source) else { return false }
 			do { _ = try sourceURL(for: source, taskID: checkpoint.id); return false }
 			catch { return true }
 		}
@@ -525,7 +602,8 @@ final class ScanTaskStore: @unchecked Sendable {
 	private func replaceMissingSource(_ sourceID: UUID, in taskID: UUID, expectedByteCount: Int64, write: (URL) throws -> Void) throws {
 		try lock.withLock {
 			let task = try checkpoint(id: taskID)
-			guard let source = task.sources.first(where: { $0.id == sourceID }) else { throw ScanTaskError.invalidCheckpoint }
+			guard task.kind == .importFiles, task.state != .completed, !Self.isLive(taskID),
+				let source = task.sources.first(where: { $0.id == sourceID }), !task.finishedReading(source) else { throw ScanTaskError.invalidCheckpoint }
 			guard (try? sourceURL(for: source, taskID: taskID)) == nil else { throw ScanTaskError.invalidCheckpoint }
 			try requireStagingBudget(taskID: taskID, checkpoint: task, incomingBytes: expectedByteCount, replacingSource: source)
 			let finalURL = taskDirectory(taskID).appendingPathComponent(source.relativePath)
@@ -535,8 +613,11 @@ final class ScanTaskStore: @unchecked Sendable {
 			let size = try temporaryURL.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
 			guard try isRegularFileWithoutSymlink(temporaryURL), try Self.sha256(temporaryURL) == source.sha256,
 				Int64(size) == source.byteCount else { throw ScanTaskError.changedSource }
-			if fileManager.fileExists(atPath: finalURL.path) { try fileManager.removeItem(at: finalURL) }
-			try fileManager.moveItem(at: temporaryURL, to: finalURL)
+			if fileManager.fileExists(atPath: finalURL.path) {
+				_ = try fileManager.replaceItemAt(finalURL, withItemAt: temporaryURL)
+			} else {
+				try fileManager.moveItem(at: temporaryURL, to: finalURL)
+			}
 		}
 	}
 
@@ -562,7 +643,8 @@ final class ScanTaskStore: @unchecked Sendable {
 		try lock.withLock {
 			guard selectionIndex >= 0, isSafeExtension(fileExtension) else { throw ScanTaskError.invalidCheckpoint }
 			var task = try checkpoint(id: taskID)
-			guard selectionIndex < task.requestedSourceCount,
+			guard task.kind == .importFiles, task.state != .completed, task.state != .running,
+				task.missingSelectionIndices?.contains(selectionIndex) == true, selectionIndex < task.requestedSourceCount,
 				!task.sources.contains(where: { $0.selectionIndex == selectionIndex }),
 				!(task.skippedAcquisitionIndices ?? []).contains(selectionIndex) else { throw ScanTaskError.invalidCheckpoint }
 			guard task.sources.count < storageLimits.maximumSourceCount else { throw ScanTaskError.tooManySources }
@@ -1021,6 +1103,8 @@ enum ScanPhotoImportTemporaryStorage {
 
 struct ScanTaskRunResult {
 	let scanID: UUID?
+	let grant: ScanAccessGrant?
+	let requiresExistingDestination: Bool
 	let importedPages: Int
 	let droppedPages: Int
 	let droppedSources: Int
@@ -1063,7 +1147,9 @@ extension ScanImport {
 			let category = ScanCategory(rawValue: checkpoint.category) else { throw ScanTaskError.invalidCheckpoint }
 		try await access.authorizeLibrary(reason: L10n.t("继续导入扫描件", "Continue importing scans"))
 		var targetScan = try findScan(destinationScanID, in: context)
-		if let targetScan, targetScan.isDeleted || targetScan.deletedAt != nil { throw ScanTaskError.missingDestination }
+		if targetScan != nil && !checkpoint.requiresExistingDestination && !checkpoint.firstPageCommitInFlight && checkpoint.orderedPageReferences.isEmpty {
+			throw ScanTaskError.duplicatePage
+		}
 		if targetScan == nil && checkpoint.firstPageCommitInFlight { throw ScanTaskError.destinationRecoveryUncertain }
 		if targetScan == nil && (checkpoint.requiresExistingDestination || !checkpoint.orderedPageReferences.isEmpty || !checkpoint.completedPageIDs.isEmpty) {
 			throw ScanTaskError.missingDestination
@@ -1078,15 +1164,27 @@ extension ScanImport {
 			}
 		}
 
-		checkpoint = try store.checkpoint(id: id)
-		try reconcile(&checkpoint, store: store, context: context, destinationScanID: destinationScanID)
+		try Task.checkCancellation()
+		let verification = try ScanExportService.verificationContext(for: context)
+		if let targetScan {
+			guard let saved = try findScan(destinationScanID, in: verification), saved.objectID == targetScan.objectID,
+				let grant else { throw ScanTaskError.missingDestination }
+			try access.validate(grant, scans: [saved])
+		}
+		try store.update(id) { task in
+			guard task.kind == .importFiles, task.destinationScanID == destinationScanID, task.category == checkpoint.category,
+				task.requiresExistingDestination == checkpoint.requiresExistingDestination else { throw ScanTaskError.invalidCheckpoint }
+			try reconcile(&task, store: store, context: context, destinationScanID: destinationScanID)
+			if targetScan != nil {
+				try reconcile(&task, store: store, context: verification, destinationScanID: destinationScanID)
+			}
+			checkpoint = task
+		}
 		if !(checkpoint.missingSelectionIndices ?? []).isEmpty {
-			checkpoint.state = .paused
-			try store.save(checkpoint)
+			try store.update(id) { $0.state = .paused }
 			throw ScanTaskError.acquisitionIncomplete
 		}
-		checkpoint.state = .running
-		try store.save(checkpoint)
+		try store.update(id) { $0.state = .running }
 		var importedCount = checkpoint.orderedPageReferences.count
 		var droppedCount = checkpoint.sources.reduce(0) { $0 + $1.skippedPages.count }
 		var skippedOverLimit = 0
@@ -1096,6 +1194,11 @@ extension ScanImport {
 		for source in checkpoint.sources {
 			if droppedSourceIndices.contains(source.selectionIndex) {
 				totalCount += 1
+				continue
+			}
+			if checkpoint.finishedReading(source), let pageCount = source.pageCount {
+				totalCount += pageCount
+				skippedOverLimit += max(0, pageCount - checkpoint.limitPerPDF)
 				continue
 			}
 			let url = try await checkedSourceURL(source, taskID: checkpoint.id, store: store)
@@ -1130,7 +1233,7 @@ extension ScanImport {
 			try Task.checkCancellation()
 			checkpoint = try store.checkpoint(id: id)
 			let source = checkpoint.sources[sourceIndex]
-			if droppedSourceIndices.contains(source.selectionIndex) { continue }
+			if checkpoint.finishedReading(source) { continue }
 			let url = try await checkedSourceURL(source, taskID: id, store: store)
 			let pageCount = try await detachedPageCount(at: url, source: source)
 			let eligibleCount = isPDF(url) ? min(pageCount, checkpoint.limitPerPDF) : min(pageCount, 1)
@@ -1144,6 +1247,7 @@ extension ScanImport {
 				let prepared = await withTaskCancellationHandler(operation: { await decoder.value }, onCancel: { decoder.cancel() })
 				try Task.checkCancellation()
 				guard let prepared else {
+					_ = try await checkedSourceURL(source, taskID: id, store: store)
 					try store.update(id) { task in
 						guard let current = task.sources.firstIndex(where: { $0.id == source.id }) else { throw ScanTaskError.invalidCheckpoint }
 						task.sources[current].skippedPages.append(pageIndex)
@@ -1174,7 +1278,7 @@ extension ScanImport {
 					try store.update(id) { $0.firstPageCommitInFlight = true }
 					checkpoint = try store.checkpoint(id: id)
 				}
-				let mustFindTarget = !mayCreateDestinationNow
+				guard mayCreateDestinationNow || targetScan != nil else { throw ScanTaskError.missingDestination }
 				let expectedLocked = targetScan?.locked ?? false
 				let savedPage: ScanTaskCommittedPage
 				do {
@@ -1188,7 +1292,7 @@ extension ScanImport {
 						categoryRawValue: category.rawValue,
 						pageID: pageID,
 						prepared: prepared,
-						mustFindTarget: mustFindTarget,
+						expectedObjectID: targetScan?.objectID,
 						expectedLocked: expectedLocked
 					)
 				} catch {
@@ -1200,7 +1304,7 @@ extension ScanImport {
 				try store.update(id) { task in
 					task.orderedPageReferences.append(ScanPageReference(scanID: destinationScanID, pageID: savedPage.id))
 					task.completedPageIDs.insert(savedPage.id)
-					task.expectedContentRevisions[savedPage.id] = savedPage.contentRevision
+					if task.expectedContentRevisions[savedPage.id] == nil { task.expectedContentRevisions[savedPage.id] = savedPage.contentRevision }
 					task.firstPageCommitInFlight = false
 					guard let index = task.sources.firstIndex(where: { $0.id == source.id }) else { throw ScanTaskError.invalidCheckpoint }
 					task.sources[index].nextPage = pageIndex + 1
@@ -1208,9 +1312,13 @@ extension ScanImport {
 				importedCount = checkpoint.orderedPageReferences.count + (checkpoint.orderedPageReferences.contains(where: { $0.pageID == savedPage.id }) ? 0 : 1)
 				handledCount += 1
 				progress(handledCount, totalCount, importedCount)
+				#if DEBUG && targetEnvironment(simulator)
+				if importedCount == 1 { try await ScannerUITestHold.untilCancelled(.taskRecovery) }
+				#endif
 				checkpoint = try store.checkpoint(id: id)
-				targetScan = try findScan(destinationScanID, in: context)
-				if targetScan != nil, grant == nil, let targetScan {
+				if targetScan == nil {
+					targetScan = try findScan(destinationScanID, in: context)
+					guard let targetScan else { throw ScanTaskError.missingDestination }
 					grant = try await access.authorize(scans: [targetScan], reason: L10n.t("继续导入扫描件", "Continue importing scans"))
 				}
 			}
@@ -1222,28 +1330,35 @@ extension ScanImport {
 			}
 			throw ScanTaskError.lockedPDF
 		}
+		try Task.checkCancellation()
+		guard let scan = try findScan(destinationScanID, in: context), scan.objectID == targetScan?.objectID,
+			let grant else { throw ScanTaskError.missingDestination }
+		try access.validate(grant, scans: [scan])
 		var associationSucceeded: Bool?
 		if let packageItemID = checkpoint.packageItemID {
-			guard let targetScan = try findScan(destinationScanID, in: context) else { throw ScanTaskError.missingDestination }
-			associationSucceeded = Self.associate(scan: targetScan, packageItemID: packageItemID, context: context)
+			associationSucceeded = Self.associate(scan: scan, packageItemID: packageItemID, context: context)
 		}
 		if associationSucceeded == false {
-			checkpoint.state = .paused
-			try store.save(checkpoint)
+			try store.update(id) { $0.state = .paused }
 		} else {
-			checkpoint.packageItemID = nil
-			checkpoint.state = .completed
-			try store.save(checkpoint)
+			try store.update(id) { task in
+				task.packageItemID = nil
+				task.state = .completed
+			}
 			try store.remove(id: id)
 		}
-		return ScanTaskRunResult(scanID: destinationScanID, importedPages: importedCount, droppedPages: droppedCount, droppedSources: droppedSourceIndices.count, skippedOverLimit: skippedOverLimit, missingAcquisitionCount: checkpoint.missingAcquisitionCount, packageAssociationSucceeded: associationSucceeded)
+		return ScanTaskRunResult(scanID: destinationScanID, grant: grant, requiresExistingDestination: checkpoint.requiresExistingDestination, importedPages: importedCount, droppedPages: droppedCount, droppedSources: droppedSourceIndices.count, skippedOverLimit: skippedOverLimit, missingAcquisitionCount: checkpoint.missingAcquisitionCount, packageAssociationSucceeded: associationSucceeded)
 	}
 
 	nonisolated private static func findScan(_ id: UUID, in context: NSManagedObjectContext) throws -> Scan? {
 		let request = NSFetchRequest<Scan>(entityName: "Scan")
 		request.predicate = NSPredicate(format: "id == %@", id as NSUUID)
 		request.fetchLimit = 1
-		return try context.fetch(request).first
+		guard let scan = try context.fetch(request).first else { return nil }
+		guard !scan.isDeleted, scan.deletedAt == nil else { throw ScanTaskError.missingDestination }
+		do { _ = try ScanPageIdentityValidation.activeReferences(for: scan) }
+		catch ScanPageIdentityError.invalid { throw ScanTaskError.duplicatePage }
+		return scan
 	}
 
 	nonisolated private static func findImportPage(taskID: UUID, sourceID: UUID, pageIndex: Int, in context: NSManagedObjectContext) throws -> [ScanCapture] {
@@ -1262,23 +1377,17 @@ extension ScanImport {
 		categoryRawValue: String,
 		pageID: UUID,
 		prepared: PreparedPage,
-		mustFindTarget: Bool,
+		expectedObjectID: NSManagedObjectID?,
 		expectedLocked: Bool
 	) throws -> ScanTaskCommittedPage {
 		try Task.checkCancellation()
 		return try ScanPageTransaction.perform(coordinator: coordinator, mergingInto: [context]) { transaction -> ScanTaskCommittedPage in
-			let existing = try findImportPage(taskID: taskID, sourceID: sourceID, pageIndex: pageIndex, in: transaction)
-			if !existing.isEmpty {
-				guard existing.count == 1, let page = existing.first, page.parent?.id == destinationScanID,
-					page.deletedAt == nil, page.parent?.locked == expectedLocked, page.contentRevision == 0, let existingID = page.id else { throw ScanTaskError.editedPage }
-				return ScanTaskCommittedPage(id: existingID, contentRevision: page.contentRevision)
-			}
 			let scan: Scan
 			if let found = try findScan(destinationScanID, in: transaction) {
-				guard mustFindTarget else { throw ScanTaskError.missingDestination }
+				guard found.objectID == expectedObjectID else { throw ScanTaskError.missingDestination }
 				scan = found
 			} else {
-				guard !mustFindTarget else { throw ScanTaskError.missingDestination }
+				guard expectedObjectID == nil else { throw ScanTaskError.missingDestination }
 				let created = try ScanPageTransaction.insert(Scan.self, into: transaction)
 				created.createDefaults()
 				created.id = destinationScanID
@@ -1287,6 +1396,9 @@ extension ScanImport {
 			}
 			guard scan.deletedAt == nil else { throw ScanTaskError.missingDestination }
 			guard scan.locked == expectedLocked else { throw ScanAccessError.denied }
+			guard try findImportPage(taskID: taskID, sourceID: sourceID, pageIndex: pageIndex, in: transaction).isEmpty else {
+				throw ScanTaskError.duplicatePage
+			}
 			let next = (scan.captures as? Set<ScanCapture> ?? []).map(\.order).max().map(Int64.init).map { $0 + 1 } ?? 0
 			guard next <= Int64(Int32.max) else { throw ScanPageEditError.overflow }
 			let page = try ScanPageTransaction.insert(ScanCapture.self, into: transaction)
@@ -1299,6 +1411,7 @@ extension ScanImport {
 			page.setValue(sourceID, forKey: "importSourceID")
 			page.setValue(Int32(pageIndex), forKey: "importPageIndex")
 			scan.addToCaptures(page)
+			scan.invalidateReceiptConfirmation()
 			scan.lastUpdate = Date()
 			return ScanTaskCommittedPage(id: pageID, contentRevision: page.contentRevision)
 		}
@@ -1307,46 +1420,58 @@ extension ScanImport {
 	private static func reconcile(_ checkpoint: inout ScanTaskCheckpoint, store: ScanTaskStore, context: NSManagedObjectContext, destinationScanID: UUID) throws {
 		let request = NSFetchRequest<ScanCapture>(entityName: "ScanCapture")
 		request.predicate = NSPredicate(format: "importTaskID == %@", checkpoint.id as NSUUID)
+		request.sortDescriptors = [NSSortDescriptor(key: "order", ascending: true)]
 		let rows = try context.fetch(request)
-		var keyed: [String: ScanCapture] = [:]
-		for page in rows {
-			guard let sourceID = page.value(forKey: "importSourceID") as? UUID,
-				let rawIndex = page.value(forKey: "importPageIndex") as? NSNumber,
-				page.parent?.id == destinationScanID,
-				page.parent?.deletedAt == nil,
-				let pageID = page.id, page.deletedAt == nil else { throw ScanTaskError.editedPage }
-			let key = "\(sourceID.uuidString):\(rawIndex.intValue)"
-			guard keyed[key] == nil else { throw ScanTaskError.duplicatePage }
-			keyed[key] = page
-			let expected = checkpoint.expectedContentRevisions[pageID]
-			if let expected, page.contentRevision != expected { throw ScanTaskError.editedPage }
-			if expected == nil, page.contentRevision != 0 { throw ScanTaskError.editedPage }
-			if !checkpoint.completedPageIDs.contains(pageID) {
+		if checkpoint.firstPageCommitInFlight && rows.isEmpty { throw ScanTaskError.destinationRecoveryUncertain }
+		let recorded = checkpoint.orderedPageReferences.map(\.pageID)
+		guard checkpoint.completedPageIDs == Set(recorded), recorded.count == checkpoint.completedPageIDs.count else { throw ScanTaskError.invalidCheckpoint }
+		guard rows.count >= recorded.count else { throw ScanTaskError.editedPage }
+		var imported: [UUID: Set<Int>] = [:]
+		for (offset, page) in rows.enumerated() {
+			let index = Int(page.importPageIndex)
+			guard let sourceID = page.importSourceID,
+				let sourceIndex = checkpoint.sources.firstIndex(where: { $0.id == sourceID }),
+				page.parent?.id == destinationScanID, page.parent?.deletedAt == nil,
+				let pageID = page.id, page.deletedAt == nil, !page.isDeleted,
+				page.imageRevision == 0, page.rotationQuarterTurns == 0 else { throw ScanTaskError.editedPage }
+			let source = checkpoint.sources[sourceIndex]
+			guard index >= 0, index < (source.pageCount ?? 0), index < checkpoint.limitPerPDF,
+				!source.skippedPages.contains(index), checkpoint.skippedSourceIndices?.contains(source.selectionIndex) != true,
+				imported[sourceID, default: []].insert(index).inserted else { throw ScanTaskError.duplicatePage }
+			let expected = checkpoint.expectedContentRevisions[pageID] ?? 0
+			guard page.ocrRevision == (page.contentRevision == 0 ? -1 : 0), !page.hasManualOCR else { throw ScanTaskError.editedPage }
+			if page.contentRevision != expected {
+				guard try store.confirmsImportOCR(for: page, expected: expected) else { throw ScanTaskError.editedPage }
+			}
+			if offset < recorded.count {
+				guard recorded[offset] == pageID, index < source.nextPage, checkpoint.expectedContentRevisions[pageID] != nil else { throw ScanTaskError.editedPage }
+			} else {
+				guard offset == recorded.count, index == source.nextPage,
+					checkpoint.completedPageIDs.insert(pageID).inserted else { throw ScanTaskError.duplicatePage }
 				checkpoint.orderedPageReferences.append(ScanPageReference(scanID: destinationScanID, pageID: pageID))
-				checkpoint.completedPageIDs.insert(pageID)
-				checkpoint.expectedContentRevisions[pageID] = page.contentRevision
+				checkpoint.sources[sourceIndex].nextPage = index + 1
 			}
+			checkpoint.expectedContentRevisions[pageID] = page.contentRevision
 			checkpoint.firstPageCommitInFlight = false
-			if let sourceIndex = checkpoint.sources.firstIndex(where: { $0.id == sourceID }) {
-				checkpoint.sources[sourceIndex].nextPage = max(checkpoint.sources[sourceIndex].nextPage, rawIndex.intValue + 1)
-			}
 		}
-		for reference in checkpoint.orderedPageReferences {
+		for source in checkpoint.sources {
+			let skipped = Set(source.skippedPages)
+			guard skipped.count == source.skippedPages.count, skipped.allSatisfy({ $0 >= 0 && $0 < source.nextPage }),
+				(imported[source.id]?.count ?? 0) + skipped.count == source.nextPage else { throw ScanTaskError.invalidCheckpoint }
+		}
+		if !rows.isEmpty {
 			let pageRequest = NSFetchRequest<ScanCapture>(entityName: "ScanCapture")
-			pageRequest.predicate = NSPredicate(format: "id == %@", reference.pageID as NSUUID)
-			pageRequest.fetchLimit = 1
-			guard checkpoint.completedPageIDs.contains(reference.pageID), let page = try context.fetch(pageRequest).first, page.deletedAt == nil,
-				checkpoint.expectedContentRevisions[reference.pageID] == page.contentRevision else { throw ScanTaskError.editedPage }
+			pageRequest.predicate = NSPredicate(format: "id IN %@", Array(checkpoint.completedPageIDs) as NSArray)
+			guard try context.count(for: pageRequest) == rows.count else { throw ScanTaskError.duplicatePage }
 		}
-		guard checkpoint.completedPageIDs == Set(checkpoint.orderedPageReferences.map(\.pageID)) else { throw ScanTaskError.invalidCheckpoint }
-		try store.save(checkpoint)
 	}
 
 	private static func associate(scan: Scan, packageItemID: UUID, context: NSManagedObjectContext) -> Bool {
 		let request = NSFetchRequest<ScanPackageItem>(entityName: "ScanPackageItem")
 		request.predicate = NSPredicate(format: "id == %@", packageItemID as NSUUID)
-		request.fetchLimit = 1
-		guard let item = (try? context.fetch(request))?.first, !item.isDeleted, item.package != nil else { return false }
+		request.fetchLimit = 2
+		guard let items = try? context.fetch(request), items.count == 1, let item = items.first,
+			!item.isDeleted, !item.isInserted, item.package != nil else { return false }
 		if item.sourcesArray.contains(where: { !$0.isDeleted && !$0.isInserted && $0.scan?.objectID == scan.objectID }) { return true }
 		do {
 			try ScanPackageImportTarget.associateSavedScan(scan, itemID: item.objectID, in: context)

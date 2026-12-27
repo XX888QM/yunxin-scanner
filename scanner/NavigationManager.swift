@@ -14,18 +14,27 @@ class NavigationManager: ObservableObject {
 	@Published var requestedClassicScan: Bool = false
 	@Published var scanRequestID: Int = 0
 
-	func openApp() {
+	@MainActor
+	@discardableResult
+	func openApp() -> Bool {
 		// Open to Scans view
+		guard SettingsStore.shared.privacyAccepted else { return false }
+		requestedClassicScan = false
+		AppState.shared.openScan = nil
+		AppState.shared.viewState = .Home
+		return true
 	}
-	func openClassic() {
-		DispatchQueue.main.async {
-			#if !WIDGET
-			AppState.shared.openScan = nil
-			AppState.shared.pendingCategory = .office
-			AppState.shared.viewState = .Page
-			#endif
-			self.requestedClassicScan = true
-			self.scanRequestID += 1
-		}
+	@MainActor
+	@discardableResult
+	func openClassic() -> Bool {
+		guard SettingsStore.shared.privacyAccepted else { return false }
+		#if !WIDGET
+		AppState.shared.openScan = nil
+		AppState.shared.pendingCategory = .office
+		AppState.shared.viewState = .Page
+		#endif
+		requestedClassicScan = true
+		scanRequestID += 1
+		return true
 	}
 }
