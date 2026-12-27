@@ -1,0 +1,29 @@
+name: iOS CI
+
+on: push
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: macos-26
+    timeout-minutes: 75
+    env:
+      DESTINATION: platform=iOS Simulator,name=iPhone 17 Pro Max,OS=latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Build app, widget and tests
+        run: |
+          xcodebuild -version
+          xcodebuild build-for-testing -project YunxinScanner.xcodeproj -scheme scanner \
+            -configuration Debug -destination "$DESTINATION"
+
+      - name: Run unit and UI tests
+        run: |
+          defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool false
+          xcodebuild test-without-building -project YunxinScanner.xcodeproj -scheme scanner \
+            -configuration Debug -destination "$DESTINATION" -parallel-testing-enabled NO
