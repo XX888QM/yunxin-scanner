@@ -214,8 +214,14 @@ final class scannerUITests: XCTestCase {
 		let englishPrinterChooser = app.staticTexts["No Printer Selected"]
 		XCTAssertTrue(printerChooser.waitForExistence(timeout: 10) || englishPrinterChooser.waitForExistence(timeout: 3), "The real AirPrint printer chooser must open, without selecting a printer or starting a print job.")
 		attachScreenshot(named: "Task12 AirPrint Panel Open")
-		let printCancel = app.buttons.matching(NSPredicate(format: "label IN %@", ["Cancel", "取消"])).firstMatch
-		if printCancel.waitForExistence(timeout: 2) { printCancel.tap() } else { app.swipeDown() }
+		let printNavBar = app.navigationBars.matching(NSPredicate(format: "identifier IN %@", ["选项", "Options"])).firstMatch
+		let printClose = printNavBar.buttons.matching(NSPredicate(format: "label IN %@ AND identifier != %@", ["关闭", "Close"], "export.close")).firstMatch
+		if printNavBar.waitForExistence(timeout: 2), printClose.waitForExistence(timeout: 2) {
+			printClose.tap()
+		} else {
+			let printCancel = app.buttons.matching(NSPredicate(format: "label IN %@", ["Cancel", "取消"])).firstMatch
+			if printCancel.waitForExistence(timeout: 2) { printCancel.tap() } else { app.swipeDown() }
+		}
 		let printDismissed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: printerChooser.exists ? printerChooser : englishPrinterChooser)
 		XCTAssertEqual(XCTWaiter.wait(for: [printDismissed], timeout: 5), .completed, "Canceling AirPrint must dismiss its native printer chooser.")
 		XCTAssertTrue(filename.waitForExistence(timeout: 10), "Canceling AirPrint must return to the same export result.")
