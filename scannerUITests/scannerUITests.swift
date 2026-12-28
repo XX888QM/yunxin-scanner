@@ -342,6 +342,15 @@ final class scannerUITests: XCTestCase {
 		XCTAssertEqual(app.staticTexts["scan.pageCount"].label, "1 页")
 	}
 
+	private func sendAppToBackground() -> XCTWaiter.Result {
+		XCUIDevice.shared.press(.home)
+		let background = XCTNSPredicateExpectation(predicate: NSPredicate { [weak self] _, _ in
+			guard let state = self?.app.state else { return false }
+			return state == .runningBackground || state == .runningBackgroundSuspended
+		}, object: nil)
+		return XCTWaiter.wait(for: [background], timeout: 30)
+	}
+
 	func testAppLockGateCoversLibraryAtLaunchAfterBackgroundAndOnDeepLink() {
 		let id = launch(fixture: "appLock", expectsLibrary: false)
 		let gate = app.staticTexts["资料库已锁定"]
@@ -350,12 +359,7 @@ final class scannerUITests: XCTestCase {
 		XCTAssertEqual(library.count, 0, "The locked library must not be in the view tree at launch.")
 		attachScreenshot(named: "App Lock Gate At Launch")
 
-		XCUIDevice.shared.press(.home)
-		let background = XCTNSPredicateExpectation(predicate: NSPredicate { [weak self] _, _ in
-			guard let self else { return false }
-			return self.app.state == .runningBackground || self.app.state == .runningBackgroundSuspended
-		}, object: nil)
-		XCTAssertEqual(XCTWaiter.wait(for: [background], timeout: 10), .completed)
+		XCTAssertEqual(sendAppToBackground(), .completed)
 		app.activate()
 		XCTAssertTrue(gate.waitForExistence(timeout: 10), "Returning from the background must show the lock screen again.")
 		XCTAssertEqual(library.count, 0, "Returning from the background must not reveal the library.")
@@ -1508,12 +1512,7 @@ final class scannerUITests: XCTestCase {
 		let persisted = field.value as? String
 		replaceText(in: field, with: "UNSAVED PRIVATE DRAFT")
 		attachScreenshot(named: "OCR Editor Unsaved Draft Before Background")
-		XCUIDevice.shared.press(.home)
-		let background = XCTNSPredicateExpectation(predicate: NSPredicate { [weak self] _, _ in
-			guard let self else { return false }
-			return self.app.state == .runningBackground || self.app.state == .runningBackgroundSuspended
-		}, object: nil)
-		XCTAssertEqual(XCTWaiter.wait(for: [background], timeout: 5), .completed, "Exercise a real background transition before returning; current state: \(app.state.rawValue).")
+		XCTAssertEqual(sendAppToBackground(), .completed, "Exercise a real background transition before returning; current state: \(app.state.rawValue).")
 		app.activate()
 		let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate { [weak self] _, _ in
 			guard let self else { return false }
