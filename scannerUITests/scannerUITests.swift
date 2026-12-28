@@ -433,12 +433,15 @@ final class scannerUITests: XCTestCase {
 		let secondRow = app.cells.containing(.button, identifier: "pages.page.2").firstMatch
 		XCTAssertTrue(firstRow.waitForExistence(timeout: 5))
 		XCTAssertTrue(secondRow.exists)
-		let handle = firstRow.buttons.matching(NSPredicate(format: "label CONTAINS %@ OR label CONTAINS[c] %@", "重新排序", "Reorder")).firstMatch
+		let reorder = NSPredicate(format: "label CONTAINS %@ OR label CONTAINS[c] %@", "重新排序", "Reorder")
+		let handle = firstRow.buttons.matching(reorder).firstMatch
+		let destination = secondRow.buttons.matching(reorder).firstMatch
 		XCTAssertTrue(handle.waitForExistence(timeout: 15))
+		XCTAssertTrue(destination.waitForExistence(timeout: 15))
 		XCTAssertTrue(handle.isHittable)
-		let start = handle.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
-		let end = secondRow.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.75))
-		start.press(forDuration: 0.5, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.5)
+		XCTAssertTrue(destination.isHittable)
+		XCTAssertLessThan(handle.frame.maxY, destination.frame.minY)
+		handle.press(forDuration: 1, thenDragTo: destination, withVelocity: XCUIGestureVelocity(rawValue: 100), thenHoldForDuration: 1.5)
 		let swapped = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
 			firstPage.value as? String == secondRotation && secondPage.value as? String == firstRotation
 		}, object: nil)
