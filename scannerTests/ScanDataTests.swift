@@ -1807,13 +1807,11 @@ final class ScanDataTests: XCTestCase {
 		try await boundedSpotlightCall("indexSearchableItems") { index.indexSearchableItems(items, completionHandler: $0) }
 	}
 
-	@MainActor private static var liveSpotlightResponds = false
-
 	@MainActor
 	private func requireLiveSpotlight() async throws {
 		guard CSSearchableIndex.isIndexingAvailable() else { throw XCTSkip("Core Spotlight reports indexing unavailable on this test host") }
 		guard UIApplication.shared.isProtectedDataAvailable else { throw XCTSkip("Protected data is unavailable on this test host") }
-		guard !Self.liveSpotlightResponds else { return }
+		var liveSpotlightResponds = false
 		let identifier = "spotlight-availability-probe:\(UUID().uuidString)"
 		let token = "spotlight-availability-\(UUID().uuidString)"
 		let attributes = CSSearchableItemAttributeSet(contentType: .text)
@@ -1825,13 +1823,13 @@ final class ScanDataTests: XCTestCase {
 		do {
 			try await boundedSpotlightCall("availability probe index", timeout: 5) { CSSearchableIndex.default().indexSearchableItems([item], completionHandler: $0) }
 			stage = "query"
-			Self.liveSpotlightResponds = try await spotlightProbeWaitForPresence(token, identifier: identifier, timeout: 5)
+			liveSpotlightResponds = try await spotlightProbeWaitForPresence(token, identifier: identifier, timeout: 5)
 		} catch {
 			let detail = error as NSError
 			failure = "\(stage) failed (\(detail.domain), code \(detail.code))"
 		}
 		try? await boundedSpotlightCall("availability probe cleanup", timeout: 5) { CSSearchableIndex.default().deleteSearchableItems(withIdentifiers: [identifier], completionHandler: $0) }
-		guard Self.liveSpotlightResponds else {
+		guard liveSpotlightResponds else {
 			throw XCTSkip("LIVE SPOTLIGHT CHECKS DID NOT RUN. Core Spotlight availability \(failure). Rerun on a responsive, unlocked host before treating search privacy as verified.")
 		}
 	}

@@ -104,7 +104,7 @@ private enum ScannerUITestFixtures {
 			_ = try makeScan(context: context, id: run.id, title: "fixture-export-variants", category: .office, pages: [("EXPORT VARIANTS", "Fictional PDF, JPEG, and text export fixture")])
 		case .exportCancellation:
 			let pages = (0..<400).map { ("EXPORT PAGE \($0 + 1)", "Synthetic multi-page export cancellation fixture \($0 + 1)") }
-			_ = try makeScan(context: context, id: run.id, title: "fixture-export-cancellation", category: .office, pages: pages)
+			_ = try makeScan(context: context, id: run.id, title: "fixture-export-cancellation", category: .office, pages: pages, imageScale: 1)
 		case .pages:
 			_ = try makeScan(context: context, id: run.id, title: "fixture-pages-scan", category: .office, pages: [("PAGE A", "First synthetic page"), ("PAGE B", "Second synthetic page")])
 		case .identity:
@@ -230,7 +230,8 @@ private enum ScannerUITestFixtures {
 		id: UUID,
 		title: String,
 		category: ScanCategory,
-		pages: [(String, String)]
+		pages: [(String, String)],
+		imageScale: CGFloat? = nil
 	) throws -> Scan {
 		let scan = Scan(context: context)
 		scan.createDefaults()
@@ -239,7 +240,9 @@ private enum ScannerUITestFixtures {
 		scan.scanCategory = category
 		scan.locked = false
 		for (order, page) in pages.enumerated() {
-			let imageData = try pageImage(title: page.0, detail: page.1)
+			let imageData = try autoreleasepool {
+				try pageImage(title: page.0, detail: page.1, scale: imageScale)
+			}
 			let capture = ScanCapture(context: context)
 			capture.id = UUID()
 			capture.order = Int32(order)
@@ -269,8 +272,10 @@ private enum ScannerUITestFixtures {
 	private static let titleRect = CGRect(x: 28, y: 44, width: 364, height: 42)
 	private static let detailRect = CGRect(x: 28, y: 120, width: 364, height: 80)
 
-	private static func pageImage(title: String, detail: String) throws -> Data {
-		let renderer = UIGraphicsImageRenderer(size: pageSize)
+	private static func pageImage(title: String, detail: String, scale: CGFloat? = nil) throws -> Data {
+		let format = UIGraphicsImageRendererFormat.default()
+		if let scale { format.scale = scale }
+		let renderer = UIGraphicsImageRenderer(size: pageSize, format: format)
 		let image = renderer.image { output in
 			UIColor.white.setFill()
 			output.fill(CGRect(origin: .zero, size: pageSize))

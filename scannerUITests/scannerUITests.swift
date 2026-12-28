@@ -390,7 +390,7 @@ final class scannerUITests: XCTestCase {
 		XCTAssertTrue(app.staticTexts["scan.pageCount"].isHittable)
 	}
 
-	func testPageFixtureOpensEditorAndExposesPages() {
+	func testPageFixtureOpensEditorAndExposesPages() throws {
 		let id = launch(fixture: "pages")
 		openScan(id.uuidString)
 		openPageEditorFromDetail()
@@ -404,19 +404,36 @@ final class scannerUITests: XCTestCase {
 		let visibleRotate = app.buttons["pages.rotate"]
 		XCTAssertTrue(visibleRotate.waitForExistence(timeout: 5))
 		visibleRotate.tap()
-		XCTAssertNotEqual(app.buttons["pages.page.1"].value as? String, originalRotation)
+		let rotated = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+			firstPage.value as? String != originalRotation
+		}, object: nil)
+		XCTAssertEqual(XCTWaiter.wait(for: [rotated], timeout: 20), .completed)
+		let firstRotation = try XCTUnwrap(firstPage.value as? String)
+		let secondPage = app.buttons["pages.page.2"]
+		let secondRotation = try XCTUnwrap(secondPage.value as? String)
+		XCTAssertNotEqual(firstRotation, originalRotation)
+		XCTAssertNotEqual(firstRotation, secondRotation)
 		app.buttons["pages.delete.1"].tap()
 		let undo = app.buttons["pages.undo"]
 		XCTAssertTrue(undo.waitForExistence(timeout: 5))
 		undo.tap()
-		XCTAssertTrue(app.buttons["pages.page.2"].waitForExistence(timeout: 5))
+		XCTAssertTrue(firstPage.waitForExistence(timeout: 10))
+		XCTAssertTrue(secondPage.waitForExistence(timeout: 10))
+		XCTAssertEqual(firstPage.value as? String, firstRotation)
+		XCTAssertEqual(secondPage.value as? String, secondRotation)
 		let editMode = app.buttons["pages.reorder"]
 		editMode.tap()
 		let firstRow = app.cells.containing(.button, identifier: "pages.page.1").firstMatch
 		let secondRow = app.cells.containing(.button, identifier: "pages.page.2").firstMatch
 		XCTAssertTrue(firstRow.waitForExistence(timeout: 5))
 		XCTAssertTrue(secondRow.exists)
-		firstRow.press(forDuration: 1, thenDragTo: secondRow)
+		let start = firstPage.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+		let end = secondPage.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.75))
+		start.press(forDuration: 1, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.5)
+		let swapped = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+			firstPage.value as? String == secondRotation && secondPage.value as? String == firstRotation
+		}, object: nil)
+		XCTAssertEqual(XCTWaiter.wait(for: [swapped], timeout: 30), .completed, "The rotated page must move to the second slot before leaving edit mode.")
 		editMode.tap()
 		attachScreenshot(named: "Task12 Reordered Page Editor")
 		app.navigationBars.buttons["BackButton"].tap()
@@ -424,6 +441,7 @@ final class scannerUITests: XCTestCase {
 		let firstContent = app.staticTexts["Second synthetic page"]
 		let secondContent = app.staticTexts["First synthetic page"]
 		XCTAssertTrue(firstContent.waitForExistence(timeout: 5))
+		XCTAssertTrue(secondContent.waitForExistence(timeout: 10))
 		XCTAssertLessThan(firstContent.frame.minY, secondContent.frame.minY, "Reordered page order must persist after leaving page tools.")
 	}
 
@@ -806,6 +824,8 @@ final class scannerUITests: XCTestCase {
 		add(pastedContent)
 		XCTAssertTrue(pastedDraft.contains(correctedText), "The same-app native Paste action must place the corrected synthetic text into an actual editable field.")
 		replaceTextAtFieldEnd(in: pasteProbe, with: originalProbeValue)
+		let restored = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", originalProbeValue), object: pasteProbe)
+		XCTAssertEqual(XCTWaiter.wait(for: [restored], timeout: 30), .completed)
 		XCTAssertEqual(pasteProbe.value as? String, originalProbeValue, "Restore the uncommitted probe field so only the intended OCR correction is saved.")
 		let save = app.buttons["pages.ocr.save"]
 		XCTAssertTrue(save.isHittable, "Save must remain tappable with the OCR text field focused.")
