@@ -639,9 +639,15 @@ final class scannerUITests: XCTestCase {
 		XCTAssertTrue(secondManualMask.exists)
 		attachScreenshot(named: "Task12 Identity Page Two Manual Mask Adjusted")
 		let confirmWatermark = app.buttons["identity.confirmWatermark"]
-		for _ in 0..<4 where !confirmWatermark.isHittable { swipeDownInExposedScrollArea(identityScroll) }
+		let formTop = app.navigationBars["证件用途副本"].frame.maxY
+		for _ in 0..<6 {
+			if confirmWatermark.isHittable && confirmWatermark.frame.minY >= formTop { break }
+			swipeDownInExposedScrollArea(identityScroll)
+		}
 		XCTAssertTrue(confirmWatermark.isHittable, "Any changes to masks must return to the explicit purpose confirmation.")
 		confirmWatermark.tap()
+		let confirmed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS %@", "已确认"), object: confirmWatermark)
+		XCTAssertEqual(XCTWaiter.wait(for: [confirmed], timeout: 30), .completed)
 		XCTAssertTrue(confirmWatermark.label.contains("已确认"), "Confirm purpose again after editing the manual mask.")
 		let reviewFrameBeforeReturning = reviewAll.frame
 		for _ in 0..<4 where !reviewAll.isHittable { swipeUpInExposedScrollArea(identityScroll) }
@@ -662,7 +668,7 @@ final class scannerUITests: XCTestCase {
 		XCTAssertTrue(actualSize.waitForExistence(timeout: 30), "The identity flow must prepare a real artifact preview.")
 		attachScreenshot(named: "Task12 Identity Artifact Preview")
 		let savedImagesHeading = app.staticTexts["将保存到扫描件库的图片"]
-		for _ in 0..<10 where !savedImagesHeading.isHittable { app.scrollViews.firstMatch.swipeUp() }
+		revealBySwipingUp(savedImagesHeading, in: app.scrollViews.firstMatch, limit: 10)
 		XCTAssertTrue(savedImagesHeading.isHittable, "The actual safety-copy image previews must be reachable in the generated result, not inferred from the editing canvas.")
 		let imagePreviews = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH %@", "identity.saved.image."))
 		XCTAssertEqual(imagePreviews.count, 2, "Both original synthetic pages must be shown as the images that will be saved to the library.")
@@ -673,12 +679,15 @@ final class scannerUITests: XCTestCase {
 			let frame = secondOutputPage.frame
 			return secondOutputPage.isHittable && frame.minY >= outputNavigation.frame.maxY && frame.maxY <= outputScroll.frame.maxY
 		}
-		for _ in 0..<12 where !secondPageFullyVisible() {
-			let targetY = (outputNavigation.frame.maxY + outputScroll.frame.maxY - secondOutputPage.frame.height) / 2
-			let delta = max(-180, min(180, targetY - secondOutputPage.frame.minY))
+		for _ in 0..<12 {
+			if secondPageFullyVisible() { break }
+			let frame = secondOutputPage.frame
+			let viewport = outputScroll.frame
+			let targetY = (outputNavigation.frame.maxY + viewport.maxY) / 2
+			let delta = max(-180, min(180, targetY - frame.midY))
 			let start = outputScroll.coordinate(withNormalizedOffset: CGVector(dx: 0.05, dy: 0.55))
-			let end = outputScroll.coordinate(withNormalizedOffset: CGVector(dx: 0.05, dy: 0.55 + delta / outputScroll.frame.height))
-			start.press(forDuration: 0.05, thenDragTo: end)
+			let end = outputScroll.coordinate(withNormalizedOffset: CGVector(dx: 0.05, dy: 0.55 + delta / viewport.height))
+			start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.3)
 		}
 		let pageTwoViewport = XCTAttachment(string: "image2=\(secondOutputPage.frame)\nscroll=\(outputScroll.frame)\nnavigation=\(outputNavigation.frame)\nfullyVisible=\(secondPageFullyVisible())")
 		pageTwoViewport.name = "Task12 Identity Output Page Two Full Viewport"
@@ -697,7 +706,7 @@ final class scannerUITests: XCTestCase {
 		XCTAssertTrue(confirmExport.isHittable && confirmExport.isEnabled, "The identity artifact requires its separate one-time privacy confirmation before saving. hittable=\(confirmExport.isHittable), enabled=\(confirmExport.isEnabled), buttonFrame=\(confirmExport.frame), scrollFrame=\(exportForm.frame)")
 		confirmExport.tap()
 		let saveCopy = app.buttons["identity.saveCopy"]
-		for _ in 0..<8 where !saveCopy.isHittable { app.scrollViews.firstMatch.swipeUp() }
+		revealBySwipingUp(saveCopy, in: app.scrollViews.firstMatch, limit: 8)
 		XCTAssertTrue(saveCopy.isHittable && saveCopy.isEnabled, "Saving the reviewed, manually masked copy must be an actual enabled user action.")
 		saveCopy.tap()
 		let savedCopyStatus = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "用途副本已保存到扫描件库")).firstMatch
