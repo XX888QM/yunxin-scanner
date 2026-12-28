@@ -1436,58 +1436,6 @@ final class ScanDataTests: XCTestCase {
 		let appDomain = "com.yunxin.scanner.search.\(firstStoreUUID)"
 		let appIndex = CSSearchableIndex(name: appIndexName)
 
-		let firstContext = firstController.container.viewContext
-		let firstFixture = ScanTestFixture(context: firstContext)
-		let firstScan = try firstFixture.makeScan(pageCount: 1)
-		let firstScanID = firstScan.objectID.uriRepresentation().absoluteString
-		let firstScanTitle = try XCTUnwrap(firstScan.title)
-		let firstCapture = try XCTUnwrap(firstScan.capturesArray.first)
-		try firstFixture.setLines([(firstToken, .zero)], on: firstCapture)
-		let firstItem = try XCTUnwrap(firstCapture.currentOCRItems.first)
-		let firstURI = firstItem.objectID.uriRepresentation()
-		let firstID = firstURI.absoluteString
-		let firstAttributes = try XCTUnwrap(firstIndexer.attributeSet(for: firstItem))
-		print("SPOTLIGHT_SCOPE_ATTRIBUTE store=A entity=\(type(of: firstItem)) uri=\(firstID) domain=\(firstIndexer.domainIdentifier()) title=\(firstAttributes.title ?? "nil") description=\(firstAttributes.contentDescription ?? "nil") token=\(firstToken)")
-		let orphanScan = try firstFixture.makeScan(pageCount: 1)
-		let orphanScanID = orphanScan.objectID.uriRepresentation().absoluteString
-		let orphanScanTitle = try XCTUnwrap(orphanScan.title)
-		let orphanCapture = try XCTUnwrap(orphanScan.capturesArray.first)
-		try firstFixture.setLines([(orphanToken, .zero)], on: orphanCapture)
-		let orphanItem = try XCTUnwrap(orphanCapture.currentOCRItems.first)
-		let orphanID = orphanItem.objectID.uriRepresentation().absoluteString
-
-		let secondContext = secondController.container.viewContext
-		let secondFixture = ScanTestFixture(context: secondContext)
-		let secondScan = try secondFixture.makeScan(pageCount: 1)
-		let secondScanID = secondScan.objectID.uriRepresentation().absoluteString
-		let secondScanTitle = try XCTUnwrap(secondScan.title)
-		let secondCapture = try XCTUnwrap(secondScan.capturesArray.first)
-		try secondFixture.setLines([(secondToken, .zero)], on: secondCapture)
-		let secondItem = try XCTUnwrap(secondCapture.currentOCRItems.first)
-		let secondID = secondItem.objectID.uriRepresentation().absoluteString
-		let secondAttributes = try XCTUnwrap(secondIndexer.attributeSet(for: secondItem))
-		print("SPOTLIGHT_SCOPE_ATTRIBUTE store=B entity=\(type(of: secondItem)) uri=\(secondID) domain=\(secondIndexer.domainIdentifier()) title=\(secondAttributes.title ?? "nil") description=\(secondAttributes.contentDescription ?? "nil") token=\(secondToken)")
-		var cleanupConfirmed = false
-		defer {
-			firstIndexer.stopSpotlightIndexing()
-			secondIndexer.stopSpotlightIndexing()
-			if !cleanupConfirmed {
-				let exactFixtureIDs = [firstScanID, firstID, orphanScanID, orphanID, secondScanID, secondID, sentinelID]
-				CSSearchableIndex.default().deleteSearchableItems(withIdentifiers: exactFixtureIDs) { error in
-					print("SPOTLIGHT_SCOPE_FALLBACK_CLEANUP defaultIDs=\(exactFixtureIDs.count) status=\(error.map(String.init(describing:)) ?? "success")")
-				}
-				appIndex.deleteSearchableItems(withIdentifiers: [firstID]) { error in
-					print("SPOTLIGHT_SCOPE_FALLBACK_CLEANUP namedIDs=1 status=\(error.map(String.init(describing:)) ?? "success")")
-				}
-			}
-		}
-
-		let sentinelAttributes = CSSearchableItemAttributeSet(contentType: .text)
-		sentinelAttributes.title = "Independent Spotlight sentinel"
-		sentinelAttributes.contentDescription = sentinelToken
-		let sentinel = CSSearchableItem(uniqueIdentifier: sentinelID, domainIdentifier: sentinelDomain, attributeSet: sentinelAttributes)
-		print("SPOTLIGHT_SCOPE_ATTRIBUTE store=manual-sentinel entity=CSSearchableItem uri=\(sentinelID) domain=\(sentinelDomain) title=\(sentinelAttributes.title ?? "nil") description=\(sentinelAttributes.contentDescription ?? "nil") token=\(sentinelToken)")
-
 		let firstIndexUpdated = expectation(description: "Native index update for store A")
 		let secondIndexUpdated = expectation(description: "Native index update for store B")
 		firstIndexUpdated.assertForOverFulfill = false
@@ -1510,6 +1458,25 @@ final class ScanDataTests: XCTestCase {
 		defer { NotificationCenter.default.removeObserver(indexUpdateObserver) }
 		firstIndexer.startSpotlightIndexing()
 		secondIndexer.startSpotlightIndexing()
+		var fixtureIDs = [sentinelID]
+		var namedFixtureID: String?
+		var cleanupConfirmed = false
+		defer {
+			firstIndexer.stopSpotlightIndexing()
+			secondIndexer.stopSpotlightIndexing()
+			if !cleanupConfirmed {
+				let exactFixtureIDs = fixtureIDs
+				CSSearchableIndex.default().deleteSearchableItems(withIdentifiers: exactFixtureIDs) { error in
+					print("SPOTLIGHT_SCOPE_FALLBACK_CLEANUP defaultIDs=\(exactFixtureIDs.count) status=\(error.map(String.init(describing:)) ?? "success")")
+				}
+				if let firstID = namedFixtureID {
+					appIndex.deleteSearchableItems(withIdentifiers: [firstID]) { error in
+						print("SPOTLIGHT_SCOPE_FALLBACK_CLEANUP namedIDs=1 status=\(error.map(String.init(describing:)) ?? "success")")
+					}
+				}
+			}
+		}
+
 		let readinessResult = XCTWaiter.wait(for: [firstIndexUpdated, secondIndexUpdated], timeout: 60)
 		let firstIndexingEnabled = firstIndexer.isIndexingEnabled
 		let secondIndexingEnabled = secondIndexer.isIndexingEnabled
@@ -1517,6 +1484,58 @@ final class ScanDataTests: XCTestCase {
 		guard readinessResult == .completed || (firstIndexingEnabled && secondIndexingEnabled) else {
 			throw XCTSkip("Native index A/B did not reach matching update notifications or enabled state")
 		}
+
+		let sentinelAttributes = CSSearchableItemAttributeSet(contentType: .text)
+		sentinelAttributes.title = "Independent Spotlight sentinel"
+		sentinelAttributes.contentDescription = sentinelToken
+		let sentinel = CSSearchableItem(uniqueIdentifier: sentinelID, domainIdentifier: sentinelDomain, attributeSet: sentinelAttributes)
+		print("SPOTLIGHT_SCOPE_ATTRIBUTE store=manual-sentinel entity=CSSearchableItem uri=\(sentinelID) domain=\(sentinelDomain) title=\(sentinelAttributes.title ?? "nil") description=\(sentinelAttributes.contentDescription ?? "nil") token=\(sentinelToken)")
+		var sentinelReady = false
+		for _ in 0..<3 {
+			try await indexSpotlightItems([sentinel], in: CSSearchableIndex.default())
+			sentinelReady = try await spotlightProbeWaitForStableState(sentinelToken, identifier: sentinelID, shouldExist: true)
+			if sentinelReady { break }
+		}
+		XCTAssertTrue(sentinelReady)
+		guard sentinelReady else { return }
+
+		let firstContext = firstController.container.viewContext
+		let firstFixture = ScanTestFixture(context: firstContext)
+		let firstScan = try firstFixture.makeScan(pageCount: 1)
+		let firstScanID = firstScan.objectID.uriRepresentation().absoluteString
+		fixtureIDs.append(firstScanID)
+		let firstScanTitle = try XCTUnwrap(firstScan.title)
+		let firstCapture = try XCTUnwrap(firstScan.capturesArray.first)
+		try firstFixture.setLines([(firstToken, .zero)], on: firstCapture)
+		let firstItem = try XCTUnwrap(firstCapture.currentOCRItems.first)
+		let firstURI = firstItem.objectID.uriRepresentation()
+		let firstID = firstURI.absoluteString
+		fixtureIDs.append(firstID)
+		let firstAttributes = try XCTUnwrap(firstIndexer.attributeSet(for: firstItem))
+		print("SPOTLIGHT_SCOPE_ATTRIBUTE store=A entity=\(type(of: firstItem)) uri=\(firstID) domain=\(firstIndexer.domainIdentifier()) title=\(firstAttributes.title ?? "nil") description=\(firstAttributes.contentDescription ?? "nil") token=\(firstToken)")
+		let orphanScan = try firstFixture.makeScan(pageCount: 1)
+		let orphanScanID = orphanScan.objectID.uriRepresentation().absoluteString
+		fixtureIDs.append(orphanScanID)
+		let orphanScanTitle = try XCTUnwrap(orphanScan.title)
+		let orphanCapture = try XCTUnwrap(orphanScan.capturesArray.first)
+		try firstFixture.setLines([(orphanToken, .zero)], on: orphanCapture)
+		let orphanItem = try XCTUnwrap(orphanCapture.currentOCRItems.first)
+		let orphanID = orphanItem.objectID.uriRepresentation().absoluteString
+		fixtureIDs.append(orphanID)
+
+		let secondContext = secondController.container.viewContext
+		let secondFixture = ScanTestFixture(context: secondContext)
+		let secondScan = try secondFixture.makeScan(pageCount: 1)
+		let secondScanID = secondScan.objectID.uriRepresentation().absoluteString
+		fixtureIDs.append(secondScanID)
+		let secondScanTitle = try XCTUnwrap(secondScan.title)
+		let secondCapture = try XCTUnwrap(secondScan.capturesArray.first)
+		try secondFixture.setLines([(secondToken, .zero)], on: secondCapture)
+		let secondItem = try XCTUnwrap(secondCapture.currentOCRItems.first)
+		let secondID = secondItem.objectID.uriRepresentation().absoluteString
+		fixtureIDs.append(secondID)
+		let secondAttributes = try XCTUnwrap(secondIndexer.attributeSet(for: secondItem))
+		print("SPOTLIGHT_SCOPE_ATTRIBUTE store=B entity=\(type(of: secondItem)) uri=\(secondID) domain=\(secondIndexer.domainIdentifier()) title=\(secondAttributes.title ?? "nil") description=\(secondAttributes.contentDescription ?? "nil") token=\(secondToken)")
 
 		let firstPositive: Bool
 		do {
@@ -1534,7 +1553,6 @@ final class ScanDataTests: XCTestCase {
 			throw XCTSkip("B native exact-URI positive control errored; C enumeration and exact deletion were not attempted")
 		}
 		print("SPOTLIGHT_SCOPE_CONTROL label=B-native status=\(secondPositive ? "exact-uri-found" : "successful-empty-result") expectedURI=\(secondID)")
-		try await indexSpotlightItems([sentinel], in: CSSearchableIndex.default())
 		let manualSentinelStillPositive: Bool
 		do {
 			manualSentinelStillPositive = try await spotlightProbeWaitForStableState(sentinelToken, identifier: sentinelID, shouldExist: true, stableSamples: 1, timeout: 20, label: "manual-sentinel-after-native")
@@ -1548,6 +1566,18 @@ final class ScanDataTests: XCTestCase {
 			throw XCTSkip("At least one exact-URI positive control was absent; C enumeration and exact deletion were not attempted")
 		}
 
+		let protectionClasses: [FileProtectionType] = [.complete, .completeUnlessOpen, .completeUntilFirstUserAuthentication]
+		let nativeDomain = "com.yunxin.scanner.scans"
+		let firstStorePrefix = "x-coredata://\(firstStoreUUID)/"
+		let secondStorePrefix = "x-coredata://\(secondStoreUUID)/"
+		_ = try await spotlightProbeWaitForDomainScope(
+			nativeDomain,
+			protectionClasses: protectionClasses,
+			firstStorePrefix: firstStorePrefix,
+			expectedFirstStoreIDs: [firstScanID, firstID, orphanScanID, orphanID],
+			secondStoreIDs: [secondScanID, secondID],
+			sentinelID: sentinelID
+		)
 		firstIndexer.stopSpotlightIndexing()
 		let orphanUUID = try XCTUnwrap(orphanScan.id)
 		firstContext.delete(orphanScan)
@@ -1555,11 +1585,7 @@ final class ScanDataTests: XCTestCase {
 		let orphanCheck = NSFetchRequest<Scan>(entityName: "Scan")
 		orphanCheck.predicate = NSPredicate(format: "id == %@", orphanUUID as CVarArg)
 		XCTAssertEqual(try firstContext.count(for: orphanCheck), 0, "A's orphan test row must be physically deleted after stopping its native delegate")
-		let protectionClasses: [FileProtectionType] = [.complete, .completeUnlessOpen, .completeUntilFirstUserAuthentication]
-		let nativeDomain = "com.yunxin.scanner.scans"
 		let beforeDelete = try await spotlightProbeEnumerateDomain(nativeDomain, protectionClasses: protectionClasses)
-		let firstStorePrefix = "x-coredata://\(firstStoreUUID)/"
-		let secondStorePrefix = "x-coredata://\(secondStoreUUID)/"
 		let firstStoreIDs = Set(beforeDelete.items.map(\.identifier).filter { $0.hasPrefix(firstStorePrefix) })
 		let secondStoreIDs = Set(beforeDelete.items.map(\.identifier).filter { $0.hasPrefix(secondStorePrefix) })
 		let beforeIDs = Set(beforeDelete.items.map(\.identifier))
@@ -1612,6 +1638,7 @@ final class ScanDataTests: XCTestCase {
 		let firstNativeAttributes = try XCTUnwrap(firstIndexer.attributeSet(for: firstItem))
 		firstNativeAttributes.contentDescription = rebuiltToken
 		let appItem = CSSearchableItem(uniqueIdentifier: firstID, domainIdentifier: appDomain, attributeSet: firstNativeAttributes)
+		namedFixtureID = firstID
 		try await indexSpotlightItems([appItem], in: appIndex)
 		let initialAppRebuild = try await spotlightProbeResults(for: [rebuiltToken, firstToken])
 		XCTAssertTrue(initialAppRebuild[rebuiltToken, default: []].contains(where: {
@@ -1676,6 +1703,7 @@ final class ScanDataTests: XCTestCase {
 		_ domainIdentifier: String,
 		protectionClasses: [FileProtectionType],
 		firstStorePrefix: String,
+		expectedFirstStoreIDs: Set<String> = [],
 		secondStoreIDs: Set<String>,
 		sentinelID: String,
 		stableSamples: Int = 4,
@@ -1687,11 +1715,12 @@ final class ScanDataTests: XCTestCase {
 		while ProcessInfo.processInfo.systemUptime < deadline {
 			latest = try await spotlightProbeEnumerateDomain(domainIdentifier, protectionClasses: protectionClasses)
 			let identifiers = Set(latest.items.map(\.identifier))
-			let aIsEmpty = !identifiers.contains(where: { $0.hasPrefix(firstStorePrefix) })
+			let firstStoreIDs = identifiers.filter { $0.hasPrefix(firstStorePrefix) }
+			let aIsEmpty = firstStoreIDs.isEmpty
 			let bIsPreserved = secondStoreIDs.isSubset(of: identifiers)
 			let sentinelIsPreserved = identifiers.contains(sentinelID)
 			print("SPOTLIGHT_C_DOMAIN_STABLE sample=\(consecutiveMatches + 1) Aempty=\(aIsEmpty) Bpreserved=\(bIsPreserved) sentinelPreserved=\(sentinelIsPreserved)")
-			if aIsEmpty && bIsPreserved && sentinelIsPreserved {
+			if firstStoreIDs == expectedFirstStoreIDs && bIsPreserved && sentinelIsPreserved {
 				consecutiveMatches += 1
 				if consecutiveMatches >= stableSamples { return latest }
 			} else {
@@ -1821,7 +1850,7 @@ final class ScanDataTests: XCTestCase {
 		var stage = "index"
 		var failure = "query returned no matching identifier within 5 seconds"
 		do {
-			try await boundedSpotlightCall("availability probe index", timeout: 5) { CSSearchableIndex.default().indexSearchableItems([item], completionHandler: $0) }
+			try await boundedSpotlightCall("availability probe index") { CSSearchableIndex.default().indexSearchableItems([item], completionHandler: $0) }
 			stage = "query"
 			liveSpotlightResponds = try await spotlightProbeWaitForPresence(token, identifier: identifier, timeout: 5)
 		} catch {
