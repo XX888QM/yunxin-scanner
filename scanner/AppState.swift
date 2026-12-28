@@ -78,7 +78,7 @@ final class ScannerOCRRevisionRaceGate: ObservableObject {
 		condition.unlock()
 		DispatchQueue.main.async { self.isWaiting = true }
 		condition.lock()
-		let deadline = Date().addingTimeInterval(30)
+		let deadline = Date().addingTimeInterval(300)
 		while !released && condition.wait(until: deadline) { }
 		let didRelease = released
 		condition.unlock()

@@ -154,11 +154,6 @@ struct ScanDetailView: View {
 		initialMatch?.current(in: scan)
 	}
 
-	private var matchedItemObjectID: NSManagedObjectID? {
-		guard let match = currentInitialMatch else { return nil }
-		return scan.capturesArray.first { $0.id == match.page.pageID }?.currentOCRItems.first { $0.id == match.itemID }?.objectID
-	}
-
 	var hasCurrentAccess: Bool {
 		guard scanAvailable, editorPresentation.isForegroundActive, revealed, let accessGrant else { return false }
 		do {
@@ -343,32 +338,39 @@ struct ScanDetailView: View {
 	}
 	
 	var detailScroll: some View {
-		ScrollViewReader { proxy in
-		ScrollView {
-			VStack(alignment: .leading, spacing: 18) {
-				titleBlock
-				if ocr.isRunning(scan) {
-					ocrBanner
+		let pages = scan.capturesArray
+		let match = currentInitialMatch
+		let matchedPage = match.flatMap { result in pages.first { $0.id == result.page.pageID } }
+		let matchedID = matchedPage?.currentOCRItems.first { $0.id == match?.itemID }?.objectID
+		return ScrollViewReader { proxy in
+			ScrollView {
+				VStack(alignment: .leading, spacing: 18) {
+					titleBlock(pageCount: pages.count)
+					if ocr.isRunning(scan) {
+						ocrBanner
+					}
+					categoryRow
+					pagesRow(pages, match: match, matchedPage: matchedPage)
+					textBlock(pages, matchedID: matchedID)
+					if scan.scanCategory == .receipt {
+						receiptCard
+					}
+					if scan.scanCategory == .identity {
+						identityCard
+					}
+					hintCard
 				}
-				categoryRow
-				pagesRow
-				textBlock
-				if scan.scanCategory == .receipt {
-					receiptCard
-				}
-				if scan.scanCategory == .identity {
-					identityCard
-				}
-				hintCard
+				.padding(20)
+				.padding(.bottom, 40)
 			}
-			.padding(20)
-			.padding(.bottom, 40)
-		}
-		.background(ScanTheme.canvas.ignoresSafeArea())
-		.onAppear {
-			guard let itemID = matchedItemObjectID else { return }
-			DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { proxy.scrollTo(itemID, anchor: .center) }
-		}
+			.background(ScanTheme.canvas.ignoresSafeArea())
+			.task(id: matchedID) {
+				guard let itemID = matchedID else { return }
+				proxy.scrollTo(itemID, anchor: .center)
+				try? await Task.sleep(nanoseconds: 150_000_000)
+				guard !Task.isCancelled else { return }
+				proxy.scrollTo(itemID, anchor: .center)
+			}
 		}
 	}
 	
@@ -477,7 +479,7 @@ struct ScanDetailView: View {
 		}
 	}
 	
-	var titleBlock: some View {
+	private func titleBlock(pageCount: Int) -> some View {
 		VStack(alignment: .leading, spacing: 8) {
 			TextField(L10n.t("标题", "Title"), text: Binding(
 				get: { titleDraft.displayedTitle(savedTitle: scan.title) },
@@ -490,7 +492,7 @@ struct ScanDetailView: View {
 				if scan.fave {
 					Image(systemName: "star.fill").foregroundColor(ScanTheme.gold)
 				}
-				Text(L10n.t("\(scan.capturesArray.count) 页", L10n.count(scan.capturesArray.count, "page")))
+				Text(L10n.t("\(pageCount) 页", L10n.count(pageCount, "page")))
 					.accessibilityIdentifier("scan.pageCount")
 				if let timestamp = scan.timestamp {
 					Text(ScanDateFormat.label(timestamp))
@@ -559,7 +561,7 @@ struct ScanDetailView: View {
 		}
 	}
 	
-	var pagesRow: some View {
+	private func pagesRow(_ pages: [ScanCapture], match: ScanSearchMatch?, matchedPage: ScanCapture?) -> some View {
 		VStack(alignment: .leading, spacing: 10) {
 			HStack {
 				Text(L10n.t("页面", "Pages"))
@@ -585,46 +587,51 @@ struct ScanDetailView: View {
 				catch { appState.presentError(.actionFailed(error)) }
 			}
 			.accessibilityIdentifier("library.page.undo")
-			ScrollView(.horizontal, showsIndicators: false) {
-				HStack(spacing: 12) {
-					ForEach(Array(scan.capturesArray.enumerated()), id: \.element.objectID) { index, capture in
-						pageCard(capture, number: index + 1)
-					}
-					Button {
-						guard hasCurrentAccess else { return }
-						if let accessGrant { CameraScanViewModel.shared.present(.append(scan, accessGrant)) }
-					} label: {
-						VStack(spacing: 8) {
-							Image(systemName: "plus")
-								.font(.system(size: 20, weight: .semibold))
-							Text(L10n.t("加页", "Add page"))
-								.font(.system(size: 13, weight: .semibold))
+			ScrollViewReader { proxy in
+				ScrollView(.horizontal, showsIndicators: false) {
+					LazyHStack(spacing: 12) {
+						ForEach(Array(pages.enumerated()), id: \.element.objectID) { index, capture in
+							pageCard(capture, number: index + 1, canDelete: pages.count > 1, match: capture === matchedPage ? match : nil)
 						}
-						.foregroundColor(ScanTheme.ink)
-						.frame(width: 108, height: 148)
-						.background(ScanTheme.well, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+						Button {
+							guard hasCurrentAccess else { return }
+							if let accessGrant { CameraScanViewModel.shared.present(.append(scan, accessGrant)) }
+						} label: {
+							VStack(spacing: 8) {
+								Image(systemName: "plus")
+									.font(.system(size: 20, weight: .semibold))
+								Text(L10n.t("加页", "Add page"))
+									.font(.system(size: 13, weight: .semibold))
+							}
+							.foregroundColor(ScanTheme.ink)
+							.frame(width: 108, height: 148)
+							.background(ScanTheme.well, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+						}
+						.buttonStyle(SettingsPressStyle())
+						.accessibilityLabel(L10n.t("给这份扫描件加页", "Add a page to this scan"))
 					}
-					.buttonStyle(SettingsPressStyle())
-					.accessibilityLabel(L10n.t("给这份扫描件加页", "Add a page to this scan"))
+				}
+				.onAppear {
+					if let matchedPage { proxy.scrollTo(matchedPage.objectID, anchor: .center) }
 				}
 			}
 		}
 	}
 	
-	func pageCard(_ capture: ScanCapture, number: Int) -> some View {
+	private func pageCard(_ capture: ScanCapture, number: Int, canDelete: Bool, match: ScanSearchMatch?) -> some View {
 		VStack(spacing: 8) {
 			if let accessGrant, hasCurrentAccess {
 				NavigationLink(destination: QuickLookView(scanCapture: capture, grant: accessGrant)) {
 					ScanCardThumb(
 						image: capture.thumbnail,
-						highlightRect: currentInitialMatch?.page.pageID == capture.id ? currentInitialMatch?.rect : nil,
+						highlightRect: match?.rect,
 						highlightTurns: capture.rotationQuarterTurns
 					)
 						.frame(width: 108, height: 140)
 				}
 					.accessibilityLabel(L10n.t("打开第 \(number) 页，可签名和涂改", "Open page \(number) to sign or mark up"))
-					.accessibilityIdentifier(currentInitialMatch?.page.pageID == capture.id ? "library.match.page.\(Int(capture.order) + 1)" : "library.page.\(Int(capture.order) + 1)")
-					.accessibilityValue(currentInitialMatch?.page.pageID == capture.id ? currentInitialMatch?.snippet ?? "" : "")
+					.accessibilityIdentifier(match != nil ? "library.match.page.\(Int(capture.order) + 1)" : "library.page.\(Int(capture.order) + 1)")
+					.accessibilityValue(match?.snippet ?? "")
 			} else {
 				ScanCardThumb(image: nil)
 					.frame(width: 108, height: 140)
@@ -657,7 +664,7 @@ struct ScanDetailView: View {
 				} label: {
 					Label(L10n.t("删除此页", "Delete page"), systemImage: "trash")
 				}
-				.disabled(scan.capturesArray.count <= 1)
+				.disabled(!canDelete)
 				.accessibilityIdentifier("library.page.delete.\(Int(capture.order) + 1)")
 			} label: {
 				HStack(spacing: 4) {
@@ -673,15 +680,35 @@ struct ScanDetailView: View {
 		}
 	}
 	
-	var textBlock: some View {
-		VStack(alignment: .leading, spacing: 10) {
-			let matchedID = matchedItemObjectID
+	private struct OCRRow: Identifiable {
+		let id: NSManagedObjectID
+		let text: String
+		let isHeading: Bool
+	}
+
+	private func textBlock(_ pages: [ScanCapture], matchedID: NSManagedObjectID?) -> some View {
+		var rows: [OCRRow] = []
+		var needsRecognition = false
+		for (index, page) in pages.enumerated() {
+			let items = page.currentOCRItems
+			if items.isEmpty {
+				needsRecognition = true
+				continue
+			}
+			rows.append(OCRRow(id: page.objectID, text: L10n.t("第 \(index + 1) 页", "Page \(index + 1)"), isHeading: true))
+			for item in items {
+				if let text = item.effectiveText {
+					rows.append(OCRRow(id: item.objectID, text: text, isHeading: false))
+				}
+			}
+		}
+		return VStack(alignment: .leading, spacing: 10) {
 			HStack {
 				Text(L10n.t("识别文字", "Recognized text"))
 					.font(.system(size: 13, weight: .semibold))
 					.foregroundColor(ScanTheme.muted)
 				Spacer()
-				if scan.capturesArray.contains(where: { $0.ocrRevision != $0.imageRevision || $0.recognizedItemsArray.isEmpty }), !ocr.isRunning(scan) {
+				if needsRecognition, !ocr.isRunning(scan) {
 					Button(L10n.t("开始识别", "Recognize")) {
 						guard hasCurrentAccess else { return }
 						OcrQueue.shared.enqueue(scan, access: accessSession, grant: accessGrant, retryEmptyResults: true)
@@ -698,27 +725,25 @@ struct ScanDetailView: View {
 				Text(L10n.t("最近处理 \(progress.processed)/\(progress.total) 页；成功保存 \(progress.committed)/\(progress.total) 页", "Last run processed \(progress.processed)/\(progress.total) pages; saved \(progress.committed)/\(progress.total) pages"))
 					.font(.system(size: 13)).foregroundColor(ScanTheme.muted).accessibilityIdentifier("ocr.progress.completed")
 			}
-			if scan.totalRecognizedItems == 0 {
+			if rows.isEmpty {
 				Text(L10n.t("还没有文字。识别完成后可以搜索和复制。", "No text yet. After recognition you can search and copy."))
 					.font(.system(size: 15))
 					.foregroundColor(ScanTheme.muted)
 			} else {
-				ForEach(Array(scan.capturesArray.enumerated()), id: \.element.objectID) { index, capture in
-					if !capture.currentOCRItems.isEmpty {
-						Text(L10n.t("第 \(index + 1) 页", "Page \(index + 1)"))
-							.font(.system(size: 13, weight: .semibold))
-							.foregroundColor(ScanTheme.gold)
-						ForEach(capture.currentOCRItems, id: \.objectID) { item in
-							if let text = item.effectiveText {
-								Text(text)
-									.font(.system(size: 16))
-									.foregroundColor(ScanTheme.ink)
-									.lineSpacing(4)
-									.padding(.vertical, 2)
-									.background(item.objectID == matchedID ? ScanTheme.gold.opacity(0.28) : .clear, in: RoundedRectangle(cornerRadius: 4))
-									.id(item.objectID)
-									.textSelection(.enabled)
-							}
+				LazyVStack(alignment: .leading, spacing: 10) {
+					ForEach(rows) { row in
+						if row.isHeading {
+							Text(row.text)
+								.font(.system(size: 13, weight: .semibold))
+								.foregroundColor(ScanTheme.gold)
+						} else {
+							Text(row.text)
+								.font(.system(size: 16))
+								.foregroundColor(ScanTheme.ink)
+								.lineSpacing(4)
+								.padding(.vertical, 2)
+								.background(row.id == matchedID ? ScanTheme.gold.opacity(0.28) : .clear, in: RoundedRectangle(cornerRadius: 4))
+								.textSelection(.enabled)
 						}
 					}
 				}

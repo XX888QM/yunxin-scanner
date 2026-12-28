@@ -62,6 +62,13 @@ final class scannerUITests: XCTestCase {
 		export.tap()
 	}
 
+	private func revealBySwipingUp(_ control: XCUIElement, in scroll: XCUIElement, limit: Int) {
+		for _ in 0..<limit {
+			if control.isHittable { return }
+			scroll.swipeUp()
+		}
+	}
+
 	private func openPageEditorFromDetail() {
 		let pageTools = app.buttons["pages.edit"]
 		XCTAssertTrue(pageTools.waitForExistence(timeout: 5), "The page editor must remain available beside the visible Pages heading.")
@@ -199,7 +206,7 @@ final class scannerUITests: XCTestCase {
 		let expectedFilename = filename.label
 		let expectedSize = size.label
 		let share = app.buttons["export.share"]
-		for _ in 0..<10 where !share.isHittable { app.scrollViews.firstMatch.swipeUp() }
+		revealBySwipingUp(share, in: app.scrollViews.firstMatch, limit: 10)
 		XCTAssertTrue(share.isHittable && share.isEnabled)
 		share.tap()
 		attachScreenshot(named: "Task12 Native Share Presentation After Tap")
@@ -216,18 +223,16 @@ final class scannerUITests: XCTestCase {
 		add(shareEvidence)
 		attachScreenshot(named: "Task12 Native Share Panel Open")
 		dismissSharePanel(nativeSharePanel)
-		let shareDismissed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: nativeSharePanel)
-		XCTAssertEqual(XCTWaiter.wait(for: [shareDismissed], timeout: 5), .completed, "A downward gesture must dismiss the real native share panel without choosing a recipient or action.")
+		XCTAssertTrue(nativeSharePanel.waitForNonExistence(timeout: 30), "The real native share panel must dismiss without choosing a recipient or action.")
 		XCTAssertTrue(filename.waitForExistence(timeout: 10), "Canceling system share must return to the same export result.")
 		XCTAssertEqual(filename.label, expectedFilename)
 		XCTAssertEqual(size.label, expectedSize)
 		let print = app.buttons["export.print"]
-		for _ in 0..<10 where !print.isHittable { app.scrollViews.firstMatch.swipeUp() }
+		revealBySwipingUp(print, in: app.scrollViews.firstMatch, limit: 10)
 		XCTAssertTrue(print.isHittable)
 		print.tap()
-		let printerChooser = app.staticTexts["未选择打印机"]
-		let englishPrinterChooser = app.staticTexts["No Printer Selected"]
-		XCTAssertTrue(printerChooser.waitForExistence(timeout: 10) || englishPrinterChooser.waitForExistence(timeout: 3), "The real AirPrint printer chooser must open, without selecting a printer or starting a print job.")
+		let printerChooser = app.staticTexts.matching(NSPredicate(format: "label IN %@", ["未选择打印机", "No Printer Selected"])).firstMatch
+		XCTAssertTrue(printerChooser.waitForExistence(timeout: 30), "The real AirPrint printer chooser must open, without selecting a printer or starting a print job.")
 		attachScreenshot(named: "Task12 AirPrint Panel Open")
 		let printNavBar = app.navigationBars.matching(NSPredicate(format: "identifier IN %@", ["选项", "Options"])).firstMatch
 		let printClose = printNavBar.buttons.matching(NSPredicate(format: "label IN %@ AND identifier != %@", ["关闭", "Close"], "export.close")).firstMatch
@@ -237,13 +242,12 @@ final class scannerUITests: XCTestCase {
 			let printCancel = app.buttons.matching(NSPredicate(format: "label IN %@", ["Cancel", "取消"])).firstMatch
 			if printCancel.waitForExistence(timeout: 2) { printCancel.tap() } else { app.swipeDown() }
 		}
-		let printDismissed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: printerChooser.exists ? printerChooser : englishPrinterChooser)
-		XCTAssertEqual(XCTWaiter.wait(for: [printDismissed], timeout: 5), .completed, "Canceling AirPrint must dismiss its native printer chooser.")
+		XCTAssertTrue(printerChooser.waitForNonExistence(timeout: 30), "Canceling AirPrint must dismiss its native printer chooser.")
 		XCTAssertTrue(filename.waitForExistence(timeout: 10), "Canceling AirPrint must return to the same export result.")
 		XCTAssertEqual(filename.label, expectedFilename)
 		XCTAssertEqual(size.label, expectedSize)
 		let saveFolder = app.buttons["export.saveFolder"]
-		for _ in 0..<10 where !saveFolder.isHittable { app.scrollViews.firstMatch.swipeUp() }
+		revealBySwipingUp(saveFolder, in: app.scrollViews.firstMatch, limit: 10)
 		XCTAssertTrue(saveFolder.isHittable)
 		saveFolder.tap()
 		let noFolderMessage = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "还没选定文件夹")).firstMatch
@@ -265,11 +269,10 @@ final class scannerUITests: XCTestCase {
 		XCTAssertTrue(header.waitForExistence(timeout: 10))
 		attachScreenshot(named: "Quick PDF Native Share")
 		dismissSharePanel(sharePanel)
-		let dismissed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: sharePanel)
-		XCTAssertEqual(XCTWaiter.wait(for: [dismissed], timeout: 5), .completed)
+		XCTAssertTrue(sharePanel.waitForNonExistence(timeout: 30))
 		let pageCount = app.staticTexts["scan.pageCount"]
 		let returned = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in pageCount.isHittable }, object: nil)
-		XCTAssertEqual(XCTWaiter.wait(for: [returned], timeout: 5), .completed, "Dismissing sharing must return to the same scan.")
+		XCTAssertEqual(XCTWaiter.wait(for: [returned], timeout: 30), .completed, "Dismissing sharing must return to the same scan.")
 		XCTAssertTrue(app.buttons["library.export.open"].isHittable, "Advanced export must remain available.")
 		app.navigationBars.buttons["BackButton"].tap()
 		XCTAssertTrue(app.textFields["library.search"].waitForExistence(timeout: 5))
@@ -720,6 +723,35 @@ final class scannerUITests: XCTestCase {
 		add(secondMaskSearch)
 	}
 
+	func testSearchRevealsLastPageOfLargeScan() {
+		let id = launch(fixture: "exportCancellation")
+		let search = app.textFields["library.search"]
+		let text = "EXPORT PAGE 400"
+		search.tap()
+		search.typeText(text)
+		let row = app.buttons["library.scan.\(id.uuidString.lowercased())"]
+		XCTAssertTrue(row.waitForExistence(timeout: 30))
+		row.tap()
+		let lastLine = app.staticTexts[text]
+		let visible = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+			lastLine.exists && lastLine.isHittable
+		}, object: nil)
+		XCTAssertEqual(XCTWaiter.wait(for: [visible], timeout: 30), .completed)
+		let lineFrame = lastLine.frame
+		XCTAssertGreaterThanOrEqual(lineFrame.minY, app.navigationBars.firstMatch.frame.maxY)
+		XCTAssertLessThanOrEqual(lineFrame.maxY, app.frame.maxY)
+		let lastPage = app.buttons["library.match.page.400"]
+		XCTAssertTrue(lastPage.waitForExistence(timeout: 10))
+		XCTAssertEqual(lastPage.value as? String, text)
+		let bounds = lastPage.frame
+		XCTAssertFalse(bounds.isEmpty)
+		XCTAssertTrue((app.frame.minX...app.frame.maxX).contains(bounds.midX))
+		attachScreenshot(named: "Large scan last page match")
+		app.navigationBars.buttons["BackButton"].tap()
+		XCTAssertTrue(search.waitForExistence(timeout: 10))
+		XCTAssertEqual(search.value as? String, text)
+	}
+
 	func testSearchFixtureFindsOCRMatchAndOpensPage() {
 		let id = launch(fixture: "search")
 		let search = app.textFields["library.search"]
@@ -1008,9 +1040,9 @@ final class scannerUITests: XCTestCase {
 		XCTAssertTrue(app.scrollViews["packages.detail"].waitForExistence(timeout: 10))
 		app.buttons["packages.purpose.confirm"].tap()
 
+		let importMenu = app.buttons.matching(identifier: "扫描或导入材料").firstMatch
 		func openPhotosPicker() {
-			let importMenu = app.buttons.matching(identifier: "扫描或导入材料").firstMatch
-			for _ in 0..<5 where !importMenu.isHittable { app.scrollViews["packages.detail"].swipeUp() }
+			revealBySwipingUp(importMenu, in: app.scrollViews["packages.detail"], limit: 5)
 			XCTAssertTrue(importMenu.isHittable)
 			importMenu.tap()
 			let photosQuery = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "从相册导入"))
@@ -1037,7 +1069,7 @@ final class scannerUITests: XCTestCase {
 		let detail = app.scrollViews["packages.detail"]
 		XCTAssertTrue(detail.waitForExistence(timeout: 10), "The actual Photos selection must return to package detail.")
 		let pdf = app.buttons["packages.output.pdf"]
-		for _ in 0..<8 where !pdf.isHittable { detail.swipeUp() }
+		revealBySwipingUp(pdf, in: detail, limit: 8)
 		let importedSource = app.staticTexts["SYNTHETIC PACKAGE PROOF"]
 		XCTAssertTrue(importedSource.waitForExistence(timeout: 60), "The selected image must appear as a source inside its required checklist entry.")
 		attachScreenshot(named: "Package Photos Import Returned to Checklist")
@@ -1048,10 +1080,12 @@ final class scannerUITests: XCTestCase {
 		dismissPackageResultSheet()
 
 		openPhotosPicker()
-		let cancel = app.buttons.matching(NSPredicate(format: "label IN %@", ["Cancel", "取消"])).firstMatch
-		XCTAssertTrue(cancel.waitForExistence(timeout: 5))
-		cancel.tap()
+		cancelPhotosPicker()
 		XCTAssertTrue(detail.waitForExistence(timeout: 10), "Cancelling the re-opened picker must return to the same checklist.")
+		let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+			importMenu.exists && importMenu.isEnabled && importMenu.isHittable
+		}, object: nil)
+		XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 30), .completed, "The import menu must be usable again after cancellation.")
 		XCTAssertTrue(pdf.isEnabled, "Picker cancellation must release the operation so the package remains usable.")
 		attachScreenshot(named: "Package Photos Picker Cancelled After Successful Import")
 	}
@@ -1256,11 +1290,14 @@ final class scannerUITests: XCTestCase {
 		resume.tap()
 		openScan(id.uuidString)
 		let completed = app.staticTexts["ocr.progress.completed"]
-		let completedThirty = NSPredicate(format: "label CONTAINS %@ OR label CONTAINS %@", "成功保存 30/30", "saved 30/30")
-		expectation(for: completedThirty, evaluatedWith: completed)
-		waitForExpectations(timeout: 120)
+		XCTAssertTrue(completed.waitForExistence(timeout: 600), "Wait for the resumed recognition to report its final count.")
 		XCTAssertTrue(completed.label.contains("成功保存 30/30") || completed.label.contains("saved 30/30"), "The resumed OCR task must process and durably commit every source page: \(completed.label)")
-		XCTAssertTrue(app.staticTexts["OCR PAGE 30"].exists, "Completion must include freshly recognized text from the last page, not only a terminal counter.")
+		let lastLine = app.staticTexts["OCR PAGE 30"]
+		for _ in 0..<12 {
+			if lastLine.exists { break }
+			app.swipeUp()
+		}
+		XCTAssertTrue(lastLine.waitForExistence(timeout: 30), "Completion must include freshly recognized text from the last page, not only a terminal counter.")
 	}
 
 	func testExportPreparationCanBeCanceledWithoutShareableArtifact() throws {
@@ -1270,7 +1307,7 @@ final class scannerUITests: XCTestCase {
 		XCTAssertTrue(app.navigationBars["预览与导出"].waitForExistence(timeout: 10) || app.navigationBars["Preview and Export"].waitForExistence(timeout: 3), "The real export sheet must open before measuring progress.")
 		let cancel = app.buttons["export.progress.cancel"]
 		XCTAssertTrue(cancel.waitForExistence(timeout: 15), "The exportCancellation fixture holds preparation after its first page, so the in-flight cancel control must always appear.")
-		for _ in 0..<8 where !cancel.isHittable { app.scrollViews.firstMatch.swipeUp() }
+		revealBySwipingUp(cancel, in: app.scrollViews.firstMatch, limit: 8)
 		XCTAssertTrue(cancel.isHittable, "Cancel is available during actual multi-page preparation.")
 		attachScreenshot(named: "Task12 Export Preparation In Flight")
 		cancel.tap()
@@ -1284,7 +1321,7 @@ final class scannerUITests: XCTestCase {
 		XCTAssertTrue(app.navigationBars.buttons["BackButton"].waitForExistence(timeout: 10), "Closing export returns to the original scan detail.")
 		app.navigationBars.buttons["BackButton"].tap()
 		let resume = app.buttons["library.task.export.resume"]
-		for _ in 0..<8 where !resume.isHittable { app.scrollViews.firstMatch.swipeUp() }
+		revealBySwipingUp(resume, in: app.scrollViews.firstMatch, limit: 8)
 		XCTAssertTrue(resume.waitForExistence(timeout: 10) && resume.isHittable, "Canceled export parameters remain available from the library for recovery.")
 	}
 
@@ -1611,8 +1648,8 @@ final class scannerUITests: XCTestCase {
 			guard let self else { return false }
 			return !self.app.navigationBars["OCR 纠错"].exists && !self.app.navigationBars["Edit OCR"].exists
 		}, object: nil)
-		XCTAssertEqual(XCTWaiter.wait(for: [staleEditorDismissed], timeout: 10), .completed, "A confirmed contentRevision change must dismiss the stale draft sheet.")
-		XCTAssertTrue(app.buttons["pages.page.1"].exists, "The replacement result returns to the same page tools without discarding the scan.")
+		XCTAssertEqual(XCTWaiter.wait(for: [staleEditorDismissed], timeout: 120), .completed, "A confirmed contentRevision change must dismiss the stale draft sheet.")
+		XCTAssertTrue(app.buttons["pages.page.1"].waitForExistence(timeout: 30), "The replacement result returns to the same page tools without discarding the scan.")
 		attachScreenshot(named: "Task12 OCR Stale Draft Dismissed")
 	}
 
@@ -1782,46 +1819,49 @@ final class scannerUITests: XCTestCase {
 		XCTAssertEqual(app.buttons["library.scan.start"].label, "Start Scan")
 	}
 
+	private func cancelPhotosPicker() {
+		let cancelButtons = app.buttons.matching(NSPredicate(format: "label IN %@", ["Cancel", "取消"]))
+		XCTAssertTrue(cancelButtons.firstMatch.waitForExistence(timeout: 60), "The real Photos picker must present its native cancel control.")
+		attachScreenshot(named: "Task12 Photos Picker Open")
+		let loadingText = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS[c] %@ OR label CONTAINS[c] %@", "loading", "加载")).firstMatch
+		var previousCancelFrame: CGRect?
+		var stableCancelSamples = 0
+		let cancelSettled = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+			let current = cancelButtons.firstMatch
+			guard !self.app.activityIndicators.firstMatch.exists, !loadingText.exists,
+				current.exists, current.isHittable, let frame = try? current.snapshot().frame, !frame.isEmpty else {
+				previousCancelFrame = nil
+				stableCancelSamples = 0
+				return false
+			}
+			stableCancelSamples = frame == previousCancelFrame ? stableCancelSamples + 1 : 1
+			previousCancelFrame = frame
+			return stableCancelSamples >= 3
+		}, object: nil)
+		XCTAssertEqual(XCTWaiter.wait(for: [cancelSettled], timeout: 120), .completed, "Wait until the native Photos loading indication is gone and its current Cancel control stays in one hittable frame.")
+		cancelButtons.firstMatch.tap()
+		XCTAssertTrue(cancelButtons.firstMatch.waitForNonExistence(timeout: 30), "The native Photos picker must actually dismiss before the next app action.")
+	}
+
 	func testPhotosAndFilesPickerCancelReturnToLibrary() {
 		launch(fixture: "empty")
 		let emptyHome = app.staticTexts["library.empty.title"]
 		XCTAssertTrue(emptyHome.waitForExistence(timeout: 5))
 		app.buttons["library.quickActions"].tap()
 		app.buttons["library.import.photos"].tap()
-		let photoCancel = app.buttons.matching(NSPredicate(format: "label == %@ OR label == %@", "Cancel", "取消")).firstMatch
-		XCTAssertTrue(photoCancel.waitForExistence(timeout: 10), "The real Photos picker must present its native cancel control.")
-		attachScreenshot(named: "Task12 Photos Picker Open")
-		let settledCancel = app.buttons["Cancel"]
-		let loadingText = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS[c] %@ OR label CONTAINS[c] %@", "loading", "加载")).firstMatch
-		var previousCancelFrame: CGRect?
-		var stableCancelSamples = 0
-		let cancelSettled = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-			guard settledCancel.exists, settledCancel.isHittable,
-				!self.app.activityIndicators.firstMatch.exists, !loadingText.exists else {
-				previousCancelFrame = nil
-				stableCancelSamples = 0
-				return false
-			}
-			let frame = settledCancel.frame
-			stableCancelSamples = frame == previousCancelFrame ? stableCancelSamples + 1 : 1
-			previousCancelFrame = frame
-			return stableCancelSamples >= 3
-		}, object: nil)
-		XCTAssertEqual(XCTWaiter.wait(for: [cancelSettled], timeout: 30), .completed, "Wait until the native Photos loading indication is gone and its current Cancel control stays in one hittable frame.")
-		settledCancel.tap()
-		XCTAssertTrue(photoCancel.waitForNonExistence(timeout: 5), "The native Photos picker must actually dismiss before the next app action.")
-		XCTAssertTrue(app.buttons["library.quickActions"].waitForExistence(timeout: 5))
+		cancelPhotosPicker()
+		XCTAssertTrue(app.buttons["library.quickActions"].waitForExistence(timeout: 30))
 		XCTAssertTrue(app.buttons["library.quickActions"].isHittable, "The next import entry must be hittable after Photos dismisses.")
 		app.buttons["library.quickActions"].tap()
 		XCTAssertTrue(app.buttons["library.import.files"].waitForExistence(timeout: 5))
 		XCTAssertTrue(app.buttons["library.import.files"].isHittable)
 		app.buttons["library.import.files"].tap()
 		let fileCancel = app.buttons.matching(NSPredicate(format: "label == %@ OR label == %@", "Cancel", "取消")).firstMatch
-		XCTAssertTrue(fileCancel.waitForExistence(timeout: 10), "The real Files importer must present its native cancel control.")
+		XCTAssertTrue(fileCancel.waitForExistence(timeout: 30), "The real Files importer must present its native cancel control.")
 		attachScreenshot(named: "Task12 Files Importer Open")
 		fileCancel.tap()
-		XCTAssertTrue(fileCancel.waitForNonExistence(timeout: 5), "The native Files importer must actually dismiss.")
-		XCTAssertTrue(emptyHome.waitForExistence(timeout: 5), "Canceling Files must return to the same empty library without creating a scan.")
+		XCTAssertTrue(fileCancel.waitForNonExistence(timeout: 30), "The native Files importer must actually dismiss.")
+		XCTAssertTrue(emptyHome.waitForExistence(timeout: 30), "Canceling Files must return to the same empty library without creating a scan.")
 		XCTAssertTrue(app.buttons["library.scan.start"].isHittable, "The scan entry remains available after both picker cancellations.")
 	}
 

@@ -9,6 +9,10 @@ jobs:
   build-and-test:
     runs-on: macos-26-intel
     timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [library, documents, capture]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -42,13 +46,31 @@ jobs:
           xcodebuild build-for-testing -project YunxinScanner.xcodeproj -scheme scanner \
             -configuration Debug -destination "$DESTINATION" -derivedDataPath "$RUNNER_TEMP/DerivedData"
 
-      - name: Run unit and UI tests
+      - name: Run ${{ matrix.suite }} tests
         shell: bash
+        env:
+          SUITE: ${{ matrix.suite }}
         run: |
           plans=("$RUNNER_TEMP"/DerivedData/Build/Products/*.xctestrun)
           test "${#plans[@]}" -eq 1 && test -f "${plans[0]}" || exit 1
           /usr/libexec/PlistBuddy \
             -c 'Add :scannerTests:CommandLineArguments: string -appLanguage' \
             -c 'Add :scannerTests:CommandLineArguments: string zhHans' "${plans[0]}"
-          xcodebuild test-without-building -xctestrun "${plans[0]}" \
-            -destination "$DESTINATION" -parallel-testing-enabled NO
+          run=(xcodebuild test-without-building -xctestrun "${plans[0]}" -destination "$DESTINATION" -parallel-testing-enabled NO)
+          "${run[@]}" -enumerate-tests -test-enumeration-style flat -test-enumeration-format text \
+            -test-enumeration-output-path "$RUNNER_TEMP/tests.txt"
+          selection=()
+          while read -r identifier || [[ -n "$identifier" ]]; do
+            case "$identifier" in
+              ""|"Plan "*) continue ;;
+              scannerTests/*|*/testOCR*|*/testControlCenter*|*/testLibraryTools*|*/testPackagePhotos*) group=capture ;;
+              */testExport*|*/testIdentity*|*/testClosing*|*/testPhotosAndFiles*) group=documents ;;
+              */*/*) group=library ;;
+              *) exit 1 ;;
+            esac
+            if [[ "$group" == "$SUITE" ]]; then
+              selection+=("-only-testing:${identifier%()}")
+            fi
+          done < "$RUNNER_TEMP/tests.txt"
+          test "${#selection[@]}" -gt 0
+          "${run[@]}" "${selection[@]}"
