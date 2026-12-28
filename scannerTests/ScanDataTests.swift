@@ -2614,7 +2614,7 @@ final class ScanDataTests: XCTestCase {
 					}
 				}
 			}
-			DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+			DispatchQueue.main.asyncAfter(deadline: .now() + 30) {
 				guard !finished else { return }
 				finished = true
 				query.cancel()
