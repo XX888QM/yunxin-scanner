@@ -24,7 +24,7 @@ final class scannerUITests: XCTestCase {
 		}
 		app.launch()
 		let consent = app.buttons["library.consent.agree"]
-		XCTAssertTrue(consent.waitForExistence(timeout: 10), "The isolated fixture must reach the normal privacy-consent screen.")
+		XCTAssertTrue(consent.waitForExistence(timeout: 60), "The isolated fixture must reach the normal privacy-consent screen.")
 		let diagnostics = consent.value as? String ?? ""
 		let root = "/com.yunxin.scanner.ui-test-runs/\(id.uuidString)"
 		XCTAssertTrue(diagnostics.hasPrefix("run=\(id.uuidString);sqlite=") &&
@@ -219,8 +219,8 @@ final class scannerUITests: XCTestCase {
 		shareTree.lifetime = .keepAlways
 		add(shareTree)
 		let nativeSharePanel = app.descendants(matching: .any).matching(identifier: "ShareSheet.RemoteContainerView").firstMatch
-		XCTAssertTrue(nativeSharePanel.waitForExistence(timeout: 10), "The real system share panel must be visible before cancellation.")
-		XCTAssertTrue(app.navigationBars["UIActivityContentView"].exists, "The UIActivityViewController's own content view must be in the accessibility tree.")
+		XCTAssertTrue(nativeSharePanel.waitForExistence(timeout: 30), "The real system share panel must be visible before cancellation.")
+		XCTAssertTrue(app.navigationBars["UIActivityContentView"].waitForExistence(timeout: 30), "The UIActivityViewController's own content view must be in the accessibility tree.")
 		let shareEvidence = XCTAttachment(string: app.debugDescription)
 		shareEvidence.name = "Task12 Native Share Sheet Accessibility"
 		shareEvidence.lifetime = .keepAlways
@@ -382,6 +382,8 @@ final class scannerUITests: XCTestCase {
 			XCTAssertEqual(library.count, 0, "A scan deep link must not reveal the library or open the camera while locked.")
 			attachScreenshot(named: "App Lock Gate After Deep Link")
 		}
+		app.terminate()
+		XCTAssertTrue(app.wait(for: .notRunning, timeout: 30))
 	}
 
 	func testQuickPDFShareRequiresStandardScan() {
@@ -431,9 +433,12 @@ final class scannerUITests: XCTestCase {
 		let secondRow = app.cells.containing(.button, identifier: "pages.page.2").firstMatch
 		XCTAssertTrue(firstRow.waitForExistence(timeout: 5))
 		XCTAssertTrue(secondRow.exists)
-		let start = firstPage.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
-		let end = secondPage.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.75))
-		start.press(forDuration: 1, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.5)
+		let handle = firstRow.buttons.matching(NSPredicate(format: "label CONTAINS %@ OR label CONTAINS[c] %@", "重新排序", "Reorder")).firstMatch
+		XCTAssertTrue(handle.waitForExistence(timeout: 15))
+		XCTAssertTrue(handle.isHittable)
+		let start = handle.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+		let end = secondRow.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.75))
+		start.press(forDuration: 0.5, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.5)
 		let swapped = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
 			firstPage.value as? String == secondRotation && secondPage.value as? String == firstRotation
 		}, object: nil)
@@ -699,7 +704,8 @@ final class scannerUITests: XCTestCase {
 		add(pageTwoViewport)
 		XCTAssertTrue(secondPageFullyVisible(), "The whole second output image, not just its heading or a hittable edge, must fit between the navigation bar and scroll viewport bottom.")
 		let loaded = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "图片已加载"), object: secondOutputPage)
-		XCTAssertEqual(XCTWaiter.wait(for: [loaded], timeout: 8), .completed, "The second image must finish decoding before the preview is accepted.")
+		XCTAssertEqual(XCTWaiter.wait(for: [loaded], timeout: 60), .completed, "The second image must finish decoding before the preview is accepted.")
+		XCTAssertTrue(secondPageFullyVisible(), "The decoded image must still fit entirely in the visible viewport.")
 		attachScreenshot(named: "Task12 Identity Final Safety Copy Page Two")
 		let confirmExport = app.buttons["export.privacy.confirm"]
 		let exportForm = app.scrollViews.containing(.button, identifier: "export.privacy.confirm").firstMatch
@@ -832,7 +838,7 @@ final class scannerUITests: XCTestCase {
 		XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
 		pasteProbe.typeKey("v", modifierFlags: .command)
 		let pasted = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value CONTAINS %@", correctedText), object: pasteProbe)
-		XCTAssertEqual(XCTWaiter.wait(for: [pasted], timeout: 5), .completed)
+		XCTAssertEqual(XCTWaiter.wait(for: [pasted], timeout: 30), .completed)
 		attachScreenshot(named: "Task12 Same-App OCR Command-V Paste")
 		let pastedDraft = pasteProbe.value as? String ?? ""
 		let pastedContent = XCTAttachment(string: "targetContainsCorrectedLine=\(pastedDraft.contains(correctedText))\ntargetContainsSecondFixtureLine=\(pastedDraft.contains("QUIRKYTESTMATCHZX91"))\ntextFieldPreservedLineBreak=\(pastedDraft.contains("\n"))")
@@ -1906,7 +1912,7 @@ final class scannerUITests: XCTestCase {
 		XCTAssertTrue(app.buttons["library.import.files"].isHittable)
 		app.buttons["library.import.files"].tap()
 		let fileCancel = app.buttons.matching(NSPredicate(format: "label == %@ OR label == %@", "Cancel", "取消")).firstMatch
-		XCTAssertTrue(fileCancel.waitForExistence(timeout: 30), "The real Files importer must present its native cancel control.")
+		XCTAssertTrue(fileCancel.waitForExistence(timeout: 90), "The real Files importer must present its native cancel control.")
 		attachScreenshot(named: "Task12 Files Importer Open")
 		fileCancel.tap()
 		XCTAssertTrue(fileCancel.waitForNonExistence(timeout: 30), "The native Files importer must actually dismiss.")

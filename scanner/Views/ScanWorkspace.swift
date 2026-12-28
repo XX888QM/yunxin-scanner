@@ -686,6 +686,33 @@ struct ScanDetailView: View {
 		let isHeading: Bool
 	}
 
+	private func ocrLine(_ text: String, highlighted: Bool) -> some View {
+		Text(text)
+			.font(.system(size: 16))
+			.foregroundColor(ScanTheme.ink)
+			.lineSpacing(4)
+			.padding(.vertical, 2)
+			.background(highlighted ? ScanTheme.gold.opacity(0.28) : .clear, in: RoundedRectangle(cornerRadius: 4))
+			.textSelection(.enabled)
+	}
+
+	@ViewBuilder
+	private func ocrRows(_ rows: ArraySlice<OCRRow>) -> some View {
+		if !rows.isEmpty {
+			LazyVStack(alignment: .leading, spacing: 10) {
+				ForEach(rows) { row in
+					if row.isHeading {
+						Text(row.text)
+							.font(.system(size: 13, weight: .semibold))
+							.foregroundColor(ScanTheme.gold)
+					} else {
+						ocrLine(row.text, highlighted: false)
+					}
+				}
+			}
+		}
+	}
+
 	private func textBlock(_ pages: [ScanCapture], matchedID: NSManagedObjectID?) -> some View {
 		var rows: [OCRRow] = []
 		var needsRecognition = false
@@ -729,24 +756,12 @@ struct ScanDetailView: View {
 				Text(L10n.t("还没有文字。识别完成后可以搜索和复制。", "No text yet. After recognition you can search and copy."))
 					.font(.system(size: 15))
 					.foregroundColor(ScanTheme.muted)
+			} else if let matchedID, let hit = rows.firstIndex(where: { $0.id == matchedID }) {
+				ocrRows(rows[..<hit])
+				ocrLine(rows[hit].text, highlighted: true).id(matchedID)
+				ocrRows(rows[(hit + 1)...])
 			} else {
-				LazyVStack(alignment: .leading, spacing: 10) {
-					ForEach(rows) { row in
-						if row.isHeading {
-							Text(row.text)
-								.font(.system(size: 13, weight: .semibold))
-								.foregroundColor(ScanTheme.gold)
-						} else {
-							Text(row.text)
-								.font(.system(size: 16))
-								.foregroundColor(ScanTheme.ink)
-								.lineSpacing(4)
-								.padding(.vertical, 2)
-								.background(row.id == matchedID ? ScanTheme.gold.opacity(0.28) : .clear, in: RoundedRectangle(cornerRadius: 4))
-								.textSelection(.enabled)
-						}
-					}
-				}
+				ocrRows(rows[...])
 			}
 		}
 		.padding(16)
