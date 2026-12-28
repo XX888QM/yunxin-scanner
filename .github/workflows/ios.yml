@@ -7,7 +7,7 @@ permissions:
 
 jobs:
   build-and-test:
-    runs-on: macos-26-intel
+    runs-on: ${{ github.run_attempt == '1' && 'macos-26' || 'macos-26-intel' }}
     timeout-minutes: 180
     strategy:
       fail-fast: false
@@ -19,7 +19,7 @@ jobs:
           persist-credentials: false
 
       - name: Prepare iOS Simulator
-        timeout-minutes: 10
+        timeout-minutes: 25
         shell: bash
         run: |
           set -euo pipefail

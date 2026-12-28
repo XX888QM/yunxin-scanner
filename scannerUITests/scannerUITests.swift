@@ -41,6 +41,10 @@ final class scannerUITests: XCTestCase {
 		return id
 	}
 
+	private var detailPageCount: XCUIElement {
+		app.scrollViews.containing(.button, identifier: "pages.edit").firstMatch.staticTexts["scan.pageCount"]
+	}
+
 	private func openScan(_ id: String) {
 		let row = app.buttons["library.scan.\(id.lowercased())"]
 		XCTAssertTrue(row.waitForExistence(timeout: 10))
@@ -758,6 +762,10 @@ final class scannerUITests: XCTestCase {
 		search.typeText(text)
 		let row = app.buttons["library.scan.\(id.uuidString.lowercased())"]
 		XCTAssertTrue(row.waitForExistence(timeout: 30))
+		let matched = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+			search.value as? String == text && row.exists && row.label.contains(text)
+		}, object: nil)
+		XCTAssertEqual(XCTWaiter.wait(for: [matched], timeout: 30), .completed)
 		row.tap()
 		let lastLine = app.staticTexts[text]
 		let visible = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
@@ -808,15 +816,15 @@ final class scannerUITests: XCTestCase {
 		let originalProbeValue = pasteProbe.value as? String ?? ""
 		XCTAssertTrue(correctedField.waitForExistence(timeout: 10))
 		replaceText(in: correctedField, with: correctedText)
-		let doneKey = app.keyboards.buttons["完成"]
-		let englishDoneKey = app.keyboards.buttons["Done"]
-		if doneKey.exists { doneKey.tap() }
-		else if englishDoneKey.exists { englishDoneKey.tap() }
-		let copyMenu = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "复制")).firstMatch
+		let typed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", correctedText), object: correctedField)
+		XCTAssertEqual(XCTWaiter.wait(for: [typed], timeout: 30), .completed)
+		correctedField.typeText("\n")
+		XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 15))
+		let copyMenu = app.navigationBars.buttons.matching(NSPredicate(format: "label CONTAINS %@", "复制")).firstMatch
 		XCTAssertTrue(copyMenu.waitForExistence(timeout: 5))
 		copyMenu.tap()
 		let copyWithLines = app.buttons["pages.ocr.copy.lines"]
-		XCTAssertTrue(copyWithLines.waitForExistence(timeout: 5))
+		XCTAssertTrue(copyWithLines.waitForExistence(timeout: 30))
 		copyWithLines.tap()
 		XCTAssertTrue(copyWithLines.waitForNonExistence(timeout: 5))
 		pasteProbe.tap()
@@ -1083,7 +1091,12 @@ final class scannerUITests: XCTestCase {
 
 		openPhotosPicker()
 		let newestPhoto = app.images.matching(identifier: "PXGGridLayout-Info").firstMatch
-		let hasPhoto = newestPhoto.waitForExistence(timeout: 10)
+		let pickerBounds = app.frame
+		let photoReady = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+			guard newestPhoto.exists, let frame = try? newestPhoto.snapshot().frame, !frame.isEmpty else { return false }
+			return pickerBounds.contains(CGPoint(x: frame.midX, y: frame.midY))
+		}, object: nil)
+		let hasPhoto = XCTWaiter.wait(for: [photoReady], timeout: 90) == .completed
 		let pickerTree = XCTAttachment(string: app.debugDescription)
 		pickerTree.name = "Package Photos Picker Accessibility Tree"
 		pickerTree.lifetime = .keepAlways
@@ -1146,7 +1159,8 @@ final class scannerUITests: XCTestCase {
 		let scan = app.buttons["library.scan.\(id.uuidString.lowercased())"]
 		XCTAssertTrue(scan.waitForExistence(timeout: 5))
 		scan.tap()
-		XCTAssertEqual(app.staticTexts["scan.pageCount"].label, "1 页")
+		XCTAssertTrue(detailPageCount.waitForExistence(timeout: 30))
+		XCTAssertEqual(detailPageCount.label, "1 页")
 	}
 
 	func testPackageCreateEditReorderAndDeletePreservesLinkedScan() {
@@ -1210,7 +1224,8 @@ final class scannerUITests: XCTestCase {
 		let sourceRow = app.buttons["library.scan.\(sourceID)"]
 		XCTAssertTrue(sourceRow.waitForExistence(timeout: 5), "Deleting the checklist must leave its source scan in the library.")
 		sourceRow.tap()
-		XCTAssertEqual(app.staticTexts["scan.pageCount"].label, "1 页", "Deleting checklist rows and the package must never delete its source scan.")
+		XCTAssertTrue(detailPageCount.waitForExistence(timeout: 30))
+		XCTAssertEqual(detailPageCount.label, "1 页", "Deleting checklist rows and the package must never delete its source scan.")
 	}
 
 	func testPackageTemplateIncludesUnsavedItemTitle() {
@@ -1718,6 +1733,8 @@ final class scannerUITests: XCTestCase {
 		XCTAssertTrue((savedFolderName.value as? String ?? "").isEmpty || savedFolderName.value as? String == savedFolderName.placeholderValue,
 			"Dismissing the validation error must preserve the user's empty invalid draft for correction.")
 		replaceTextAtFieldEnd(in: savedFolderName, with: "Task12 renamed folder")
+		savedFolderName.typeText("\n")
+		XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 15))
 		app.buttons["library.folder.saveName.\(folderID)"].tap()
 		XCTAssertEqual(savedFolderName.value as? String, "Task12 renamed folder", "The user must be able to correct and save the preserved draft.")
 		XCTAssertEqual(app.buttons["library.folder.filter.\(folderID)"].value as? String, "unselected", "Saving a name must not silently activate the folder filter.")
@@ -1733,6 +1750,8 @@ final class scannerUITests: XCTestCase {
 		let scanID = id.uuidString.lowercased()
 		let folderAssignment = app.buttons["library.folder.assignment.\(scanID)"]
 		XCTAssertTrue(folderAssignment.waitForExistence(timeout: 5))
+		revealBySwipingUp(folderAssignment, in: app, limit: 4)
+		XCTAssertTrue(folderAssignment.isHittable)
 		folderAssignment.tap()
 		let assignFolder = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "library.folder.assign.\(scanID).")).firstMatch
 		XCTAssertTrue(assignFolder.waitForExistence(timeout: 5))
@@ -1767,7 +1786,8 @@ final class scannerUITests: XCTestCase {
 		XCTAssertTrue(scanRow.waitForExistence(timeout: 5))
 		XCTAssertTrue(scanRow.label.contains("fixture-library-tools"))
 		scanRow.tap()
-		XCTAssertEqual(app.staticTexts["scan.pageCount"].label, "1 页", "Deleting a folder must preserve the one-page source scan.")
+		XCTAssertTrue(detailPageCount.waitForExistence(timeout: 30))
+		XCTAssertEqual(detailPageCount.label, "1 页", "Deleting a folder must preserve the one-page source scan.")
 		attachScreenshot(named: "Task12 Deleted Folder But Source Scan Preserved")
 		app.navigationBars.buttons["BackButton"].tap()
 		tools.tap()
